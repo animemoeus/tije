@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import type { PointerEvent as ReactPointerEvent } from 'react'
 import type {
   ExpressionSpecification,
   GeoJSONFeatureDiff,
@@ -109,6 +110,24 @@ const PING_BLUR = 0.6
 const SELECTED_SORT_KEY = 2_000_000
 // Speech bubble for the discussion tab and button.
 const CHAT_ICON = 'M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12Z'
+// Mobile bottom sheet drag-to-minimize thresholds (px and px/ms).
+const SHEET_DRAG_DEADZONE = 6
+const SHEET_DISMISS_MAX = 120
+const SHEET_DISMISS_RATIO = 0.3
+const SHEET_FLICK_MIN_Y = 24
+const SHEET_FLICK_VELOCITY = 0.5
+const SHEET_VELOCITY_STALE_MS = 100
+
+/**
+ * Whether a downward drag of `offset` px on a sheet of `height` px at
+ * release `velocity` (px/ms) should minimize the sheet.
+ */
+function shouldDismissSheet(offset: number, height: number, velocity: number) {
+  return (
+    offset > Math.min(SHEET_DISMISS_MAX, height * SHEET_DISMISS_RATIO) ||
+    (offset > SHEET_FLICK_MIN_Y && velocity > SHEET_FLICK_VELOCITY)
+  )
+}
 
 /**
  * Paint for the ping glows at time `now` (performance.now()): each glow grows
@@ -663,6 +682,199 @@ export function RouteMap({
     mq.addEventListener('change', sync)
     return () => mq.removeEventListener('change', sync)
   }, [])
+  const sheetRef = useRef<HTMLElement>(null)
+  const sheetBodyRef = useRef<HTMLDivElement>(null)
+  const sheetDrag = useRef<{
+    pointerId: number
+    startY: number
+    lastY: number
+    lastTime: number
+    velocity: number
+    moved: boolean
+  } | null>(null)
+  const suppressHandleClick = useRef(false)
+
+  /** Clears inline drag styles so CSS classes control the sheet again. */
+  const resetSheetStyle = () => {
+    if (!sheetRef.current) return
+    sheetRef.current.style.transition = ''
+    sheetRef.current.style.translate = ''
+  }
+
+  /** Starts tracking a primary pointer drag on the mobile sheet handle. */
+  const onHandlePointerDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (
+      wide ||
+      tab === 'map' ||
+      !e.isPrimary ||
+      (e.pointerType === 'mouse' && e.button !== 0)
+    ) {
+      return
+    }
+    const now = performance.now()
+    sheetDrag.current = {
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      lastY: e.clientY,
+      lastTime: now,
+      velocity: 0,
+      moved: false,
+    }
+    e.currentTarget.setPointerCapture(e.pointerId)
+    if (sheetRef.current) sheetRef.current.style.transition = 'none'
+  }
+
+  /** Moves the mobile sheet downward with the captured pointer. */
+  const onHandlePointerMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    const drag = sheetDrag.current
+    if (!drag || drag.pointerId !== e.pointerId) return
+    const dy = Math.max(0, e.clientY - drag.startY)
+    if (Math.abs(e.clientY - drag.startY) > SHEET_DRAG_DEADZONE) {
+      drag.moved = true
+    }
+    const now = performance.now()
+    const dt = now - drag.lastTime
+    if (dt > 0) drag.velocity = (e.clientY - drag.lastY) / dt
+    drag.lastY = e.clientY
+    drag.lastTime = now
+    if (sheetRef.current) sheetRef.current.style.translate = `0 ${dy}px`
+  }
+
+  /** Finishes a handle drag, dismissing the sheet or snapping it back. */
+  const onHandlePointerEnd = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    const drag = sheetDrag.current
+    if (!drag || drag.pointerId !== e.pointerId) return
+    sheetDrag.current = null
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    }
+    const offset = Math.max(0, e.clientY - drag.startY)
+    const recentVelocity =
+      performance.now() - drag.lastTime < SHEET_VELOCITY_STALE_MS
+        ? drag.velocity
+        : 0
+    const height = sheetRef.current?.offsetHeight || 300
+    resetSheetStyle()
+    if (drag.moved) {
+      // Suppress the synthetic click that follows pointerup after a drag.
+      suppressHandleClick.current = true
+      setTimeout(() => {
+        suppressHandleClick.current = false
+      }, 0)
+      if (
+        e.type === 'pointerup' &&
+        shouldDismissSheet(offset, height, recentVelocity)
+      ) {
+        setTab('map')
+      }
+    }
+  }
+
+  /** Minimizes the mobile sheet on tap or keyboard activation unless just dragged. */
+  const onHandleClick = () => {
+    if (suppressHandleClick.current) {
+      suppressHandleClick.current = false
+      return
+    }
+    setTab('map')
+  }
+
+  useEffect(() => {
+    // Clear leftover drag styles on tab change, close, or resize to desktop.
+    sheetDrag.current = null
+    resetSheetStyle()
+    const body = sheetBodyRef.current
+    if (wide || tab === 'map' || !body) return
+
+    let mode: 'idle' | 'pending' | 'dragging' | 'ignored' = 'idle'
+    let startX = 0
+    let startY = 0
+    let originY = 0
+    let lastY = 0
+    let lastTime = 0
+    let velocity = 0
+    let canDrag = false
+
+    /** Records a single touch and whether the sheet body starts at scroll top. */
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        if (mode === 'dragging') resetSheetStyle()
+        mode = 'ignored'
+        return
+      }
+      const t = e.touches[0]
+      startX = t.clientX
+      startY = t.clientY
+      canDrag = body.scrollTop <= 0
+      mode = 'pending'
+    }
+
+    /** Locks into downward sheet drag at scroll top or yields to scrolling. */
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        if (mode === 'dragging') resetSheetStyle()
+        mode = 'ignored'
+        return
+      }
+      if (mode === 'idle' || mode === 'ignored') return
+      const t = e.touches[0]
+      if (mode === 'pending') {
+        const dx = t.clientX - startX
+        const dy = t.clientY - startY
+        if (Math.hypot(dx, dy) <= SHEET_DRAG_DEADZONE) return
+        if (!canDrag || body.scrollTop > 0 || dy <= 0 || Math.abs(dx) > dy) {
+          mode = 'ignored'
+          return
+        }
+        mode = 'dragging'
+        originY = t.clientY
+        lastY = t.clientY
+        lastTime = performance.now()
+        velocity = 0
+        if (sheetRef.current) sheetRef.current.style.transition = 'none'
+      }
+      if (e.cancelable) e.preventDefault()
+      const offset = Math.max(0, t.clientY - originY)
+      const now = performance.now()
+      const dt = now - lastTime
+      if (dt > 0) velocity = (t.clientY - lastY) / dt
+      lastY = t.clientY
+      lastTime = now
+      if (sheetRef.current) {
+        sheetRef.current.style.translate = `0 ${offset}px`
+      }
+    }
+
+    /** Finishes a body pull-down gesture, dismissing or snapping back. */
+    const onTouchEnd = (e: TouchEvent) => {
+      if (mode === 'dragging') {
+        const offset = Math.max(0, lastY - originY)
+        const recentVelocity =
+          performance.now() - lastTime < SHEET_VELOCITY_STALE_MS ? velocity : 0
+        const height = sheetRef.current?.offsetHeight || 300
+        resetSheetStyle()
+        if (
+          e.type === 'touchend' &&
+          shouldDismissSheet(offset, height, recentVelocity)
+        ) {
+          setTab('map')
+        }
+      }
+      mode = 'idle'
+    }
+
+    body.addEventListener('touchstart', onTouchStart)
+    body.addEventListener('touchmove', onTouchMove, { passive: false })
+    body.addEventListener('touchend', onTouchEnd)
+    body.addEventListener('touchcancel', onTouchEnd)
+    return () => {
+      body.removeEventListener('touchstart', onTouchStart)
+      body.removeEventListener('touchmove', onTouchMove)
+      body.removeEventListener('touchend', onTouchEnd)
+      body.removeEventListener('touchcancel', onTouchEnd)
+      resetSheetStyle()
+    }
+  }, [tab, wide])
   // The user's own location: its pin, whether a fix is on the way, and a
   // short message when it can't be shown.
   // Like Google Maps: 'searching' until the first fix, then 'follow' keeps
@@ -1999,204 +2211,235 @@ export function RouteMap({
       {/* On phones the panel is a bottom sheet over a full-screen map that
           opens from the tab bar, one section per tab. */}
       <aside
-        className={`absolute inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom))] z-10 flex max-h-[70dvh] flex-col gap-6 overflow-y-auto rounded-t-[28px] bg-[var(--surface)] px-5 pb-6 pt-6 shadow-[0_-2px_12px_rgb(60_64_67/0.18)] md:static md:max-h-none md:w-96 md:shrink-0 md:gap-7 md:rounded-none md:border-r md:border-[var(--line)] md:p-6 md:shadow-none max-md:transition-[translate,visibility] motion-reduce:transition-none ${
+        ref={sheetRef}
+        className={`absolute inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom))] z-10 flex max-h-[70dvh] flex-col overflow-hidden rounded-t-[28px] bg-[var(--surface)] shadow-[0_-2px_12px_rgb(60_64_67/0.18)] md:static md:max-h-none md:w-96 md:shrink-0 md:rounded-none md:border-r md:border-[var(--line)] md:shadow-none max-md:transition-[translate,visibility] motion-reduce:transition-none ${
           // Slides down behind the tab bar, then hides so it can't take focus.
           tab === 'map'
             ? 'max-md:invisible max-md:translate-y-full max-md:duration-200 max-md:ease-in'
             : 'max-md:duration-300 max-md:ease-[cubic-bezier(0.16,1,0.3,1)]'
         }`}
       >
-        <header className="max-md:hidden">
-          <h1 className="m-0 text-xl font-bold leading-tight">Tije</h1>
-          <p className="m-0 text-sm text-[var(--ink-soft)]">
-            Bus Transjakarta, langsung di peta
-          </p>
-        </header>
+        <button
+          type="button"
+          aria-label="Tutup panel"
+          onClick={onHandleClick}
+          onPointerDown={onHandlePointerDown}
+          onPointerMove={onHandlePointerMove}
+          onPointerUp={onHandlePointerEnd}
+          onPointerCancel={onHandlePointerEnd}
+          className={`flex h-11 w-full shrink-0 cursor-grab touch-none items-center justify-center active:cursor-grabbing md:hidden ${focus} focus-visible:-outline-offset-3`}
+        >
+          <span
+            aria-hidden="true"
+            className="h-1 w-9 rounded-full bg-[var(--line)]"
+          />
+        </button>
 
-        <fieldset className={`m-0 border-0 p-0 ${onTab('filter')}`}>
-          <legend className="mb-3 text-base font-bold">Jenis rute</legend>
-          <div className="flex flex-wrap gap-2">
-            <label className={chip}>
-              <input
-                type="checkbox"
-                className="peer sr-only"
-                checked={allShown}
-                // Unticking "all" goes back to the default selection.
-                onChange={() => onTypesChange(allShown ? DEFAULT_TYPES : [])}
-              />
-              {tick}
-              Semua
-            </label>
-            {typeList.map((t) => {
-              const on = shown.includes(t.type)
-              return (
-                <label key={t.type} className={chip}>
-                  <input
-                    type="checkbox"
-                    className="peer sr-only"
-                    checked={on}
-                    // The last ticked type stays; an empty choice would mean all.
-                    disabled={on && shown.length === 1}
-                    onChange={() => toggleType(t.type)}
-                  />
-                  {tick}
-                  {t.type}
-                  <span className="font-medium tabular-nums opacity-70">
-                    {t.routes}
-                  </span>
-                </label>
-              )
-            })}
-          </div>
-        </fieldset>
+        <div
+          ref={sheetBodyRef}
+          className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto overscroll-contain px-5 pb-6 md:gap-7 md:p-6"
+        >
+          <header className="max-md:hidden">
+            <h1 className="m-0 text-xl font-bold leading-tight">Tije</h1>
+            <p className="m-0 text-sm text-[var(--ink-soft)]">
+              Bus Transjakarta, langsung di peta
+            </p>
+          </header>
 
-        <fieldset className={`m-0 border-0 p-0 ${onTab('filter')}`}>
-          <legend className="text-base font-bold">Rute</legend>
-          <p className="mb-3 mt-1 text-sm text-[var(--ink-soft)]">
-            Rute yang sedang punya bus, dengan jumlah busnya. Pilih untuk
-            melihat rute itu saja.
-          </p>
-          {available.length ? (
-            // Equal cells, so the order reads left to right, then down.
-            <div className="grid grid-cols-[repeat(auto-fill,minmax(5.5rem,1fr))] gap-2">
+          <fieldset className={`m-0 border-0 p-0 ${onTab('filter')}`}>
+            <legend className="mb-3 text-base font-bold">Jenis rute</legend>
+            <div className="flex flex-wrap gap-2">
               <label className={chip}>
                 <input
                   type="checkbox"
                   className="peer sr-only"
-                  checked={!picked.size}
-                  disabled={!picked.size}
-                  onChange={() => onRoutesChange([])}
+                  checked={allShown}
+                  // Unticking "all" goes back to the default selection.
+                  onChange={() => onTypesChange(allShown ? DEFAULT_TYPES : [])}
                 />
                 {tick}
                 Semua
               </label>
-              {available.map((r) => (
-                <label key={r.route_code} className={chip} title={r.route_name}>
+              {typeList.map((t) => {
+                const on = shown.includes(t.type)
+                return (
+                  <label key={t.type} className={chip}>
+                    <input
+                      type="checkbox"
+                      className="peer sr-only"
+                      checked={on}
+                      // The last ticked type stays; an empty choice would mean all.
+                      disabled={on && shown.length === 1}
+                      onChange={() => toggleType(t.type)}
+                    />
+                    {tick}
+                    {t.type}
+                    <span className="font-medium tabular-nums opacity-70">
+                      {t.routes}
+                    </span>
+                  </label>
+                )
+              })}
+            </div>
+          </fieldset>
+
+          <fieldset className={`m-0 border-0 p-0 ${onTab('filter')}`}>
+            <legend className="text-base font-bold">Rute</legend>
+            <p className="mb-3 mt-1 text-sm text-[var(--ink-soft)]">
+              Rute yang sedang punya bus, dengan jumlah busnya. Pilih untuk
+              melihat rute itu saja.
+            </p>
+            {available.length ? (
+              // Equal cells, so the order reads left to right, then down.
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(5.5rem,1fr))] gap-2">
+                <label className={chip}>
                   <input
                     type="checkbox"
                     className="peer sr-only"
-                    checked={picked.has(r.route_code)}
-                    onChange={() => toggleRoute(r.route_code)}
+                    checked={!picked.size}
+                    disabled={!picked.size}
+                    onChange={() => onRoutesChange([])}
                   />
                   {tick}
-                  <span
-                    className="min-w-6 rounded-md px-1.5 text-center text-xs font-bold leading-5 tabular-nums"
-                    style={{
-                      background: `#${r.route_color || '5f6368'}`,
-                      color: `#${r.route_text_color || 'ffffff'}`,
-                    }}
-                  >
-                    {r.route_code}
-                  </span>
-                  <span className="sr-only">{r.route_name},</span>
-                  <span className="font-medium tabular-nums opacity-70">
-                    {perRoute.get(r.route_code) ?? 0}
-                    <span className="sr-only"> bus</span>
-                  </span>
+                  Semua
                 </label>
-              ))}
-            </div>
-          ) : (
-            <p className="m-0 text-sm text-[var(--ink-soft)]">
-              {status === 'done' && feed === 'open'
-                ? 'Belum ada bus di rute jenis ini.'
-                : 'Menunggu data bus…'}
+                {available.map((r) => (
+                  <label
+                    key={r.route_code}
+                    className={chip}
+                    title={r.route_name}
+                  >
+                    <input
+                      type="checkbox"
+                      className="peer sr-only"
+                      checked={picked.has(r.route_code)}
+                      onChange={() => toggleRoute(r.route_code)}
+                    />
+                    {tick}
+                    <span
+                      className="min-w-6 rounded-md px-1.5 text-center text-xs font-bold leading-5 tabular-nums"
+                      style={{
+                        background: `#${r.route_color || '5f6368'}`,
+                        color: `#${r.route_text_color || 'ffffff'}`,
+                      }}
+                    >
+                      {r.route_code}
+                    </span>
+                    <span className="sr-only">{r.route_name},</span>
+                    <span className="font-medium tabular-nums opacity-70">
+                      {perRoute.get(r.route_code) ?? 0}
+                      <span className="sr-only"> bus</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            ) : (
+              <p className="m-0 text-sm text-[var(--ink-soft)]">
+                {status === 'done' && feed === 'open'
+                  ? 'Belum ada bus di rute jenis ini.'
+                  : 'Menunggu data bus…'}
+              </p>
+            )}
+          </fieldset>
+
+          <section aria-label="Ringkasan" className={onTab('info')}>
+            {status === 'error' ? (
+              <div className="fade-in flex flex-col items-start gap-3">
+                <p className="m-0">
+                  Gagal memuat rute dari <code>{API}</code>. Periksa koneksi,
+                  lalu coba lagi.
+                </p>
+                {retry}
+              </div>
+            ) : status === 'loading' ? (
+              <div aria-label="Memuat rute…" className="flex flex-col gap-2.5">
+                <span className="h-6 w-48 animate-pulse rounded-md bg-[var(--field)] motion-reduce:animate-none" />
+                <span className="h-4 w-full animate-pulse rounded-md bg-[var(--field)] motion-reduce:animate-none" />
+              </div>
+            ) : (
+              <div className="fade-in">
+                <p className="m-0 text-lg font-bold tabular-nums">
+                  {feed === 'open'
+                    ? `${busCount} bus aktif di ${routeTotal} rute`
+                    : `${routeTotal} rute di peta`}
+                </p>
+                <p className="mb-0 mt-1 text-sm text-[var(--ink-soft)]">
+                  {count === 0
+                    ? 'Tidak ada rute untuk jenis ini. Pilih jenis lain.'
+                    : 'Pilih bus, garis rute, atau halte di peta untuk melihat detailnya.'}
+                </p>
+              </div>
+            )}
+          </section>
+
+          <section
+            aria-label="Diskusi"
+            className={`md:hidden ${onTab('chat')}`}
+          >
+            <h2 className="m-0 text-base font-bold">Diskusi</h2>
+            {chat && !wide && (
+              <div className="mt-3 min-h-40">{discussion()}</div>
+            )}
+          </section>
+
+          <footer
+            className={`flex flex-col gap-3 border-t border-[var(--line)] pt-5 md:mt-auto ${onTab('info')}`}
+          >
+            <p className="m-0 text-sm leading-snug text-[var(--ink-soft)]">
+              Dibuat oleh{' '}
+              <span className="font-semibold text-[var(--ink)]">
+                Arter Tendean
+              </span>
+              . Bukan aplikasi resmi Transjakarta, dan tanpa dana APBN. Saran
+              atau laporan:{' '}
+              <a href="mailto:arter@tije.info" className="font-semibold">
+                arter@tije.info
+              </a>
+              {' · '}
+              <a
+                target="_blank"
+                rel="noopener noreferrer"
+                href="https://status.tije.info/"
+                className="font-semibold"
+              >
+                Status layanan
+              </a>
             </p>
-          )}
-        </fieldset>
-
-        <section aria-label="Ringkasan" className={onTab('info')}>
-          {status === 'error' ? (
-            <div className="fade-in flex flex-col items-start gap-3">
-              <p className="m-0">
-                Gagal memuat rute dari <code>{API}</code>. Periksa koneksi, lalu
-                coba lagi.
-              </p>
-              {retry}
-            </div>
-          ) : status === 'loading' ? (
-            <div aria-label="Memuat rute…" className="flex flex-col gap-2.5">
-              <span className="h-6 w-48 animate-pulse rounded-md bg-[var(--field)] motion-reduce:animate-none" />
-              <span className="h-4 w-full animate-pulse rounded-md bg-[var(--field)] motion-reduce:animate-none" />
-            </div>
-          ) : (
-            <div className="fade-in">
-              <p className="m-0 text-lg font-bold tabular-nums">
-                {feed === 'open'
-                  ? `${busCount} bus aktif di ${routeTotal} rute`
-                  : `${routeTotal} rute di peta`}
-              </p>
-              <p className="mb-0 mt-1 text-sm text-[var(--ink-soft)]">
-                {count === 0
-                  ? 'Tidak ada rute untuk jenis ini. Pilih jenis lain.'
-                  : 'Pilih bus, garis rute, atau halte di peta untuk melihat detailnya.'}
-              </p>
-            </div>
-          )}
-        </section>
-
-        <section aria-label="Diskusi" className={`md:hidden ${onTab('chat')}`}>
-          <h2 className="m-0 text-base font-bold">Diskusi</h2>
-          {chat && !wide && <div className="mt-3 min-h-40">{discussion()}</div>}
-        </section>
-
-        <footer
-          className={`flex flex-col gap-3 border-t border-[var(--line)] pt-5 md:mt-auto ${onTab('info')}`}
-        >
-          <p className="m-0 text-sm leading-snug text-[var(--ink-soft)]">
-            Dibuat oleh{' '}
-            <span className="font-semibold text-[var(--ink)]">
-              Arter Tendean
-            </span>
-            . Bukan aplikasi resmi Transjakarta, dan tanpa dana APBN. Saran atau
-            laporan:{' '}
-            <a href="mailto:arter@tije.info" className="font-semibold">
-              arter@tije.info
-            </a>
-            {' · '}
-            <a
-              target="_blank"
-              rel="noopener noreferrer"
-              href="https://status.tije.info/"
-              className="font-semibold"
-            >
-              Status layanan
-            </a>
-          </p>
-          <p className="m-0 text-xs leading-relaxed text-[var(--ink-soft)] [&_a]:text-[var(--ink-soft)] [&_a:hover]:text-[var(--ink)]">
-            <a
-              target="_blank"
-              rel="noopener noreferrer"
-              href="https://maplibre.org/"
-            >
-              MapLibre
-            </a>{' '}
-            ·{' '}
-            <a
-              target="_blank"
-              rel="noopener noreferrer"
-              href="https://openfreemap.org/"
-            >
-              OpenFreeMap
-            </a>{' '}
-            ·{' '}
-            <a
-              target="_blank"
-              rel="noopener noreferrer"
-              href="https://www.openmaptiles.org/"
-            >
-              ©&nbsp;OpenMapTiles
-            </a>{' '}
-            · Data dari{' '}
-            <a
-              target="_blank"
-              rel="noopener noreferrer"
-              href="https://www.openstreetmap.org/copyright"
-            >
-              OpenStreetMap
-            </a>
-          </p>
-        </footer>
+            <p className="m-0 text-xs leading-relaxed text-[var(--ink-soft)] [&_a]:text-[var(--ink-soft)] [&_a:hover]:text-[var(--ink)]">
+              <a
+                target="_blank"
+                rel="noopener noreferrer"
+                href="https://maplibre.org/"
+              >
+                MapLibre
+              </a>{' '}
+              ·{' '}
+              <a
+                target="_blank"
+                rel="noopener noreferrer"
+                href="https://openfreemap.org/"
+              >
+                OpenFreeMap
+              </a>{' '}
+              ·{' '}
+              <a
+                target="_blank"
+                rel="noopener noreferrer"
+                href="https://www.openmaptiles.org/"
+              >
+                ©&nbsp;OpenMapTiles
+              </a>{' '}
+              · Data dari{' '}
+              <a
+                target="_blank"
+                rel="noopener noreferrer"
+                href="https://www.openstreetmap.org/copyright"
+              >
+                OpenStreetMap
+              </a>
+            </p>
+          </footer>
+        </div>
       </aside>
 
       {/* The fade sits here, not on the map container: maplibre adds its own
