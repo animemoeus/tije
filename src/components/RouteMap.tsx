@@ -12,7 +12,7 @@ import 'maplibre-gl/dist/maplibre-gl.css'
 // maplibre resolves its worker next to its own module, which breaks once Vite
 // pre-bundles it; let Vite bundle the worker and hand maplibre the URL.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
-import { API, DEFAULT_TYPES } from '#/api'
+import { API } from '#/api'
 import { DiscussionEmbed } from 'disqus-react'
 import { BusInfo } from './BusInfo'
 
@@ -1987,7 +1987,6 @@ export function RouteMap({
   )
   // Types whose routes are on the map; none chosen means all of them.
   const shown = types.length ? types : typeList.map((t) => t.type)
-  const allShown = typeList.every((t) => shown.includes(t.type))
   /** Adds or drops one type; picking every type is the same as "all". */
   const toggleType = (t: string) => {
     const next = shown.includes(t)
@@ -2249,17 +2248,6 @@ export function RouteMap({
           <fieldset className={`m-0 border-0 p-0 ${onTab('filter')}`}>
             <legend className="mb-3 text-base font-bold">Jenis rute</legend>
             <div className="flex flex-wrap gap-2">
-              <label className={chip}>
-                <input
-                  type="checkbox"
-                  className="peer sr-only"
-                  checked={allShown}
-                  // Unticking "all" goes back to the default selection.
-                  onChange={() => onTypesChange(allShown ? DEFAULT_TYPES : [])}
-                />
-                {tick}
-                Semua
-              </label>
               {typeList.map((t) => {
                 const on = shown.includes(t.type)
                 return (
