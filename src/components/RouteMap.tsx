@@ -2210,7 +2210,7 @@ export function RouteMap({
 
   // Filter chips, Google Maps style: outlined when off, tinted with a tick
   // when on. The native checkbox inside keeps keyboards and screen readers.
-  const chip = `inline-flex h-11 justify-center whitespace-nowrap cursor-pointer select-none items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface)] px-4 text-sm font-semibold text-[var(--ink)] transition-colors duration-150 hover:bg-[var(--field)] has-[:checked]:border-transparent has-[:checked]:bg-[var(--accent-soft)] has-[:checked]:text-[var(--accent-on-soft)] has-[:disabled]:cursor-default md:h-9 md:px-3 has-[:focus-visible]:outline-3 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[var(--accent)]`
+  const chip = `relative inline-flex h-11 justify-center whitespace-nowrap cursor-pointer select-none items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface)] px-4 text-sm font-semibold text-[var(--ink)] transition-colors duration-150 hover:bg-[var(--field)] has-[:checked]:border-transparent has-[:checked]:bg-[var(--accent-soft)] has-[:checked]:text-[var(--accent-on-soft)] has-[:disabled]:cursor-default md:h-9 md:px-3 has-[:focus-visible]:outline-3 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[var(--accent)]`
   const tick = (
     <svg
       aria-hidden="true"
@@ -2266,7 +2266,7 @@ export function RouteMap({
           opens from the tab bar, one section per tab. */}
       <aside
         ref={sheetRef}
-        className={`absolute inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom))] z-10 flex max-h-[70dvh] flex-col overflow-hidden rounded-t-[28px] bg-[var(--surface)] shadow-[0_-2px_12px_rgb(60_64_67/0.18)] md:static md:max-h-none md:w-96 md:shrink-0 md:rounded-none md:border-r md:border-[var(--line)] md:shadow-none max-md:transition-[translate,visibility] motion-reduce:transition-none ${
+        className={`absolute inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom))] z-10 flex max-h-[70dvh] flex-col overflow-clip rounded-t-[28px] bg-[var(--surface)] shadow-[0_-2px_12px_rgb(60_64_67/0.18)] md:static md:max-h-none md:w-96 md:shrink-0 md:rounded-none md:border-r md:border-[var(--line)] md:shadow-none max-md:transition-[translate,visibility] motion-reduce:transition-none ${
           // Slides down behind the tab bar, then hides so it can't take focus.
           tab === 'map'
             ? 'max-md:invisible max-md:translate-y-full max-md:duration-200 max-md:ease-in'

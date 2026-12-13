@@ -158,7 +158,7 @@ function RootDocument({ children }: { children: React.ReactNode }) {
       <head>
         <HeadContent />
       </head>
-      <body className="relative h-dvh overflow-hidden font-sans antialiased [overflow-wrap:anywhere] selection:bg-[var(--accent)] selection:text-[var(--accent-ink)]">
+      <body className="relative h-dvh overflow-clip font-sans antialiased [overflow-wrap:anywhere] selection:bg-[var(--accent)] selection:text-[var(--accent-ink)]">
         {children}
         <TanStackDevtools
           config={{
