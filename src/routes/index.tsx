@@ -10,9 +10,10 @@ const SAVED = 'tije.filter'
 
 type Search = { type?: string; rute?: string; halte?: 'off' }
 
-/** A search value as text; the router turns `?rute=9` into the number 9. */
+/** A non-empty search value as text; the router turns `?rute=9` into the number 9. */
 function text(v: unknown) {
-  return typeof v === 'string' || typeof v === 'number' ? String(v) : undefined
+  if (typeof v === 'string') return v || undefined
+  return typeof v === 'number' ? String(v) : undefined
 }
 
 /** Keeps the known filter keys from a parsed URL or a saved filter. */
