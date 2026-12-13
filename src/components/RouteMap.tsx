@@ -2373,6 +2373,16 @@ export function RouteMap({
           <footer
             className={`flex flex-col gap-3 border-t border-[var(--line)] pt-5 md:mt-auto ${onTab('info')}`}
           >
+            <ul className="m-0 list-disc space-y-1.5 pl-4 text-sm leading-snug text-[var(--ink-soft)]">
+              <li>
+                Posisi bus di peta memiliki jeda sekitar 1–5 detik dari lokasi
+                aslinya.
+              </li>
+              <li>
+                Beberapa bus mungkin tidak muncul di peta karena fitur lokasi
+                pada bus tidak aktif.
+              </li>
+            </ul>
             <p className="m-0 text-sm leading-snug text-[var(--ink-soft)]">
               Dibuat oleh{' '}
               <span className="font-semibold text-[var(--ink)]">
