@@ -4,6 +4,7 @@ import {
   Scripts,
   createRootRoute,
 } from '@tanstack/react-router'
+import type { ErrorComponentProps } from '@tanstack/react-router'
 import { TanStackRouterDevtoolsPanel } from '@tanstack/react-router-devtools'
 import { TanStackDevtools } from '@tanstack/react-devtools'
 
@@ -100,6 +101,7 @@ export const Route = createRootRoute({
   }),
   shellComponent: RootDocument,
   notFoundComponent: NotFound,
+  errorComponent: RouteError,
 })
 
 /** Page for any URL the router doesn't know, with a way back to the map. */
@@ -119,6 +121,37 @@ function NotFound() {
   )
 }
 
+/** Fallback screen shown inside the document shell when a route crashes. */
+function RouteError({ reset }: ErrorComponentProps) {
+  return (
+    <main className="flex h-dvh flex-col items-center justify-center gap-4 p-6 text-center">
+      <h1 className="m-0 text-3xl font-extrabold tracking-tight">
+        Terjadi kesalahan
+      </h1>
+      <p className="m-0 max-w-sm text-sm text-[var(--ink-soft)]">
+        Peta gagal ditampilkan. Coba lagi atau muat ulang halaman.
+      </p>
+      <div className="flex flex-wrap items-center justify-center gap-3">
+        <button
+          type="button"
+          onClick={reset}
+          className="flex h-12 cursor-pointer items-center bg-[var(--accent)] px-5 font-bold text-[var(--accent-ink)]"
+        >
+          Coba lagi
+        </button>
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          className="flex h-12 cursor-pointer items-center border border-[var(--line)] bg-[var(--surface)] px-5 font-bold text-[var(--ink)]"
+        >
+          Muat ulang halaman
+        </button>
+      </div>
+    </main>
+  )
+}
+
+/** Root HTML shell wrapping the app, devtools, and client scripts. */
 function RootDocument({ children }: { children: React.ReactNode }) {
   return (
     <html lang="id">

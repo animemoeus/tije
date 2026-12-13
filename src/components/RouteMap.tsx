@@ -325,7 +325,7 @@ function busFeature(b: Bus): BusFeature {
       next: b.next_stop_name,
       color: `#${b.route_color || '555555'}`,
       textColor: `#${b.route_text_color || 'ffffff'}`,
-      bearing: b.bearing,
+      bearing: Number.isFinite(b.bearing) ? b.bearing : 0,
       sortKey: busSortKey(b.bus_body_no),
       ...markerSize(b.route_code),
     },
@@ -534,22 +534,50 @@ function busDirection(bus: Bus, routes: Array<Route>) {
   )
 }
 
+type Box = { w: number; s: number; e: number; n: number }
+
+/** Expands `box` in place to include a finite [lon, lat] coordinate. */
+function addPoint(box: Box, lon: number, lat: number) {
+  if (!Number.isFinite(lon) || !Number.isFinite(lat)) return
+  if (lon < box.w) box.w = lon
+  if (lon > box.e) box.e = lon
+  if (lat < box.s) box.s = lat
+  if (lat > box.n) box.n = lat
+}
+
+/** Bounding box [[w, s], [e, n]] of finite [lon, lat] points, or null when empty. */
+function pathBounds(
+  pts: Array<[number, number]>,
+): [[number, number], [number, number]] | null {
+  const box: Box = { w: Infinity, s: Infinity, e: -Infinity, n: -Infinity }
+  for (const [lon, lat] of pts) addPoint(box, lon, lat)
+  return Number.isFinite(box.s)
+    ? [
+        [box.w, box.s],
+        [box.e, box.n],
+      ]
+    : null
+}
+
 /** Box around every path point, widened by `km` on each side, as [[w, s], [e, n]]. */
 function boundsAround(
   routes: Array<Route>,
   km: number,
 ): [[number, number], [number, number]] | null {
-  const pts = routes.flatMap((r) => r.directions.flatMap((d) => d.path))
-  if (!pts.length) return null
-  const lats = pts.map(([lat]) => lat)
-  const lons = pts.map(([, lon]) => lon)
-  const [s, n] = [Math.min(...lats), Math.max(...lats)]
-  const [w, e] = [Math.min(...lons), Math.max(...lons)]
+  const box: Box = { w: Infinity, s: Infinity, e: -Infinity, n: -Infinity }
+  for (const r of routes) {
+    for (const d of r.directions) {
+      for (const [lat, lon] of d.path) addPoint(box, lon, lat)
+    }
+  }
+  if (!Number.isFinite(box.s)) return null
   const dLat = km / KM_PER_DEG
-  const dLon = km / (KM_PER_DEG * Math.cos((((s + n) / 2) * Math.PI) / 180))
+  const cos = Math.cos((((box.s + box.n) / 2) * Math.PI) / 180)
+  const dLon = cos > 0 ? km / (KM_PER_DEG * cos) : NaN
+  if (!Number.isFinite(dLon)) return null
   return [
-    [w - dLon, s - dLat],
-    [e + dLon, n + dLat],
+    [box.w - dLon, box.s - dLat],
+    [box.e + dLon, box.n + dLat],
   ]
 }
 
@@ -906,6 +934,7 @@ export function RouteMap({
 
   useEffect(() => {
     let cancelled = false
+    let cleanupCanvas: (() => void) | undefined
     void import('maplibre-gl').then(({ Map, Popup, setWorkerUrl }) => {
       if (cancelled || !container.current) return
       setWorkerUrl(workerUrl)
@@ -1270,10 +1299,10 @@ export function RouteMap({
           .addTo(m)
       m.on('click', 'routes', (e) => {
         // A click on a bus or stop over a route goes to the bus or stop.
+        const layers = ['buses-hit', 'stops-hit'].filter((id) => m.getLayer(id))
         if (
-          m.queryRenderedFeatures(e.point, {
-            layers: ['buses-hit', 'stops-hit'],
-          }).length
+          layers.length &&
+          m.queryRenderedFeatures(e.point, { layers }).length
         )
           return
         const p = e.features?.[0]?.properties
@@ -1282,7 +1311,10 @@ export function RouteMap({
       let stopPopup: InstanceType<typeof Popup> | null = null
       let busPopup: InstanceType<typeof Popup> | null = null
       m.on('click', 'stops-hit', (e) => {
-        if (m.queryRenderedFeatures(e.point, { layers: ['buses-hit'] }).length)
+        if (
+          m.getLayer('buses-hit') &&
+          m.queryRenderedFeatures(e.point, { layers: ['buses-hit'] }).length
+        )
           return
         busPopup?.remove()
         busPopup = null
@@ -1361,6 +1393,7 @@ export function RouteMap({
       m.on('click', (e) => {
         setTab('map')
         if (
+          !m.getLayer('buses-hit') ||
           !m.queryRenderedFeatures(e.point, { layers: ['buses-hit'] }).length
         ) {
           busPopup?.remove()
@@ -1376,11 +1409,31 @@ export function RouteMap({
         )
         m.on('mouseleave', layer, () => (m.getCanvas().style.cursor = ''))
       }
+      const canvas = m.getCanvas()
+      /** Lets the browser restore a dropped WebGL context and warns the user. */
+      const onContextLost = (e: Event) => {
+        e.preventDefault()
+        setNotice(
+          'Tampilan peta terganggu. Muat ulang halaman jika peta tetap kosong.',
+        )
+      }
+      /** Clears the WebGL warning and redraws the map once the context returns. */
+      const onContextRestored = () => {
+        setNotice(null)
+        m.triggerRepaint()
+      }
+      canvas.addEventListener('webglcontextlost', onContextLost)
+      canvas.addEventListener('webglcontextrestored', onContextRestored)
+      cleanupCanvas = () => {
+        canvas.removeEventListener('webglcontextlost', onContextLost)
+        canvas.removeEventListener('webglcontextrestored', onContextRestored)
+      }
       map.current = m
     })
     return () => {
       cancelled = true
       cancelAnimationFrame(frame.current)
+      cleanupCanvas?.()
       map.current?.remove()
       map.current = null
     }
@@ -1505,6 +1558,9 @@ export function RouteMap({
     const shown: Array<Bus> = []
     for (const b of fleetRef.current.values()) {
       if (!codes.has(b.route_code)) continue
+      if (!Number.isFinite(b.latitude) || !Number.isFinite(b.longitude)) {
+        continue
+      }
       perRoute.set(b.route_code, (perRoute.get(b.route_code) ?? 0) + 1)
       if (!pick.size || pick.has(b.route_code)) shown.push(b)
     }
@@ -1550,7 +1606,8 @@ export function RouteMap({
     for (const bus of shown) {
       const no = bus.bus_body_no
       seen.add(no)
-      bearings.set(no, bus.bearing)
+      const bearing = Number.isFinite(bus.bearing) ? bus.bearing : 0
+      bearings.set(no, bearing)
       const to: Vec = [bus.longitude, bus.latitude]
       const k = Math.cos((bus.latitude * Math.PI) / 180)
       const g = glides.current.get(no)
@@ -1579,7 +1636,7 @@ export function RouteMap({
               ? 0
               : Math.min(GLIDE_MAX_MS, Math.max(GLIDE_MIN_MS, iv || GLIDE_MS)),
             iv,
-            h: g?.h ?? bus.bearing,
+            h: g?.h ?? bearing,
             moved: (g?.moved ?? false) || (!jump && d > 3),
           }),
         )
@@ -1829,16 +1886,12 @@ export function RouteMap({
       ? 0
       : 600
     if (path.length > 1) {
-      const lons = path.map(([lon]) => lon)
-      const lats = path.map(([, lat]) => lat)
-      m.fitBounds(
-        [
-          [Math.min(...lons), Math.min(...lats)],
-          [Math.max(...lons), Math.max(...lats)],
-        ],
-        { padding, duration, maxZoom: 16 },
-      )
-    } else {
+      const b = pathBounds(path)
+      if (b) m.fitBounds(b, { padding, duration, maxZoom: 16 })
+    } else if (
+      Number.isFinite(bus.longitude) &&
+      Number.isFinite(bus.latitude)
+    ) {
       m.easeTo({ center: [bus.longitude, bus.latitude], padding, duration })
     }
   }, [selectedBus, ready])
@@ -1862,6 +1915,7 @@ export function RouteMap({
     fetch(`${API}/routes${qs}`, { signal: ctrl.signal })
       .then((r) => (r.ok ? r.json() : Promise.reject(r)))
       .then((d: { routes: Array<Route> }) => {
+        if (ctrl.signal.aborted) return
         routesRef.current = d.routes
         setRouteList(d.routes)
         const m = map.current
@@ -1961,6 +2015,7 @@ export function RouteMap({
     fetch(`${API}/stops${qs}`, { signal: ctrl.signal })
       .then((r) => (r.ok ? r.json() : Promise.reject(r)))
       .then((d: { stops: Array<Stop> }) => {
+        if (ctrl.signal.aborted) return
         stopsRef.current = d.stops
         drawStops()
       })
