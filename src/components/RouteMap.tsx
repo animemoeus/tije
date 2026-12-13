@@ -2375,8 +2375,8 @@ export function RouteMap({
           >
             <ul className="m-0 list-disc space-y-1.5 pl-4 text-sm leading-snug text-[var(--ink-soft)]">
               <li>
-                Posisi bus di peta memiliki jeda sekitar 1–5 detik dari lokasi
-                aslinya.
+                Posisi bus di peta memiliki jeda sekitar 1 sampai 5 detik dari
+                lokasi aslinya.
               </li>
               <li>
                 Beberapa bus mungkin tidak muncul di peta karena fitur lokasi
