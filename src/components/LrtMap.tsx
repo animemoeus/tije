@@ -43,6 +43,8 @@ import {
   VEHICLE_3D_ZOOM,
   createBus3DLayer,
 } from './Bus3DLayer'
+import { createSkyboxLayer, skyboxPaletteFromMapTime } from './SkyboxLayer'
+import type { SkyboxLayerHandle } from './SkyboxLayer'
 import type { Bus3DLayerHandle, VehicleCarPose } from './Bus3DLayer'
 import { ChristmasSnow } from './ChristmasSnow'
 import { CompassControl } from './CompassControl'
@@ -1564,6 +1566,7 @@ export function LrtMap({
     new Map<string, { feature: TrainFeature; train: LrtTrain }>(),
   )
   const train3DRef = useRef<Bus3DLayerHandle | null>(null)
+  const skyboxRef = useRef<SkyboxLayerHandle | null>(null)
   const [trainCounts, setTrainCounts] = useState<{
     perRoute: Map<string, number>
     shown: number
@@ -1698,6 +1701,7 @@ export function LrtMap({
       })
       applyLrtLayerPalette(m, palette, selectedTrainRef.current)
       train3DRef.current?.setLighting(palette.bus3d)
+      skyboxRef.current?.setPalette(skyboxPaletteFromMapTime(palette))
     })
     return () => {
       if (timeApplyRafRef.current !== 0) {
@@ -2278,6 +2282,13 @@ export function LrtMap({
           'water',
         )
         const labels = m.getStyle().layers.find((l) => l.type === 'symbol')?.id
+        const firstLayerId = m.getStyle().layers[0]?.id
+
+        const skybox = createSkyboxLayer()
+        skybox.setPalette(skyboxPaletteFromMapTime(initialPalette))
+        skybox.setEnabled(followTrainRef.current)
+        skyboxRef.current = skybox
+        m.addLayer(skybox.layer, firstLayerId)
         m.setLight({
           anchor: 'viewport',
           color: '#ffffff',
@@ -3216,10 +3227,16 @@ export function LrtMap({
       cancelAnimationFrame(frame.current)
       cleanupCanvas?.()
       train3DRef.current = null
+      skyboxRef.current = null
       map.current?.remove()
       map.current = null
     }
   }, [])
+
+  useEffect(() => {
+    if (!ready) return
+    skyboxRef.current?.setEnabled(followTrain)
+  }, [followTrain, ready])
 
   useEffect(() => {
     if (!feedUrl) {

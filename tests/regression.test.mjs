@@ -18,6 +18,13 @@ import {
   getLrtCarMeshes,
   getVehicleMeshes,
 } from '../src/components/vehicleMeshes.ts'
+import {
+  SKYBOX_PITCH_FULL,
+  SKYBOX_PITCH_START,
+  createSkyboxLayer,
+  skyboxOpacityForPitch,
+  skyboxPaletteFromMapTime,
+} from '../src/components/SkyboxLayer.ts'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -346,5 +353,66 @@ test('LRT Open Graph, SEO metadata, and sitemap contracts', () => {
   assert.ok(
     seoSrc.includes(`DEFAULT_LRT_OPERATOR_PARAM = '${expectedOps}'`),
     `src/seo.ts DEFAULT_LRT_OPERATOR_PARAM out of sync with src/api.ts (${expectedOps})`,
+  )
+})
+
+test('static follow skybox layer contract and map wiring', () => {
+  assert.equal(skyboxOpacityForPitch(0), 0)
+  assert.equal(skyboxOpacityForPitch(SKYBOX_PITCH_START), 0)
+  assert.equal(skyboxOpacityForPitch(SKYBOX_PITCH_FULL), 1)
+  assert.equal(skyboxOpacityForPitch(72), 1)
+  const midLow = skyboxOpacityForPitch(
+    SKYBOX_PITCH_START + (SKYBOX_PITCH_FULL - SKYBOX_PITCH_START) * 0.25,
+  )
+  const mid = skyboxOpacityForPitch(
+    (SKYBOX_PITCH_START + SKYBOX_PITCH_FULL) / 2,
+  )
+  const midHigh = skyboxOpacityForPitch(
+    SKYBOX_PITCH_START + (SKYBOX_PITCH_FULL - SKYBOX_PITCH_START) * 0.75,
+  )
+  assert.ok(midLow > 0 && midLow < mid && mid < midHigh && midHigh < 1)
+
+  const handle = createSkyboxLayer()
+  assert.equal(handle.layer.id, 'follow-skybox')
+  assert.equal(handle.layer.type, 'custom')
+  assert.equal(handle.layer.renderingMode, '2d')
+
+  for (const [file, followVar] of [
+    ['src/components/RouteMap.tsx', 'followBus'],
+    ['src/components/LrtMap.tsx', 'followTrain'],
+  ]) {
+    const src = readSource(file)
+    assert.match(src, /\bcreateSkyboxLayer\(/)
+    assert.match(src, /m\.addLayer\(skybox\.layer,\s*firstLayerId\)/)
+    assert.match(src, /skyboxPaletteFromMapTime\(/)
+    assert.match(src, /skyboxRef\.current\?\.setPalette\(/)
+    assert.match(
+      src,
+      new RegExp(`skyboxRef\\.current\\?\\.setEnabled\\(${followVar}\\)`),
+    )
+  }
+
+  const daySky = skyboxPaletteFromMapTime(evaluateMapTimePalette(12 * 60))
+  assert.equal(daySky.darkness, 0)
+  assert.equal(daySky.uiTone, 'light')
+
+  for (const minute of [325, 1085]) {
+    const twilightSky = skyboxPaletteFromMapTime(evaluateMapTimePalette(minute))
+    assert.ok(
+      twilightSky.darkness > 0.5 && twilightSky.darkness < 0.8,
+      `expected twilight darkness in (0.5, 0.8) at minute ${minute}, got ${twilightSky.darkness}`,
+    )
+    assert.ok(
+      twilightSky.sunColor[0] > twilightSky.sunColor[2],
+      `expected warm sunColor at minute ${minute}, got ${twilightSky.sunColor}`,
+    )
+  }
+
+  const nightSky = skyboxPaletteFromMapTime(evaluateMapTimePalette(22 * 60))
+  assert.equal(nightSky.darkness, 1)
+  assert.equal(nightSky.uiTone, 'dark')
+  assert.ok(
+    relativeLuminance(nightSky.skyColor) < 0.05,
+    `expected dark night skyColor luminance < 0.05, got ${nightSky.skyColor}`,
   )
 })
