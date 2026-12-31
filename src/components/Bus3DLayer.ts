@@ -1,4 +1,6 @@
 import type { CustomLayerInterface, Map as MlMap } from 'maplibre-gl'
+import { DAY_MINUTES, evaluateMapTimePalette } from '#/mapTime'
+import type { Bus3DLighting } from '#/mapTime'
 import { BalloonPhysicsWorld, paintBalloonSprite } from './balloonPhysics'
 import type { BalloonCollisionBody, BalloonSprite } from './balloonPhysics'
 import { getVehicleMeshes } from './vehicleMeshes'
@@ -28,7 +30,7 @@ export type Bus3DSource = {
 export type Bus3DLayerHandle = {
   layer: CustomLayerInterface
   setSelected: (busNo: string | null) => void
-  setDarkMode: (dark: boolean) => void
+  setLighting: (lighting: Bus3DLighting) => void
   repaint: () => void
   hitTestBalloon: (screenX: number, screenY: number) => Array<string>
 }
@@ -81,9 +83,6 @@ const MIN_RISE_PX_KNOTS: Array<[number, number]> = [
 
 const DEFAULT_COLOR: [number, number, number] = [0, 0.337, 0.651]
 const VEHICLE_KINDS: Array<VehicleKind> = ['brt', 'bus', 'mikrotrans']
-
-// Key light direction toward top-left (NW + up) in MapLibre Mercator (+X East, +Y South, +Z Up).
-const SUN_DIR: [number, number, number] = normalize3(-0.42, -0.52, 0.74)
 
 // Scale curve knots: [zoom, visualScaleMultiplier].
 const SCALE_KNOTS: Array<[number, number]> = [
@@ -158,7 +157,13 @@ precision highp float;
 
 uniform vec3 u_cameraPos;
 uniform vec3 u_sunDir;
-uniform float u_dark;
+uniform vec3 u_sunColor;
+uniform vec3 u_hemiGround;
+uniform vec3 u_hemiSky;
+uniform vec3 u_glassSkyLow;
+uniform vec3 u_glassSkyHigh;
+uniform vec4 u_lightParams;
+uniform float u_glassSpecWeight;
 
 in vec3 v_worldPos;
 in vec3 v_normal;
@@ -177,39 +182,32 @@ void main() {
   vec3 lit;
 
   if (v_mat < -1.5) {
-    // Emissive lights and LED destination sign glow stronger in dark mode.
-    float boost = mix(1.06, 1.25, u_dark);
-    lit = clamp(v_color * boost, 0.0, 1.0);
+    // Emissive lights and LED destination sign glow stronger during dusk and night.
+    lit = clamp(v_color * u_lightParams.w, 0.0, 1.0);
   } else if (v_mat < -0.5) {
     // Glossy tinted glass with sky reflection gradient, Fresnel lift, and crisp sun specular.
     vec3 halfVec = normalize(u_sunDir + viewDir);
     vec3 refl = reflect(-viewDir, n);
     float skyFactor = smoothstep(-0.2, 0.8, refl.z);
-    vec3 daySky = mix(vec3(0.28, 0.34, 0.42), vec3(0.76, 0.87, 0.99), skyFactor);
-    vec3 nightSky = mix(vec3(0.08, 0.11, 0.16), vec3(0.22, 0.31, 0.46), skyFactor);
-    vec3 skyTint = mix(daySky, nightSky, u_dark);
+    vec3 skyTint = mix(u_glassSkyLow, u_glassSkyHigh, skyFactor);
     vec3 base = mix(vec3(0.08, 0.13, 0.2), v_color, 0.35);
     float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0);
     float spec = pow(max(dot(n, halfVec), 0.0), 48.0);
     float ao = mix(0.84, 1.0, smoothstep(0.0, 1.1, v_localZ));
-    float specWeight = mix(0.72, 0.5, u_dark);
-    lit = (mix(base, skyTint, 0.26 + 0.42 * fresnel) + vec3(1.0, 0.97, 0.92) * (spec * specWeight)) * ao;
+    lit = (mix(base, skyTint, 0.26 + 0.42 * fresnel) + u_sunColor * (spec * u_glassSpecWeight)) * ao;
   } else {
     // Matte-lacquered diffuse body and trim with hemisphere ambient and ground-proximity AO.
     vec3 base = mix(v_color, v_routeColor, clamp(v_mat, 0.0, 1.0));
     float rawNdotL = dot(n, u_sunDir);
     float diffuse = max(rawNdotL, 0.0);
     float wrap = rawNdotL * 0.5 + 0.5;
-    vec3 dayHemi = mix(vec3(0.68, 0.66, 0.63), vec3(0.84, 0.9, 0.98), n.z * 0.5 + 0.5);
-    vec3 nightHemi = mix(vec3(0.26, 0.3, 0.38), vec3(0.46, 0.54, 0.68), n.z * 0.5 + 0.5);
-    vec3 hemi = mix(dayHemi, nightHemi, u_dark);
-    vec3 sunColor = mix(vec3(1.0, 0.97, 0.91), vec3(0.78, 0.86, 1.0), u_dark);
+    vec3 hemi = mix(u_hemiGround, u_hemiSky, n.z * 0.5 + 0.5);
     vec3 halfVec = normalize(u_sunDir + viewDir);
-    float spec = pow(max(dot(n, halfVec), 0.0), 22.0) * mix(0.13, 0.16, u_dark);
+    float spec = pow(max(dot(n, halfVec), 0.0), 22.0) * u_lightParams.z;
     float ao = mix(0.72, 1.0, smoothstep(0.0, 0.95, v_localZ));
-    float rim = pow(1.0 - max(dot(n, viewDir), 0.0), 2.5) * v_selected * mix(0.2, 0.34, u_dark);
-    vec3 shade = hemi * mix(0.48 + 0.16 * wrap, 0.72 + 0.18 * wrap, u_dark) + sunColor * (diffuse * mix(0.58, 0.42, u_dark));
-    lit = (base * shade + sunColor * spec + mix(v_routeColor, vec3(1.0), 0.5) * rim) * ao;
+    float rim = pow(1.0 - max(dot(n, viewDir), 0.0), 2.5) * v_selected * 0.24;
+    vec3 shade = hemi * (u_lightParams.x + 0.16 * wrap) + u_sunColor * (diffuse * u_lightParams.y);
+    lit = (base * shade + u_sunColor * spec + mix(v_routeColor, vec3(1.0), 0.5) * rim) * ao;
   }
 
   lit = clamp(lit, 0.0, 1.0);
@@ -231,6 +229,7 @@ layout(location = 6) in float i_selected;
 layout(location = 7) in float i_ping;
 
 uniform mat4 u_matrix;
+uniform vec2 u_shadowShift;
 
 out vec2 v_localMeters;
 out vec2 v_halfSize;
@@ -252,9 +251,9 @@ void main() {
   vec2 extent = i_halfSize + vec2(pad);
   vec2 localPos = a_quad * extent;
 
-  // Offset shadow slightly opposite the NW key light (SE in Mercator: +X East, +Y South).
-  float shadowShiftX = 0.24 * scale;
-  float shadowShiftY = 0.24 * scale;
+  // Offset shadow opposite the active sun direction in Mercator coordinates.
+  float shadowShiftX = u_shadowShift.x * scale;
+  float shadowShiftY = u_shadowShift.y * scale;
   vec2 rotated = vec2(
     localPos.x * c + localPos.y * s,
     localPos.x * s - localPos.y * c
@@ -278,6 +277,8 @@ void main() {
 const SHADOW_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 
+uniform float u_shadowAlpha;
+
 in vec2 v_localMeters;
 in vec2 v_halfSize;
 in float v_alpha;
@@ -296,7 +297,8 @@ void main() {
   float radius = min(v_halfSize.x, v_halfSize.y) * 0.45;
   float d = sdRoundRect(v_localMeters, v_halfSize + vec2(0.1), radius);
 
-  float shadowAlpha = smoothstep(0.62, -0.35, d) * (v_selected > 0.5 ? 0.44 : 0.38);
+  float targetAlpha = v_selected > 0.5 ? min(0.75, u_shadowAlpha + 0.06) : u_shadowAlpha;
+  float shadowAlpha = smoothstep(0.62, -0.35, d) * targetAlpha;
   vec3 shadowColor = vec3(0.06, 0.09, 0.14);
   vec3 rgb = shadowColor * shadowAlpha;
   float a = shadowAlpha;
@@ -402,7 +404,8 @@ void main() {
 const STRING_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 
-uniform float u_dark;
+uniform vec3 u_stringHalo;
+uniform vec3 u_stringCore;
 
 in float v_distPx;
 in float v_t;
@@ -420,10 +423,8 @@ void main() {
   float haloCov = 1.0 - smoothstep(v_haloHalfPx - aa, v_haloHalfPx + aa, d);
   float coreCov = 1.0 - smoothstep(v_coreHalfPx - aa, v_coreHalfPx + aa, d);
   float roofCap = smoothstep(0.0, 0.035, v_t);
-  vec3 haloColor = mix(vec3(1.0), vec3(0.08, 0.11, 0.16), u_dark);
-  vec3 dayCore = mix(vec3(0.22, 0.28, 0.36), vec3(0.14, 0.2, 0.3), v_selected);
-  vec3 nightCore = mix(vec3(0.82, 0.88, 0.96), vec3(1.0), v_selected);
-  vec3 coreColor = mix(dayCore, nightCore, u_dark);
+  vec3 haloColor = u_stringHalo;
+  vec3 coreColor = mix(u_stringCore, vec3(1.0) - u_stringHalo, v_selected * 0.22);
   vec3 rgb = mix(haloColor, coreColor, coreCov);
   float baseAlpha = mix(0.65, 0.9, coreCov) * haloCov * roofCap;
   float finalAlpha = baseAlpha * v_alpha;
@@ -461,6 +462,7 @@ precision highp float;
 
 uniform sampler2D u_tex;
 uniform float u_alpha;
+uniform vec3 u_tint;
 
 in vec2 v_uv;
 
@@ -468,7 +470,7 @@ out vec4 outColor;
 
 void main() {
   vec4 texel = texture(u_tex, v_uv);
-  outColor = texel * u_alpha;
+  outColor = vec4(texel.rgb * u_tint * u_alpha, texel.a * u_alpha);
 }
 `
 
@@ -565,9 +567,17 @@ type GlResources = {
   bodyMatrixLoc: WebGLUniformLocation | null
   bodyCameraPosLoc: WebGLUniformLocation | null
   bodySunDirLoc: WebGLUniformLocation | null
-  bodyDarkLoc: WebGLUniformLocation | null
+  bodySunColorLoc: WebGLUniformLocation | null
+  bodyHemiGroundLoc: WebGLUniformLocation | null
+  bodyHemiSkyLoc: WebGLUniformLocation | null
+  bodyGlassSkyLowLoc: WebGLUniformLocation | null
+  bodyGlassSkyHighLoc: WebGLUniformLocation | null
+  bodyLightParamsLoc: WebGLUniformLocation | null
+  bodyGlassSpecWeightLoc: WebGLUniformLocation | null
   shadowProgram: WebGLProgram
   shadowMatrixLoc: WebGLUniformLocation | null
+  shadowShiftLoc: WebGLUniformLocation | null
+  shadowAlphaLoc: WebGLUniformLocation | null
   shadowVao: WebGLVertexArrayObject
   shadowQuadBuffer: WebGLBuffer
   shadowInstances: InstanceBuffer
@@ -575,7 +585,8 @@ type GlResources = {
   stringMatrixLoc: WebGLUniformLocation | null
   stringViewportLoc: WebGLUniformLocation | null
   stringScaleLoc: WebGLUniformLocation | null
-  stringDarkLoc: WebGLUniformLocation | null
+  stringHaloLoc: WebGLUniformLocation | null
+  stringCoreLoc: WebGLUniformLocation | null
   stringVao: WebGLVertexArrayObject
   stringSegBuffer: WebGLBuffer
   stringVertexCount: number
@@ -589,16 +600,11 @@ type GlResources = {
   balloonTiltLoc: WebGLUniformLocation | null
   balloonTexLoc: WebGLUniformLocation | null
   balloonAlphaLoc: WebGLUniformLocation | null
+  balloonTintLoc: WebGLUniformLocation | null
   balloonVao: WebGLVertexArrayObject
   balloonQuadBuffer: WebGLBuffer
   balloonTextures: Map<string, BalloonTexture>
   meshes: Record<VehicleKind, MeshGpuState>
-}
-
-/** Normalizes a 3D vector tuple. */
-function normalize3(x: number, y: number, z: number): [number, number, number] {
-  const len = Math.hypot(x, y, z) || 1
-  return [x / len, y / len, z / len]
 }
 
 /** Converts longitude in degrees to Web Mercator X in [0, 1]. */
@@ -1365,9 +1371,20 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
     bodyMatrixLoc: gl.getUniformLocation(bodyProgram, 'u_matrix'),
     bodyCameraPosLoc: gl.getUniformLocation(bodyProgram, 'u_cameraPos'),
     bodySunDirLoc: gl.getUniformLocation(bodyProgram, 'u_sunDir'),
-    bodyDarkLoc: gl.getUniformLocation(bodyProgram, 'u_dark'),
+    bodySunColorLoc: gl.getUniformLocation(bodyProgram, 'u_sunColor'),
+    bodyHemiGroundLoc: gl.getUniformLocation(bodyProgram, 'u_hemiGround'),
+    bodyHemiSkyLoc: gl.getUniformLocation(bodyProgram, 'u_hemiSky'),
+    bodyGlassSkyLowLoc: gl.getUniformLocation(bodyProgram, 'u_glassSkyLow'),
+    bodyGlassSkyHighLoc: gl.getUniformLocation(bodyProgram, 'u_glassSkyHigh'),
+    bodyLightParamsLoc: gl.getUniformLocation(bodyProgram, 'u_lightParams'),
+    bodyGlassSpecWeightLoc: gl.getUniformLocation(
+      bodyProgram,
+      'u_glassSpecWeight',
+    ),
     shadowProgram,
     shadowMatrixLoc: gl.getUniformLocation(shadowProgram, 'u_matrix'),
+    shadowShiftLoc: gl.getUniformLocation(shadowProgram, 'u_shadowShift'),
+    shadowAlphaLoc: gl.getUniformLocation(shadowProgram, 'u_shadowAlpha'),
     shadowVao: shadow.vao,
     shadowQuadBuffer: shadow.quadBuffer,
     shadowInstances: shadow.instances,
@@ -1375,7 +1392,8 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
     stringMatrixLoc: gl.getUniformLocation(stringProgram, 'u_matrix'),
     stringViewportLoc: gl.getUniformLocation(stringProgram, 'u_viewport'),
     stringScaleLoc: gl.getUniformLocation(stringProgram, 'u_stringScale'),
-    stringDarkLoc: gl.getUniformLocation(stringProgram, 'u_dark'),
+    stringHaloLoc: gl.getUniformLocation(stringProgram, 'u_stringHalo'),
+    stringCoreLoc: gl.getUniformLocation(stringProgram, 'u_stringCore'),
     stringVao: stringRes.vao,
     stringSegBuffer: stringRes.segBuffer,
     stringVertexCount: stringRes.vertexCount,
@@ -1389,6 +1407,7 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
     balloonTiltLoc: gl.getUniformLocation(balloonProgram, 'u_tilt'),
     balloonTexLoc: gl.getUniformLocation(balloonProgram, 'u_tex'),
     balloonAlphaLoc: gl.getUniformLocation(balloonProgram, 'u_alpha'),
+    balloonTintLoc: gl.getUniformLocation(balloonProgram, 'u_tint'),
     balloonVao: balloonRes.vao,
     balloonQuadBuffer: balloonRes.quadBuffer,
     balloonTextures: new Map(),
@@ -1521,7 +1540,7 @@ export function createBus3DLayer(
 
   let map: MlMap | null = null
   let selectedId: string | null = null
-  let darkMode = false
+  let lighting: Bus3DLighting = evaluateMapTimePalette(DAY_MINUTES, false).bus3d
   let resources: GlResources | null = null
   let initFailed = false
   let lastFrameMs = 0
@@ -1582,10 +1601,9 @@ export function createBus3DLayer(
     repaint()
   }
 
-  /** Switches 3D vehicle lighting and tether string colors between light and dark palettes. */
-  function setDarkMode(dark: boolean): void {
-    if (darkMode === dark) return
-    darkMode = dark
+  /** Updates time-of-day lighting uniforms and triggers a repaint when 3D vehicles are visible. */
+  function setLighting(next: Bus3DLighting): void {
+    lighting = next
     repaint()
   }
 
@@ -2002,6 +2020,16 @@ export function createBus3DLayer(
       if (resources.shadowMatrixLoc) {
         gl.uniformMatrix4fv(resources.shadowMatrixLoc, false, rteMatrix32)
       }
+      if (resources.shadowShiftLoc) {
+        gl.uniform2f(
+          resources.shadowShiftLoc,
+          lighting.shadowShift[0],
+          lighting.shadowShift[1],
+        )
+      }
+      if (resources.shadowAlphaLoc) {
+        gl.uniform1f(resources.shadowAlphaLoc, lighting.shadowAlpha)
+      }
       gl.bindVertexArray(resources.shadowVao)
       uploadInstanceBuffer(gl, shadowInstances)
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, shadowInstances.count)
@@ -2016,13 +2044,62 @@ export function createBus3DLayer(
       if (resources.bodySunDirLoc) {
         gl.uniform3f(
           resources.bodySunDirLoc,
-          SUN_DIR[0],
-          SUN_DIR[1],
-          SUN_DIR[2],
+          lighting.sunDir[0],
+          lighting.sunDir[1],
+          lighting.sunDir[2],
         )
       }
-      if (resources.bodyDarkLoc) {
-        gl.uniform1f(resources.bodyDarkLoc, darkMode ? 1 : 0)
+      if (resources.bodySunColorLoc) {
+        gl.uniform3f(
+          resources.bodySunColorLoc,
+          lighting.sunColor[0],
+          lighting.sunColor[1],
+          lighting.sunColor[2],
+        )
+      }
+      if (resources.bodyHemiGroundLoc) {
+        gl.uniform3f(
+          resources.bodyHemiGroundLoc,
+          lighting.hemiGround[0],
+          lighting.hemiGround[1],
+          lighting.hemiGround[2],
+        )
+      }
+      if (resources.bodyHemiSkyLoc) {
+        gl.uniform3f(
+          resources.bodyHemiSkyLoc,
+          lighting.hemiSky[0],
+          lighting.hemiSky[1],
+          lighting.hemiSky[2],
+        )
+      }
+      if (resources.bodyGlassSkyLowLoc) {
+        gl.uniform3f(
+          resources.bodyGlassSkyLowLoc,
+          lighting.glassSkyLow[0],
+          lighting.glassSkyLow[1],
+          lighting.glassSkyLow[2],
+        )
+      }
+      if (resources.bodyGlassSkyHighLoc) {
+        gl.uniform3f(
+          resources.bodyGlassSkyHighLoc,
+          lighting.glassSkyHigh[0],
+          lighting.glassSkyHigh[1],
+          lighting.glassSkyHigh[2],
+        )
+      }
+      if (resources.bodyLightParamsLoc) {
+        gl.uniform4f(
+          resources.bodyLightParamsLoc,
+          lighting.ambientWeight,
+          lighting.diffuseWeight,
+          lighting.specWeight,
+          lighting.emissiveBoost,
+        )
+      }
+      if (resources.bodyGlassSpecWeightLoc) {
+        gl.uniform1f(resources.bodyGlassSpecWeightLoc, lighting.glassSpecWeight)
       }
 
       const isFading = fadeOpacity < 0.999
@@ -2148,8 +2225,21 @@ export function createBus3DLayer(
         if (resources.stringScaleLoc) {
           gl.uniform1f(resources.stringScaleLoc, stringScale)
         }
-        if (resources.stringDarkLoc) {
-          gl.uniform1f(resources.stringDarkLoc, darkMode ? 1 : 0)
+        if (resources.stringHaloLoc) {
+          gl.uniform3f(
+            resources.stringHaloLoc,
+            lighting.stringHalo[0],
+            lighting.stringHalo[1],
+            lighting.stringHalo[2],
+          )
+        }
+        if (resources.stringCoreLoc) {
+          gl.uniform3f(
+            resources.stringCoreLoc,
+            lighting.stringCore[0],
+            lighting.stringCore[1],
+            lighting.stringCore[2],
+          )
         }
         gl.bindVertexArray(resources.stringVao)
 
@@ -2190,6 +2280,14 @@ export function createBus3DLayer(
         }
         if (resources.balloonTexLoc) {
           gl.uniform1i(resources.balloonTexLoc, 0)
+        }
+        if (resources.balloonTintLoc) {
+          gl.uniform3f(
+            resources.balloonTintLoc,
+            lighting.balloonTint[0],
+            lighting.balloonTint[1],
+            lighting.balloonTint[2],
+          )
         }
         gl.activeTexture(gl.TEXTURE0)
         gl.bindVertexArray(resources.balloonVao)
@@ -2252,5 +2350,5 @@ export function createBus3DLayer(
     },
   }
 
-  return { layer, setSelected, setDarkMode, repaint, hitTestBalloon }
+  return { layer, setSelected, setLighting, repaint, hitTestBalloon }
 }
