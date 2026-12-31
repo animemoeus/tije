@@ -132,15 +132,19 @@ export function MapModeControl({
         aria-expanded={open}
         aria-controls={menuId}
         aria-label={`Mode peta: ${chipLabel}`}
+        title={`Mode peta: ${chipLabel}`}
         onClick={() => setOpen((prev) => !prev)}
-        className={`flex h-11 max-w-full cursor-pointer items-center gap-1.5 rounded-full px-3.5 text-sm font-semibold shadow-[var(--shadow)] transition-colors duration-150 md:h-10 ${
+        className={`flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full shadow-[var(--shadow)] transition-colors duration-150 md:h-10 md:w-10 ${
           open || mode !== 'day'
             ? 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]'
             : 'bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--field)]'
         } ${FOCUS_RING}`}
       >
-        <ModeIcon mode={mode} isDark={isDark} />
-        <span className="truncate whitespace-nowrap">{chipLabel}</span>
+        <ModeIcon
+          mode={mode}
+          isDark={isDark}
+          className="h-[18px] w-[18px] shrink-0"
+        />
       </button>
 
       {open && (
@@ -148,7 +152,7 @@ export function MapModeControl({
           id={menuId}
           role="radiogroup"
           aria-label="Mode tampilan peta"
-          className="fade-in absolute left-0 top-[calc(100%+0.5rem)] z-30 flex w-60 flex-col gap-1 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow)] md:left-auto md:right-0"
+          className="fade-in absolute left-1/2 top-[calc(100%+0.5rem)] z-30 flex w-60 -translate-x-1/2 flex-col gap-1 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow)] md:left-auto md:right-0 md:translate-x-0"
         >
           {options.map((opt) => {
             const selected = mode === opt.value

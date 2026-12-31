@@ -4,7 +4,6 @@ import type {
   ExpressionSpecification,
   GeoJSONFeatureDiff,
   GeoJSONSource,
-  LngLat,
   Map as MlMap,
   Marker,
 } from 'maplibre-gl'
@@ -135,11 +134,6 @@ const MAX_3D_PITCH = 55
 const CHASE_BUS_ZOOM = 18.5
 const CHASE_PITCH = 72
 const CHASE_PITCH_FULL_ZOOM = 18.0
-// First-person driver-seat camera settings looking forward down the road.
-const DRIVER_MAX_ZOOM = 22.5
-const DRIVER_FRONT_OFFSET_M = 5.0
-const DRIVER_EYE_ALT_M = 3.2
-const DRIVER_LOOK_AHEAD_M = 30.0
 const ZERO_PADDING = { top: 0, right: 0, bottom: 0, left: 0 }
 // The user's dot and accuracy circle, Google Maps blue.
 const USER_COLOR = '#1a73e8'
@@ -215,61 +209,15 @@ function chasePitchForZoom(zoom: number): number {
   return CHASE_PITCH * t * t * (3 - 2 * t)
 }
 
-/** Shifts `[lon, lat]` by `distM` metres along `bearingDeg` (clockwise from North). */
-function offsetLngLat(
-  at: Vec,
-  distM: number,
-  bearingDeg: number,
-): [number, number] {
-  const rad = (bearingDeg * Math.PI) / 180
-  const dLat = (Math.cos(rad) * distM) / M_PER_DEG
-  const cosLat = Math.max(0.01, Math.cos((at[1] * Math.PI) / 180))
-  const dLon = (Math.sin(rad) * distM) / (M_PER_DEG * cosLat)
-  return [at[0] + dLon, at[1] + dLat]
-}
-
-/** Computes first-person driver-seat camera options looking down the road ahead. */
-function driverCameraOptions(m: MlMap, at: Vec, bearingDeg: number) {
-  const eye = offsetLngLat(at, DRIVER_FRONT_OFFSET_M, bearingDeg)
-  const ahead = offsetLngLat(
-    at,
-    DRIVER_FRONT_OFFSET_M + DRIVER_LOOK_AHEAD_M,
-    bearingDeg,
-  )
-  // MapLibre's runtime accepts LngLatLike here; its Map overload types LngLat.
-  return m.calculateCameraOptionsFromTo(
-    eye as unknown as LngLat,
-    DRIVER_EYE_ALT_M,
-    ahead as unknown as LngLat,
-    0,
-  )
-}
-
 /**
  * Computes camera padding while following a bus. Chase mode biases the bus to
- * the lower third; driver mode centers the horizon above any mobile sheet.
+ * the lower third so more of the route ahead stays visible.
  */
-function followPadding(m: MlMap, mode: FollowCameraMode) {
+function followPadding(m: MlMap, mode: FollowCameraMode, sheetExpanded = true) {
   const canvas = m.getCanvas()
   const canvasW = Math.max(1, canvas.clientWidth)
   const canvasH = Math.max(1, canvas.clientHeight)
   const desktop = matchMedia('(min-width: 768px)').matches
-  if (mode === 'driver') {
-    if (desktop) {
-      return {
-        top: 60,
-        right: 60,
-        bottom: 60,
-        left: Math.min(380, Math.round(canvasW * 0.38)),
-      }
-    }
-    return {
-      top: 60,
-      right: 0,
-      bottom: Math.round(canvasH * 0.45 + 32),
-      left: 0,
-    }
-  }
   const chase = mode === 'chase'
   if (desktop) {
     return {
@@ -279,6 +227,19 @@ function followPadding(m: MlMap, mode: FollowCameraMode) {
       right: 60,
       bottom: 60,
       left: Math.min(380, Math.round(canvasW * 0.42)),
+    }
+  }
+  if (!sheetExpanded) {
+    const bottom = Math.min(Math.round(canvasH * 0.28), 196)
+    return {
+      top: chase
+        ? Math.round(
+            Math.max(80, Math.min(canvasH * 0.36, canvasH - bottom - 160)),
+          )
+        : 80,
+      right: 24,
+      bottom,
+      left: 24,
     }
   }
   const bottom = Math.round(canvasH * 0.45 + 32)
@@ -1096,6 +1057,9 @@ export function RouteMap({
     'connecting',
   )
   const [selectedBus, setSelectedBus] = useState<string | null>(null)
+  const [busSheetOpen, setBusSheetOpen] = useState(true)
+  const busSheetOpenRef = useRef(true)
+  busSheetOpenRef.current = busSheetOpen
   const [followBus, setFollowBus] = useState(false)
   const followBusRef = useRef(false)
   followBusRef.current = followBus
@@ -1138,6 +1102,8 @@ export function RouteMap({
   // Disqus allows one thread per page, so it mounts in one place: a floating
   // card from md up, the bottom sheet below.
   const [wide, setWide] = useState(false)
+  const wideRef = useRef(false)
+  wideRef.current = wide
   useEffect(() => {
     const mq = window.matchMedia('(min-width: 48rem)')
     const sync = () => setWide(mq.matches)
@@ -1571,7 +1537,7 @@ export function RouteMap({
     return `${API}/buses?routes=${encodeURIComponent(codes)}`
   }, [routeCodes, allTypes])
 
-  /** Eases camera pitch, zoom, and padding back from chase or driver mode. */
+  /** Eases camera pitch, zoom, and padding back from chase mode. */
   const releaseFollowCamera = useCallback(
     (
       m: MlMap,
@@ -1591,7 +1557,6 @@ export function RouteMap({
       if (duration === 0) {
         pitchAnimatingRef.current = false
         m.easeTo({ zoom: targetZoom, pitch: targetPitch, padding, duration: 0 })
-        m.setMaxZoom(MAX_ZOOM)
         return
       }
       pitchAnimatingRef.current = true
@@ -1599,7 +1564,6 @@ export function RouteMap({
       pitchTimerRef.current = setTimeout(() => {
         pitchTimerRef.current = null
         pitchAnimatingRef.current = false
-        m.setMaxZoom(MAX_ZOOM)
       }, duration + 50)
     },
     [],
@@ -1630,7 +1594,6 @@ export function RouteMap({
       activeCameraModeRef.current = 'free'
       pitchAnimatingRef.current = false
       pendingPitchResetRef.current = false
-      map.current?.setMaxZoom(MAX_ZOOM)
     },
     [releaseFollowCamera],
   )
@@ -1642,9 +1605,55 @@ export function RouteMap({
     setFollowCamera('free')
   }, [])
 
+  /** Animates follow camera padding when the mobile bus sheet collapses or expands. */
+  const updateFollowPadding = useCallback((expanded: boolean) => {
+    const m = map.current
+    if (!m || !followBusRef.current) return
+    if (followTimerRef.current) {
+      clearTimeout(followTimerRef.current)
+      followTimerRef.current = null
+    }
+    const padding = followPadding(m, followCameraRef.current, expanded)
+    const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
+      ? 0
+      : 280
+    followSettledRef.current = false
+    if (duration === 0) {
+      m.setPadding(padding)
+      followSettledRef.current = true
+      syncBuses.current()
+      return
+    }
+    // Pause follow loop updates while MapLibre interpolates padding.
+    m.easeTo({ padding, duration })
+    followTimerRef.current = setTimeout(() => {
+      followTimerRef.current = null
+      if (followBusRef.current) {
+        followSettledRef.current = true
+        syncBuses.current()
+      }
+    }, duration + 50)
+  }, [])
+
+  /** Minimizes the mobile bus sheet to the compact follow bar without stopping follow. */
+  const minimizeBusSheet = useCallback(() => {
+    busSheetOpenRef.current = false
+    setBusSheetOpen(false)
+    if (followBusRef.current) updateFollowPadding(false)
+  }, [updateFollowPadding])
+
+  /** Expands the mobile bus sheet back to full bus details. */
+  const expandBusSheet = useCallback(() => {
+    busSheetOpenRef.current = true
+    setBusSheetOpen(true)
+    if (followBusRef.current) updateFollowPadding(true)
+  }, [updateFollowPadding])
+
   // A new route filter may hide the selected bus, so close its card.
   useEffect(() => {
     stopFollowBus()
+    busSheetOpenRef.current = true
+    setBusSheetOpen(true)
     setSelectedBus(null)
   }, [typeKey, stopFollowBus])
 
@@ -1689,12 +1698,9 @@ export function RouteMap({
         pitchWithRotate: false,
         touchPitch: false,
       })
-      // Skip override in driver view or while easing pitch so camera angles stay exact.
+      // Skip override while easing pitch so camera angles stay exact.
       m.setTransformCameraUpdate(({ zoom }) => {
-        if (
-          pitchAnimatingRef.current ||
-          activeCameraModeRef.current === 'driver'
-        ) {
+        if (pitchAnimatingRef.current) {
           return {}
         }
         return {
@@ -2484,6 +2490,8 @@ export function RouteMap({
           stopCard(name, halte, codes, routesRef.current, incoming, (code) => {
             opened.remove()
             stopFollowBus()
+            busSheetOpenRef.current = true
+            setBusSheetOpen(true)
             setSelectedBus(null)
             onRoutesChangeRef.current([code])
           }),
@@ -2522,14 +2530,28 @@ export function RouteMap({
         if (!items.length) {
           busPopup?.remove()
           busPopup = null
+          // On mobile while following, an empty map tap collapses the detail
+          // sheet or leaves the compact follow bar active instead of exiting.
+          if (!wideRef.current && followBusRef.current) {
+            if (busSheetOpenRef.current) minimizeBusSheet()
+            return
+          }
           stopFollowBus()
+          busSheetOpenRef.current = true
+          setBusSheetOpen(true)
           setSelectedBus(null)
           return
         }
         busPopup?.remove()
         busPopup = null
         if (items.length === 1) {
+          if (items[0].no === selectedBusRef.current) {
+            if (!wideRef.current && !busSheetOpenRef.current) expandBusSheet()
+            return
+          }
           stopFollowBus()
+          busSheetOpenRef.current = true
+          setBusSheetOpen(true)
           setSelectedBus(items[0].no)
           return
         }
@@ -2537,7 +2559,13 @@ export function RouteMap({
           e.lngLat,
           busPickerCard(items, (no) => {
             opened.remove()
+            if (no === selectedBusRef.current) {
+              if (!wideRef.current && !busSheetOpenRef.current) expandBusSheet()
+              return
+            }
             stopFollowBus()
+            busSheetOpenRef.current = true
+            setBusSheetOpen(true)
             setSelectedBus(no)
           }),
           12,
@@ -3101,7 +3129,7 @@ export function RouteMap({
             number,
           ]
           const mode = followCameraRef.current
-          if (mode === 'driver' || mode === 'chase') {
+          if (mode === 'chase') {
             const targetBearing = selEntry.feature.properties.bearing
             const curBearing = mm.getBearing()
             const bDiff = shortestAngleDelta(curBearing, targetBearing)
@@ -3114,17 +3142,7 @@ export function RouteMap({
                 ? targetBearing
                 : curBearing + bDiff * camTurn
             if (selectedMovedAt || Math.abs(bDiff) >= 0.05) {
-              if (mode === 'driver') {
-                const opts = driverCameraOptions(mm, selAt, nextBearing)
-                mm.jumpTo({
-                  center: opts.center,
-                  zoom: opts.zoom,
-                  pitch: opts.pitch,
-                  bearing: opts.bearing,
-                })
-              } else {
-                mm.jumpTo({ center: selAt, bearing: nextBearing })
-              }
+              mm.jumpTo({ center: selAt, bearing: nextBearing })
             }
             busy ||= Math.abs(bDiff) > FOLLOW_HEADING_STOP_EPS
           } else if (selectedMovedAt) {
@@ -3279,21 +3297,7 @@ export function RouteMap({
     }
   }, [selectedBus, ready])
 
-  // Hide the followed bus mesh and ping while viewing from its driver seat.
-  useEffect(() => {
-    const m = map.current
-    const hideBus = followBus && followCamera === 'driver' ? selectedBus : null
-    bus3DRef.current?.setHidden(hideBus)
-    if (m && ready && m.getLayer('bus-ping')) {
-      m.setLayoutProperty(
-        'bus-ping',
-        'visibility',
-        hideBus ? 'none' : 'visible',
-      )
-    }
-  }, [followBus, followCamera, selectedBus, ready])
-
-  /** Animates the map camera into free, chase, or driver follow mode. */
+  /** Animates the map camera into free or chase follow mode. */
   const applyFollowCamera = (mode: FollowCameraMode, durationMs: number) => {
     const m = map.current
     const sel = selectedBusRef.current
@@ -3317,27 +3321,14 @@ export function RouteMap({
     const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
       ? 0
       : durationMs
-    if (mode === 'driver') {
-      m.setMaxZoom(DRIVER_MAX_ZOOM)
-      const opts = driverCameraOptions(m, at, targetBearing)
-      m.easeTo({
-        center: opts.center,
-        zoom: opts.zoom,
-        pitch: opts.pitch,
-        bearing:
-          m.getBearing() +
-          shortestAngleDelta(m.getBearing(), opts.bearing ?? targetBearing),
-        padding: followPadding(m, 'driver'),
-        duration,
-      })
-    } else if (mode === 'chase') {
+    if (mode === 'chase') {
       m.easeTo({
         center: at,
         zoom: CHASE_BUS_ZOOM,
         pitch: CHASE_PITCH,
         bearing:
           m.getBearing() + shortestAngleDelta(m.getBearing(), targetBearing),
-        padding: followPadding(m, 'chase'),
+        padding: followPadding(m, 'chase', busSheetOpenRef.current),
         duration,
       })
     } else {
@@ -3349,13 +3340,12 @@ export function RouteMap({
         center: at,
         zoom: targetZoom,
         pitch: autoPitchForZoom(targetZoom),
-        padding: followPadding(m, 'free'),
+        padding: followPadding(m, 'free', busSheetOpenRef.current),
         duration,
       })
     }
     const settle = () => {
       pitchAnimatingRef.current = false
-      if (mode !== 'driver') m.setMaxZoom(MAX_ZOOM)
       if (followBusRef.current) {
         followSettledRef.current = true
         syncBuses.current()
@@ -3382,6 +3372,11 @@ export function RouteMap({
     }
     if (!busFeatures.current.has(sel)) return
     if (locMode.current === 'follow') setLocMode('free')
+    // Minimize before computing padding so mobile follow starts with a wide map view.
+    if (!wideRef.current) {
+      busSheetOpenRef.current = false
+      setBusSheetOpen(false)
+    }
     followBusRef.current = true
     setFollowBus(true)
     applyFollowCamera(followCameraRef.current, 650)
@@ -3396,17 +3391,8 @@ export function RouteMap({
     if (followBusRef.current) applyFollowCamera(next, 500)
   }
 
-  /** Toggles first-person driver-seat camera while following a bus. */
-  const toggleDriverCamera = () => {
-    const next: FollowCameraMode =
-      followCameraRef.current === 'driver' ? 'free' : 'driver'
-    followCameraRef.current = next
-    setFollowCamera(next)
-    if (followBusRef.current) applyFollowCamera(next, 550)
-  }
-
   /**
-   * Switches off chase or driver camera when the compass is clicked while following.
+   * Switches off chase camera when the compass is clicked while following.
    * Returns true when this handler also runs the combined reset animation.
    */
   const handleCompassResetNorth = (): boolean => {
@@ -3433,12 +3419,11 @@ export function RouteMap({
         bearing: 0,
         zoom: targetZoom,
         pitch: autoPitchForZoom(targetZoom),
-        padding: followPadding(m, 'free'),
+        padding: followPadding(m, 'free', busSheetOpenRef.current),
         duration,
       })
       const settle = () => {
         pitchAnimatingRef.current = false
-        m.setMaxZoom(MAX_ZOOM)
         if (followBusRef.current) {
           followSettledRef.current = true
           syncBuses.current()
@@ -3624,6 +3609,8 @@ export function RouteMap({
   const handleSelectSearchStop = (stop: Stop) => {
     if (!showStopsRef.current) onShowStopsChangeRef.current(true)
     stopFollowBus()
+    busSheetOpenRef.current = true
+    setBusSheetOpen(true)
     setSelectedBus(null)
     const m = map.current
     if (!m) return
@@ -3641,6 +3628,8 @@ export function RouteMap({
   /** Filters the map to a single route selected from search. */
   const handleSelectSearchRoute = (routeCode: string) => {
     stopFollowBus()
+    busSheetOpenRef.current = true
+    setBusSheetOpen(true)
     setSelectedBus(null)
     onRoutesChangeRef.current([routeCode])
   }
@@ -3697,7 +3686,7 @@ export function RouteMap({
       }
       if (followBusRef.current) stopFollowBus({ deferReset: true })
     }
-    /** Eases pitch, zoom, and padding back once a drag from chase or driver mode ends. */
+    /** Eases pitch, zoom, and padding back once a drag from chase mode ends. */
     const onDragEnd = () => {
       if (!pendingPitchResetRef.current) return
       pendingPitchResetRef.current = false
@@ -3724,7 +3713,9 @@ export function RouteMap({
       pendingPitchResetRef.current = false
       releaseFollowCamera(
         m,
-        followBusRef.current ? followPadding(m, 'free') : ZERO_PADDING,
+        followBusRef.current
+          ? followPadding(m, 'free', busSheetOpenRef.current)
+          : ZERO_PADDING,
         350,
       )
     }
@@ -4231,14 +4222,19 @@ export function RouteMap({
             onToggleFollow={toggleFollowBus}
             cameraMode={followCamera}
             onToggleChase={toggleChaseCamera}
-            onToggleDriver={toggleDriverCamera}
+            minimized={!wide && !busSheetOpen}
+            hidden={!wide && tab !== 'map'}
+            onMinimize={!wide ? minimizeBusSheet : undefined}
+            onExpand={!wide ? expandBusSheet : undefined}
             onClose={() => {
               stopFollowBus({ easeOut: true })
+              busSheetOpenRef.current = true
+              setBusSheetOpen(true)
               setSelectedBus(null)
             }}
           />
         )}
-        {import.meta.env.DEV && (
+        {import.meta.env.DEV && (wide || !selectedBus) && (
           <DevTimeSlider
             minutes={effectiveMinutes}
             phaseLabel={phase.label}
@@ -4324,6 +4320,7 @@ export function RouteMap({
         </button>
         <button
           type="button"
+          data-keep-bus-info=""
           aria-pressed={showStops}
           onClick={() => onShowStopsChange(!showStops)}
           className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-4 text-sm font-semibold shadow-[var(--shadow)] transition-colors duration-150 md:h-10 ${showStops ? 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]' : 'bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--field)]'} ${focus}`}
@@ -4499,11 +4496,15 @@ export function RouteMap({
         onSelectStop={handleSelectSearchStop}
       />
 
-      {/* Snackbar: centred above the locate button on phones, left of the
-          bottom-right buttons from md up so it never covers them. */}
+      {/* Snackbar: centred above the locate button or compact bus bar on
+          phones, left of the bottom-right buttons from md up. */}
       <p
         role="status"
-        className="pointer-events-none absolute inset-x-3 bottom-[calc(4rem+env(safe-area-inset-bottom)+4.5rem)] z-20 m-0 flex justify-center md:bottom-6 md:left-auto md:right-[9.25rem] md:max-w-sm md:justify-end"
+        className={`pointer-events-none absolute inset-x-3 z-20 m-0 flex justify-center md:bottom-6 md:left-auto md:right-[9.25rem] md:max-w-sm md:justify-end ${
+          !wide && selectedBus && !busSheetOpen && tab === 'map'
+            ? 'bottom-[calc(4rem+env(safe-area-inset-bottom)+8.5rem)]'
+            : 'bottom-[calc(4rem+env(safe-area-inset-bottom)+4.5rem)]'
+        }`}
       >
         {notice && (
           <span className="fade-in rounded-lg bg-[#303134] px-4 py-3 text-sm font-medium text-white shadow-[var(--shadow)]">
