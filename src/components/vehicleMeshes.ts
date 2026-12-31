@@ -1,5 +1,14 @@
-/** Archetype keys for procedural 3D TransJakarta vehicle meshes. */
-export type VehicleKind = 'brt' | 'bus' | 'mikrotrans'
+/** Archetype keys for procedural 3D transit vehicle meshes. */
+export type VehicleKind = 'brt' | 'bus' | 'mikrotrans' | 'lrt' | 'lrt_jabodebek'
+
+/** Archetype keys for individual articulated LRT car meshes. */
+export type LrtCarKind = 'lrt_car_front' | 'lrt_car_mid' | 'lrt_car_rear'
+
+/** Physical length of a single articulated LRT car body in metres. */
+export const LRT_CAR_LENGTH_M = 9.4
+
+/** Center-to-center spacing between adjacent articulated LRT cars in metres. */
+export const LRT_CAR_PITCH_M = 9.75
 
 /** Interleaved indexed mesh data for instanced WebGL2 vehicle rendering. */
 export type VehicleMeshData = {
@@ -41,6 +50,7 @@ const TAILLIGHT_RED = hexToRgb('#ef3b2d')
 const ROUTE_FALLBACK = hexToRgb('#0066b3')
 
 let cachedMeshes: Record<VehicleKind, VehicleMeshData> | null = null
+let cachedLrtCarMeshes: Record<LrtCarKind, VehicleMeshData> | null = null
 
 /** Converts a hex color string like #rrggbb into normalized RGB floats. */
 function hexToRgb(hex: string): Rgb {
@@ -1147,10 +1157,706 @@ function buildMikrotransMesh(): VehicleMeshData {
   return b.build(width, length)
 }
 
+/** Appends an articulated LRT car body (and optional end noses/collars) to a mesh builder. */
+function addLrtCarGeometry(
+  b: MeshBuilder,
+  carY0: number,
+  carY1: number,
+  width: number,
+  roofHeight: number,
+  isRear: boolean,
+  isFront: boolean,
+  rearCollar: boolean,
+  frontCollar: boolean,
+): void {
+  const hw = width / 2
+  const roofHw = hw - 0.14
+  const underZ = 0.44
+  const skirtBotZ = 0.56
+  const beltZ = 1.22
+  const roofZ = roofHeight - 0.28
+  const acTopZ = roofHeight
+  const noseLen = 1.95
+  const shoulderLen = 1.05
+  const wheelRadius = 0.36
+  const wheelX = hw - 0.12
+
+  /** Builds a min/max Y box mirrored symmetrically from a nose base outward along dir. */
+  const noseBox = (
+    dir: 1 | -1,
+    baseY: number,
+    x0: number,
+    x1: number,
+    dA: number,
+    dB: number,
+    z0: number,
+    z1: number,
+    rgb: Rgb,
+    mat: number,
+    faces?: Array<BoxFace>,
+  ) => {
+    const ya = baseY + dir * dA
+    const yb = baseY + dir * dB
+    b.box(x0, x1, Math.min(ya, yb), Math.max(ya, yb), z0, z1, rgb, mat, faces)
+  }
+
+  /** Builds a frustum ring ordered [fl, fr, rr, rl] with +Y always placed first. */
+  const spanRing = (
+    yLow: number,
+    hwLow: number,
+    zLow: number,
+    yHigh: number,
+    hwHigh: number,
+    zHigh: number,
+  ): [Vec3, Vec3, Vec3, Vec3] => [
+    [-hwHigh, yHigh, zHigh],
+    [hwHigh, yHigh, zHigh],
+    [hwLow, yLow, zLow],
+    [-hwLow, yLow, zLow],
+  ]
+
+  /** Builds a nose frustum ring ordered [fl, fr, rr, rl] relative to baseY along dir. */
+  const noseRing = (
+    dir: 1 | -1,
+    baseY: number,
+    dInner: number,
+    hwInner: number,
+    zInner: number,
+    dOuter: number,
+    hwOuter: number,
+    zOuter: number,
+  ): [Vec3, Vec3, Vec3, Vec3] => {
+    const yInner = baseY + dir * dInner
+    const yOuter = baseY + dir * dOuter
+    if (dir === 1) {
+      return spanRing(yInner, hwInner, zInner, yOuter, hwOuter, zOuter)
+    }
+    return spanRing(yOuter, hwOuter, zOuter, yInner, hwInner, zInner)
+  }
+
+  /** Builds the aerodynamic cab nose extending outward from baseY along dir. */
+  const buildEndNose = (dir: 1 | -1, baseY: number) => {
+    const dShoulder = shoulderLen
+    const dTip = noseLen
+    const dTipTop = shoulderLen + 0.2
+    const tipInset = 0.06
+    const shoulderLowHw = hw - 0.12
+    const shoulderBeltHw = hw - 0.1
+    const shoulderTopHw = roofHw - 0.1
+    const tipLowHw = hw * 0.62
+    const tipBeltHw = hw * 0.65
+    const tipTopHw = hw * 0.62
+
+    // Lower route-colored nose shoulder and tapered apron.
+    const shLowBot = noseRing(
+      dir,
+      baseY,
+      0,
+      hw - 0.04,
+      skirtBotZ,
+      dShoulder,
+      shoulderLowHw,
+      skirtBotZ,
+    )
+    const shLowTop = noseRing(
+      dir,
+      baseY,
+      0,
+      hw,
+      beltZ,
+      dShoulder,
+      shoulderBeltHw,
+      beltZ,
+    )
+    b.frustum(shLowBot, shLowTop, ROUTE_FALLBACK, MAT_ROUTE, false, false)
+
+    const noseLowBot = noseRing(
+      dir,
+      baseY,
+      dShoulder,
+      shoulderLowHw,
+      skirtBotZ,
+      dTip,
+      tipLowHw,
+      skirtBotZ,
+    )
+    const noseLowTop = noseRing(
+      dir,
+      baseY,
+      dShoulder,
+      shoulderBeltHw,
+      beltZ,
+      dTip - tipInset,
+      tipBeltHw,
+      beltZ,
+    )
+    b.frustum(noseLowBot, noseLowTop, ROUTE_FALLBACK, MAT_ROUTE, false, true)
+
+    // Dark front/rear coupler apron beneath each nose tip.
+    noseBox(
+      dir,
+      baseY,
+      -tipLowHw + 0.02,
+      tipLowHw - 0.02,
+      dTip - 0.24,
+      dTip + 0.08,
+      0.38,
+      0.66,
+      BUMPER_DARK,
+      MAT_BODY,
+    )
+
+    // Upper shoulder transitioning from main body height into cab brow.
+    const shUpBot = noseRing(
+      dir,
+      baseY,
+      0,
+      hw,
+      beltZ,
+      dShoulder,
+      shoulderBeltHw,
+      beltZ,
+    )
+    const shUpTop = noseRing(
+      dir,
+      baseY,
+      0,
+      roofHw,
+      roofZ,
+      dShoulder,
+      shoulderTopHw,
+      roofZ - 0.08,
+    )
+    b.frustum(shUpBot, shUpTop, PEARL_WHITE, MAT_BODY, false, true)
+
+    // Aerodynamic raked cab section.
+    const cabBot = noseRing(
+      dir,
+      baseY,
+      dShoulder,
+      shoulderBeltHw,
+      beltZ,
+      dTip - tipInset,
+      tipBeltHw,
+      beltZ,
+    )
+    const cabTop = noseRing(
+      dir,
+      baseY,
+      dShoulder,
+      shoulderTopHw,
+      roofZ - 0.08,
+      dTipTop,
+      tipTopHw,
+      roofZ - 0.32,
+    )
+    b.frustum(cabBot, cabTop, PEARL_WHITE, MAT_BODY, false, true)
+
+    // Side cab glass wrapped smoothly onto the nose shoulder flanks.
+    for (const s of [-1, 1] as const) {
+      const botA = s === 1 ? shUpBot[2] : shUpBot[0]
+      const botB = s === 1 ? shUpBot[1] : shUpBot[3]
+      const topA = s === 1 ? shUpTop[2] : shUpTop[0]
+      const topB = s === 1 ? shUpTop[1] : shUpTop[3]
+      b.patch(
+        botA,
+        botB,
+        topB,
+        topA,
+        0.08,
+        0.92,
+        0.05,
+        0.64,
+        0.02,
+        [s, dir * 0.15, 0],
+        GLASS_TINT,
+        MAT_GLASS,
+      )
+    }
+
+    // Wrap-around dark cab bezel, panoramic windshield, and amber LED headsign.
+    const faceBotA = dir === 1 ? cabBot[1] : cabBot[3]
+    const faceBotB = dir === 1 ? cabBot[0] : cabBot[2]
+    const faceTopA = dir === 1 ? cabTop[0] : cabTop[2]
+    const faceTopB = dir === 1 ? cabTop[1] : cabTop[3]
+    const faceHint: Vec3 = [0, dir, 0.35]
+
+    const bezel = quadPatch(
+      faceBotA,
+      faceBotB,
+      faceTopA,
+      faceTopB,
+      0.03,
+      0.97,
+      0.04,
+      0.96,
+      0.024,
+      faceHint,
+    )
+    b.quad(
+      bezel.corners[0],
+      bezel.corners[1],
+      bezel.corners[2],
+      bezel.corners[3],
+      bezel.normal,
+      BEZEL_DARK,
+      MAT_BODY,
+    )
+    b.patch(
+      faceBotA,
+      faceBotB,
+      faceTopA,
+      faceTopB,
+      0.07,
+      0.93,
+      0.08,
+      0.72,
+      0.038,
+      faceHint,
+      GLASS_TINT,
+      MAT_GLASS,
+    )
+    b.patch(
+      faceBotA,
+      faceBotB,
+      faceTopA,
+      faceTopB,
+      0.2,
+      0.8,
+      0.79,
+      0.9,
+      0.044,
+      faceHint,
+      LED_AMBER,
+      MAT_EMISSIVE,
+    )
+
+    // Emissive headlights on +Y nose and taillights on -Y nose.
+    const lightColor = dir === 1 ? HEADLIGHT_WHITE : TAILLIGHT_RED
+    const lBotA = dir === 1 ? noseLowBot[1] : noseLowBot[3]
+    const lBotB = dir === 1 ? noseLowBot[0] : noseLowBot[2]
+    const lTopA = dir === 1 ? noseLowTop[0] : noseLowTop[2]
+    const lTopB = dir === 1 ? noseLowTop[1] : noseLowTop[3]
+    const lHint: Vec3 = [0, dir, 0]
+    b.patch(
+      lBotA,
+      lBotB,
+      lTopA,
+      lTopB,
+      0.08,
+      0.32,
+      0.36,
+      0.66,
+      0.03,
+      lHint,
+      lightColor,
+      MAT_EMISSIVE,
+    )
+    b.patch(
+      lBotA,
+      lBotB,
+      lTopA,
+      lTopB,
+      0.68,
+      0.92,
+      0.36,
+      0.66,
+      0.03,
+      lHint,
+      lightColor,
+      MAT_EMISSIVE,
+    )
+  }
+
+  /** Appends a tapered dark bellows collar past one flat end to seal bends up to 20 degrees. */
+  const buildBellowsCollar = (dir: 1 | -1, endY: number) => {
+    const lipOut = (LRT_CAR_PITCH_M - LRT_CAR_LENGTH_M) * 0.5 + 0.22
+    const innerHw = hw - 0.1
+    const outerHw = hw - 0.16
+    const botZ = 0.58
+    const topZ = roofZ - 0.08
+    const bBot = noseRing(
+      dir,
+      endY,
+      -0.06,
+      innerHw,
+      botZ,
+      lipOut,
+      outerHw,
+      botZ,
+    )
+    const bTop = noseRing(
+      dir,
+      endY,
+      -0.06,
+      innerHw,
+      topZ,
+      lipOut,
+      outerHw,
+      topZ,
+    )
+    b.frustum(bBot, bTop, CHASSIS_DARK, MAT_BODY, true, true)
+    // Raised mid rib reinforces the pleated rubber gangway silhouette.
+    noseBox(
+      dir,
+      endY,
+      -innerHw + 0.02,
+      innerHw - 0.02,
+      0.02,
+      0.16,
+      botZ + 0.02,
+      topZ + 0.02,
+      BUMPER_DARK,
+      MAT_BODY,
+      ['px', 'nx', 'pz', 'py', 'ny'],
+    )
+  }
+
+  const bodyY0 = isRear ? carY0 + noseLen : carY0
+  const bodyY1 = isFront ? carY1 - noseLen : carY1
+  const bodySpan = bodyY1 - bodyY0
+  const midY = (bodyY0 + bodyY1) / 2
+
+  // Solid dark underbody pan closes the underside of each car.
+  const panY0 = isRear ? bodyY0 - shoulderLen + 0.06 : bodyY0
+  const panY1 = isFront ? bodyY1 + shoulderLen - 0.06 : bodyY1
+  b.box(
+    -hw + 0.08,
+    hw - 0.08,
+    panY0,
+    panY1,
+    underZ,
+    skirtBotZ + 0.02,
+    CHASSIS_DARK,
+    MAT_BODY,
+    ['nz', 'px', 'nx'],
+  )
+
+  // Lower pearl-white skirt on the straight car body.
+  b.frustum(
+    spanRing(bodyY0, hw - 0.04, skirtBotZ, bodyY1, hw - 0.04, skirtBotZ),
+    spanRing(bodyY0, hw, beltZ, bodyY1, hw, beltZ),
+    PEARL_WHITE,
+    MAT_BODY,
+    false,
+    false,
+  )
+
+  // Bold route-colored lower livery band running end-to-end along both sides.
+  for (const s of [-1, 1] as const) {
+    const lx0 = Math.min(s * (hw - 0.02), s * (hw + 0.015))
+    const lx1 = Math.max(s * (hw - 0.02), s * (hw + 0.015))
+    b.box(
+      lx0,
+      lx1,
+      bodyY0 - 0.01,
+      bodyY1 + 0.01,
+      0.64,
+      1.14,
+      ROUTE_FALLBACK,
+      MAT_ROUTE,
+      [s === 1 ? 'px' : 'nx', 'py', 'ny', 'pz', 'nz'],
+    )
+  }
+
+  // Upper pearl-white car body tapering slightly into the roof cantrail.
+  const bodyUpperBot = spanRing(bodyY0, hw, beltZ, bodyY1, hw, beltZ)
+  const bodyUpperTop = spanRing(bodyY0, roofHw, roofZ, bodyY1, roofHw, roofZ)
+  b.frustum(bodyUpperBot, bodyUpperTop, PEARL_WHITE, MAT_BODY, false, true)
+
+  // Upper side route stripe and wide roof edge trim keep corridor color visible top-down.
+  const trimInnerX = roofHw - 0.36
+  for (const s of [-1, 1] as const) {
+    const x0 = Math.min(s * trimInnerX, s * (roofHw + 0.045))
+    const x1 = Math.max(s * trimInnerX, s * (roofHw + 0.045))
+    b.box(
+      x0,
+      x1,
+      bodyY0 - 0.01,
+      bodyY1 + 0.01,
+      roofZ - 0.22,
+      roofZ + 0.035,
+      ROUTE_FALLBACK,
+      MAT_ROUTE,
+      ['pz', s === 1 ? 'px' : 'nx', 'py', 'ny'],
+    )
+  }
+  b.box(
+    -trimInnerX,
+    trimInnerX,
+    bodyY0,
+    bodyY0 + 0.42,
+    roofZ - 0.02,
+    roofZ + 0.035,
+    ROUTE_FALLBACK,
+    MAT_ROUTE,
+    ['pz', 'py', 'ny'],
+  )
+  b.box(
+    -trimInnerX,
+    trimInnerX,
+    bodyY1 - 0.42,
+    bodyY1,
+    roofZ - 0.02,
+    roofZ + 0.035,
+    ROUTE_FALLBACK,
+    MAT_ROUTE,
+    ['pz', 'py', 'ny'],
+  )
+
+  // Continuous dark tinted glass window bands spanning each car side.
+  const winPad = 0.16
+  for (const s of [-1, 1] as const) {
+    const botA = s === 1 ? bodyUpperBot[2] : bodyUpperBot[0]
+    const botB = s === 1 ? bodyUpperBot[1] : bodyUpperBot[3]
+    const topA = s === 1 ? bodyUpperTop[2] : bodyUpperTop[0]
+    const topB = s === 1 ? bodyUpperTop[1] : bodyUpperTop[3]
+    const hint: Vec3 = [s, 0, 0]
+    const uFromY = (y: number) => {
+      const raw = (y - bodyY0) / bodySpan
+      return s === 1 ? raw : 1 - raw
+    }
+    const ua = Math.min(uFromY(bodyY0 + winPad), uFromY(bodyY1 - winPad))
+    const ub = Math.max(uFromY(bodyY0 + winPad), uFromY(bodyY1 - winPad))
+    b.patch(
+      botA,
+      botB,
+      topB,
+      topA,
+      ua,
+      ub,
+      0.04,
+      0.64,
+      0.02,
+      hint,
+      GLASS_TINT,
+      MAT_GLASS,
+    )
+
+    // Subtle slim pearl-white vertical door seams divide each car into three bays.
+    for (const frac of [0.33, 0.67]) {
+      const seamY = bodyY0 + bodySpan * frac
+      const su0 = uFromY(seamY - 0.09)
+      const su1 = uFromY(seamY + 0.09)
+      b.patch(
+        botA,
+        botB,
+        topB,
+        topA,
+        Math.min(su0, su1),
+        Math.max(su0, su1),
+        0.02,
+        0.66,
+        0.028,
+        hint,
+        PEARL_WHITE,
+        MAT_BODY,
+      )
+    }
+  }
+
+  // Sleek beveled rooftop AC pod with twin dark vent grilles centered on each car.
+  const acLen = Math.min(4.8, bodySpan * 0.56)
+  const acY0 = midY - acLen / 2
+  const acY1 = midY + acLen / 2
+  const acHw = 0.72
+  b.frustum(
+    spanRing(acY0, acHw, roofZ, acY1, acHw, roofZ),
+    spanRing(acY0 + 0.24, acHw - 0.1, acTopZ, acY1 - 0.24, acHw - 0.1, acTopZ),
+    ROOF_POD,
+    MAT_BODY,
+    false,
+    true,
+  )
+  const ventOffset = acLen * 0.22
+  const ventHalf = acLen * 0.13
+  for (const vOff of [-ventOffset, ventOffset]) {
+    const vc = midY + vOff
+    b.box(
+      -acHw + 0.22,
+      acHw - 0.22,
+      vc - ventHalf,
+      vc + ventHalf,
+      acTopZ,
+      acTopZ + 0.022,
+      VENT_DARK,
+      MAT_BODY,
+      ['pz', 'px', 'nx', 'py', 'ny'],
+    )
+  }
+
+  // Low roof ventilation hatch beside each AC pod toward the inner gangway.
+  const hatchY = isRear ? bodyY1 - 0.95 : bodyY0 + 0.5
+  if (bodySpan > 6.2) {
+    b.box(
+      -0.46,
+      0.46,
+      hatchY,
+      hatchY + 0.75,
+      roofZ,
+      roofZ + 0.09,
+      ROOF_HATCH,
+      MAT_BODY,
+      ['pz', 'px', 'nx', 'py', 'ny'],
+    )
+  }
+
+  // Two dark rail bogies per car, each with two steel-rimmed wheel pairs resting at z = 0.
+  const bogieSpread = Math.min(2.3, bodySpan * 0.28)
+  for (const bogieY of [midY - bogieSpread, midY + bogieSpread]) {
+    b.box(
+      -hw + 0.16,
+      hw - 0.16,
+      bogieY - 0.98,
+      bogieY + 0.98,
+      0.24,
+      0.56,
+      CHASSIS_DARK,
+      MAT_BODY,
+    )
+    for (const axleOff of [-0.58, 0.58]) {
+      const cy = bogieY + axleOff
+      b.wheel(wheelX, cy, wheelRadius, 0.18, 8, 1)
+      b.wheel(-wheelX, cy, wheelRadius, 0.18, 8, -1)
+    }
+  }
+
+  if (isRear) buildEndNose(-1, bodyY0)
+  if (isFront) buildEndNose(1, bodyY1)
+  if (rearCollar) buildBellowsCollar(-1, carY0)
+  if (frontCollar) buildBellowsCollar(1, carY1)
+}
+
+/** Builds an articulated multi-car LRT consist with aerodynamic end cabs and dark bellows. */
+function buildLrtConsistMesh(
+  carCount: number,
+  carLength: number,
+  width: number,
+  roofHeight: number,
+): VehicleMeshData {
+  const b = new MeshBuilder()
+  const bellowsLen = carCount >= 4 ? 0.56 : 0.7
+  const length = carCount * carLength + (carCount - 1) * bellowsLen
+  const hw = width / 2
+  const roofZ = roofHeight - 0.28
+  const halfTotal = length / 2
+
+  for (let i = 0; i < carCount; i++) {
+    const carY0 = -halfTotal + i * (carLength + bellowsLen)
+    const carY1 = carY0 + carLength
+    addLrtCarGeometry(
+      b,
+      carY0,
+      carY1,
+      width,
+      roofHeight,
+      i === 0,
+      i === carCount - 1,
+      false,
+      false,
+    )
+
+    // Dark articulated bellows/gangway connecting adjacent cars with accordion ribs.
+    if (i < carCount - 1) {
+      const b0 = carY1
+      const b1 = b0 + bellowsLen
+      const bMid = (b0 + b1) / 2
+      b.box(
+        -hw + 0.16,
+        hw - 0.16,
+        b0 - 0.04,
+        b1 + 0.04,
+        0.58,
+        roofZ - 0.12,
+        CHASSIS_DARK,
+        MAT_BODY,
+      )
+      for (const rOff of [-bellowsLen * 0.28, 0, bellowsLen * 0.28]) {
+        b.box(
+          -hw + 0.11,
+          hw - 0.11,
+          bMid + rOff - 0.07,
+          bMid + rOff + 0.07,
+          0.6,
+          roofZ - 0.09,
+          BUMPER_DARK,
+          MAT_BODY,
+          ['px', 'nx', 'pz', 'py', 'ny'],
+        )
+      }
+      for (const endY of [b0, b1]) {
+        b.box(
+          -hw + 0.06,
+          hw - 0.06,
+          endY - 0.06,
+          endY + 0.06,
+          0.56,
+          roofZ - 0.06,
+          VENT_DARK,
+          MAT_BODY,
+          ['px', 'nx', 'pz', 'py', 'ny'],
+        )
+      }
+    }
+  }
+
+  return b.build(width, length)
+}
+
+/** Builds one standalone articulated LRT car mesh centered at the origin. */
+function buildSingleLrtCarMesh(role: LrtCarKind): VehicleMeshData {
+  const b = new MeshBuilder()
+  const width = 2.65
+  const roofHeight = 3.45
+  const half = LRT_CAR_LENGTH_M / 2
+  const isFront = role === 'lrt_car_front'
+  const isRear = role === 'lrt_car_rear'
+  addLrtCarGeometry(
+    b,
+    -half,
+    half,
+    width,
+    roofHeight,
+    isRear,
+    isFront,
+    !isRear,
+    !isFront,
+  )
+  return b.build(width, LRT_CAR_LENGTH_M)
+}
+
+/** Returns cached procedural single-car meshes for articulated curve-following LRT trains. */
+export function getLrtCarMeshes(): Record<LrtCarKind, VehicleMeshData> {
+  if (!cachedLrtCarMeshes) {
+    cachedLrtCarMeshes = {
+      lrt_car_front: buildSingleLrtCarMesh('lrt_car_front'),
+      lrt_car_mid: buildSingleLrtCarMesh('lrt_car_mid'),
+      lrt_car_rear: buildSingleLrtCarMesh('lrt_car_rear'),
+    }
+  }
+  return cachedLrtCarMeshes
+}
+
+/** Builds a 25.0m two-car LRT Jakarta (Hyundai Rotem) articulated train consist. */
+function buildLrtMesh(): VehicleMeshData {
+  return buildLrtConsistMesh(2, 12.15, 2.6, 3.4)
+}
+
+/** Builds a 58.0m six-car LRT Jabodebek (PT INKA) articulated train consist. */
+function buildLrtJabodebekMesh(): VehicleMeshData {
+  return buildLrtConsistMesh(6, 9.2, 2.65, 3.45)
+}
+
 /** Maps an API bus type and route code to its 3D vehicle archetype. */
 export function classifyVehicle(type: string, routeCode: string): VehicleKind {
   const kind = type.trim().toUpperCase()
   const code = routeCode.trim().toUpperCase()
+  if (code === 'BK' || code === 'CB') {
+    return 'lrt_jabodebek'
+  }
+  if (kind === 'LRT' || code === 'LRTJ') {
+    return 'lrt'
+  }
   if (kind === 'MIKROTRANS' || code.startsWith('JAK.')) {
     return 'mikrotrans'
   }
@@ -1167,6 +1873,8 @@ export function getVehicleMeshes(): Record<VehicleKind, VehicleMeshData> {
       brt: buildBrtMesh(),
       bus: buildStandardBusMesh(),
       mikrotrans: buildMikrotransMesh(),
+      lrt: buildLrtMesh(),
+      lrt_jabodebek: buildLrtJabodebekMesh(),
     }
   }
   return cachedMeshes

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
+import { Link } from '@tanstack/react-router'
 import type {
   ExpressionSpecification,
   GeoJSONFeatureDiff,
@@ -4237,6 +4238,12 @@ export function RouteMap({
               >
                 <FestivePineIcon className="h-5 w-5" />
               </span>
+              <Link
+                to="/lrt"
+                className="ml-auto inline-flex h-8 items-center rounded-full border border-[var(--line)] bg-[var(--field)] px-3 text-xs font-semibold text-[var(--ink)] no-underline transition-colors duration-150 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-on-soft)]"
+              >
+                LRT (Beta)
+              </Link>
             </div>
             <p className="m-0 text-sm text-[var(--ink-soft)]">
               Bus Transjakarta, langsung di peta
@@ -4373,6 +4380,15 @@ export function RouteMap({
           <footer
             className={`flex flex-col gap-3 border-t border-[var(--line)] pt-5 md:mt-auto ${onTab('info')}`}
           >
+            <Link
+              to="/lrt"
+              className="flex min-h-11 items-center justify-between rounded-xl border border-[var(--line)] bg-[var(--field)] px-3.5 text-sm font-semibold text-[var(--ink)] no-underline transition-colors duration-150 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-on-soft)] md:hidden"
+            >
+              <span>LRT (Beta)</span>
+              <span className="text-xs font-medium text-[var(--ink-soft)]">
+                Lacak LRT Jakarta &amp; Jabodebek
+              </span>
+            </Link>
             <p className="christmas-only-block m-0 items-center gap-2 rounded-xl bg-[var(--accent-soft)] px-3 py-2 text-xs font-semibold text-[var(--accent-on-soft)]">
               <FestivePineIcon className="h-4 w-4 shrink-0" />
               <span>Edisi Natal · Selamat Natal dan Tahun Baru</span>

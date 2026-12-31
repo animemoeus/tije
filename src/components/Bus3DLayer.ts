@@ -3,11 +3,41 @@ import { DAY_MINUTES, evaluateMapTimePalette, liftRgbForDark } from '#/mapTime'
 import type { Bus3DLighting } from '#/mapTime'
 import { BalloonPhysicsWorld, paintBalloonSprite } from './balloonPhysics'
 import type { BalloonCollisionBody, BalloonSprite } from './balloonPhysics'
-import { getVehicleMeshes } from './vehicleMeshes'
-import type { VehicleKind, VehicleMeshData } from './vehicleMeshes'
+import { getLrtCarMeshes, getVehicleMeshes } from './vehicleMeshes'
+import type { LrtCarKind, VehicleKind, VehicleMeshData } from './vehicleMeshes'
 
 /** Zoom range where 3D vehicles fade in from transparent to opaque. */
 export const VEHICLE_3D_ZOOM: [number, number] = [15.3, 16.0]
+
+/** Height of the elevated LRT viaduct deck top above ground in real-world metres. */
+export const LRT_VIADUCT_DECK_HEIGHT_M = 10.0
+
+/** Height of the elevated LRT viaduct deck bottom (pier top) above ground in real-world metres. */
+export const LRT_VIADUCT_DECK_BASE_M = 8.4
+
+/** Zoom where elevated LRT tracks and trains begin lifting off the ground. */
+export const LRT_VIADUCT_ZOOM_START = 16.5
+
+/** Zoom where elevated LRT tracks and trains reach full viaduct deck height. */
+export const LRT_VIADUCT_ZOOM_FULL = 17.3
+
+/** Returns the real-world elevation in metres for LRT trains at the given zoom level. */
+export function lrtElevationForZoom(zoom: number): number {
+  if (zoom <= LRT_VIADUCT_ZOOM_START) return 0
+  if (zoom >= LRT_VIADUCT_ZOOM_FULL) return LRT_VIADUCT_DECK_HEIGHT_M
+  const t =
+    (zoom - LRT_VIADUCT_ZOOM_START) /
+    (LRT_VIADUCT_ZOOM_FULL - LRT_VIADUCT_ZOOM_START)
+  return t * LRT_VIADUCT_DECK_HEIGHT_M
+}
+
+/** World pose and structural role for a single articulated vehicle car. */
+export type VehicleCarPose = {
+  lng: number
+  lat: number
+  bearing: number
+  role: 'front' | 'mid' | 'rear'
+}
 
 /** Data source supplying live vehicle poses to the 3D custom layer. */
 export type Bus3DSource = {
@@ -22,7 +52,10 @@ export type Bus3DSource = {
       label: string,
       kind: VehicleKind,
       pingProgress: number,
+      cars?: Array<VehicleCarPose>,
+      trail?: Array<{ lng: number; lat: number }>,
     ) => void,
+    visualScale: number,
   ) => void
 }
 
@@ -51,14 +84,17 @@ const DEG_TO_RAD = Math.PI / 180
 const BOUNDS_PAD_DEG = 0.002
 const M_PER_PX_Z0 = 78271.517
 
-// Stride constants: vertex has 10 floats, body 9, shadow 12, tether string 12.
+// Stride constants: vertex has 10 floats, body 10, shadow 14, tether string 12.
 const VERTEX_STRIDE_BYTES = 10 * 4
-const BODY_INSTANCE_FLOATS = 9
+const BODY_INSTANCE_FLOATS = 10
 const BODY_INSTANCE_BYTES = BODY_INSTANCE_FLOATS * 4
-const SHADOW_INSTANCE_FLOATS = 12
+const SHADOW_INSTANCE_FLOATS = 14
 const SHADOW_INSTANCE_BYTES = SHADOW_INSTANCE_FLOATS * 4
 const STRING_INSTANCE_FLOATS = 12
 const STRING_INSTANCE_BYTES = STRING_INSTANCE_FLOATS * 4
+const TRAIL_VERTEX_FLOATS = 7
+const TRAIL_VERTEX_BYTES = TRAIL_VERTEX_FLOATS * 4
+const INITIAL_TRAIL_CAPACITY_FLOATS = 256 * 6 * TRAIL_VERTEX_FLOATS
 const STRING_SEGMENTS = 16
 const INITIAL_INSTANCE_CAPACITY = 128
 const MAX_COLOR_CACHE = 256
@@ -82,7 +118,32 @@ const MIN_RISE_PX_KNOTS: Array<[number, number]> = [
 ]
 
 const DEFAULT_COLOR: [number, number, number] = [0, 0.337, 0.651]
-const VEHICLE_KINDS: Array<VehicleKind> = ['brt', 'bus', 'mikrotrans']
+const VEHICLE_KINDS: Array<VehicleKind> = [
+  'brt',
+  'bus',
+  'mikrotrans',
+  'lrt',
+  'lrt_jabodebek',
+]
+const LRT_CAR_KINDS: Array<LrtCarKind> = [
+  'lrt_car_front',
+  'lrt_car_mid',
+  'lrt_car_rear',
+]
+
+/** Maps an articulated car role to its standalone GPU mesh key. */
+function roleToCarKind(role: VehicleCarPose['role']): LrtCarKind {
+  if (role === 'front') return 'lrt_car_front'
+  if (role === 'rear') return 'lrt_car_rear'
+  return 'lrt_car_mid'
+}
+
+/** Maps an articulated car role to its shadow shader mask code (1=front, 2=mid, 3=rear). */
+function roleToShaderCode(role: VehicleCarPose['role']): number {
+  if (role === 'front') return 1
+  if (role === 'rear') return 3
+  return 2
+}
 
 // Scale curve knots: [zoom, visualScaleMultiplier].
 const SCALE_KNOTS: Array<[number, number]> = [
@@ -101,7 +162,7 @@ layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec3 a_color;
 layout(location = 3) in float a_mat;
 
-layout(location = 4) in vec2 i_offset;
+layout(location = 4) in vec3 i_offset;
 layout(location = 5) in vec2 i_scaleRot;
 layout(location = 6) in vec4 i_routeColorAlpha;
 layout(location = 7) in float i_selected;
@@ -132,7 +193,7 @@ void main() {
   vec3 worldPos = vec3(
     i_offset.x + rotated.x * scale,
     i_offset.y + rotated.y * scale,
-    rotated.z * scale
+    i_offset.z + rotated.z * scale
   );
 
   gl_Position = u_matrix * vec4(worldPos, 1.0);
@@ -224,13 +285,14 @@ precision highp float;
 
 layout(location = 0) in vec2 a_quad;
 
-layout(location = 1) in vec2 i_offset;
+layout(location = 1) in vec3 i_offset;
 layout(location = 2) in vec2 i_scaleRot;
 layout(location = 3) in vec2 i_halfSize;
 layout(location = 4) in float i_alpha;
 layout(location = 5) in vec3 i_color;
 layout(location = 6) in float i_selected;
 layout(location = 7) in float i_ping;
+layout(location = 8) in float i_carRole;
 
 uniform mat4 u_matrix;
 uniform vec2 u_shadowShift;
@@ -242,6 +304,7 @@ out float v_alpha;
 out vec3 v_color;
 out float v_selected;
 out float v_ping;
+flat out float v_carRole;
 
 void main() {
   float scale = i_scaleRot.x;
@@ -268,7 +331,7 @@ void main() {
   vec3 worldPos = vec3(
     i_offset.x + shadowShiftX * shiftWeight + rotated.x * scale,
     i_offset.y + shadowShiftY * shiftWeight + rotated.y * scale,
-    0.03 * scale
+    i_offset.z + 0.03 * scale
   );
 
   gl_Position = u_matrix * vec4(worldPos, 1.0);
@@ -278,6 +341,7 @@ void main() {
   v_color = i_color;
   v_selected = i_selected;
   v_ping = i_ping;
+  v_carRole = i_carRole;
 }
 `
 
@@ -293,6 +357,7 @@ in float v_alpha;
 in vec3 v_color;
 in float v_selected;
 in float v_ping;
+flat in float v_carRole;
 
 out vec4 outColor;
 
@@ -320,7 +385,8 @@ void main() {
     float underStrength = clamp((underHalo * 0.34 + underEdge * 0.32) * u_neonGlow, 0.0, 0.72);
     vec3 neonColor = mix(v_color, vec3(1.0), 0.14);
 
-    // Warm twin-lobe headlight beam extending forward (+Y) from the front bumper.
+    // Warm twin-lobe headlight beam on single vehicles (0) and front cars (1) only.
+    float showHead = v_carRole < 1.5 ? 1.0 : 0.0;
     float frontDist = v_localMeters.y - (v_halfSize.y - 0.15);
     float coneHalfW = v_halfSize.x * 0.95 + max(frontDist, 0.0) * 0.6;
     float beamEnvelope =
@@ -332,16 +398,17 @@ void main() {
       1.0 - smoothstep(0.0, 0.65, abs(v_localMeters.x - lampOffset)),
       1.0 - smoothstep(0.0, 0.65, abs(v_localMeters.x + lampOffset))
     );
-    float headStrength = clamp(beamEnvelope * twinBias * 0.78 * u_neonGlow, 0.0, 0.78);
+    float headStrength = clamp(beamEnvelope * twinBias * 0.78 * u_neonGlow, 0.0, 0.78) * showHead;
 
-    // Soft red taillight wash behind the rear bumper (-Y).
+    // Soft red taillight wash on single vehicles (0) and rear cars (3) only.
+    float showTail = (v_carRole < 0.5 || v_carRole > 2.5) ? 1.0 : 0.0;
     float rearDist = -(v_localMeters.y + v_halfSize.y - 0.2);
     float tailHalfW = v_halfSize.x * 0.95 + max(rearDist, 0.0) * 0.38;
     float taillight =
       smoothstep(0.0, 0.18, rearDist) *
       (1.0 - smoothstep(0.08, 1.55, rearDist)) *
       (1.0 - smoothstep(tailHalfW * 0.2, tailHalfW, abs(v_localMeters.x)));
-    float tailStrength = taillight * 0.32 * u_neonGlow;
+    float tailStrength = taillight * 0.32 * u_neonGlow * showTail;
 
     // Add glow energy slightly brighter than its alpha for an additive neon feel under premultiplied blending.
     vec3 glowRgb =
@@ -482,6 +549,38 @@ void main() {
 }
 `
 
+const TRAIL_VERTEX_SHADER = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec4 a_colorAlpha;
+
+uniform mat4 u_matrix;
+
+out vec4 v_colorAlpha;
+
+void main() {
+  gl_Position = u_matrix * vec4(a_pos, 1.0);
+  v_colorAlpha = a_colorAlpha;
+}
+`
+
+const TRAIL_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+
+uniform float u_neonGlow;
+
+in vec4 v_colorAlpha;
+
+out vec4 outColor;
+
+void main() {
+  float a = clamp(v_colorAlpha.a, 0.0, 1.0);
+  vec3 rgb = clamp(v_colorAlpha.rgb * mix(1.0, 1.32, u_neonGlow), 0.0, 1.0);
+  outColor = vec4(rgb * a, a);
+}
+`
+
 const BALLOON_VERTEX_SHADER = `#version 300 es
 precision highp float;
 
@@ -559,7 +658,9 @@ type SelectedVehicle = {
   oy: number
   oz: number
   roofZ: number
+  baseZMerc: number
   pingProgress: number
+  articulated: boolean
 }
 
 type BalloonTexture = {
@@ -593,6 +694,7 @@ type FrameVehicle = {
   kind: VehicleKind
   offsetX: number
   offsetY: number
+  baseZMerc: number
   scale: number
   roofZ: number
   alpha: number
@@ -644,6 +746,14 @@ type GlResources = {
   stringVertexCount: number
   stringInstances: InstanceBuffer
   stringSelectedInstances: InstanceBuffer
+  trailProgram: WebGLProgram
+  trailMatrixLoc: WebGLUniformLocation | null
+  trailNeonGlowLoc: WebGLUniformLocation | null
+  trailVao: WebGLVertexArrayObject
+  trailBuffer: WebGLBuffer
+  trailData: Float32Array
+  trailVertexCount: number
+  trailGpuCapacityFloats: number
   balloonProgram: WebGLProgram
   balloonAnchorLoc: WebGLUniformLocation | null
   balloonViewportLoc: WebGLUniformLocation | null
@@ -657,6 +767,7 @@ type GlResources = {
   balloonQuadBuffer: WebGLBuffer
   balloonTextures: Map<string, BalloonTexture>
   meshes: Record<VehicleKind, MeshGpuState>
+  carMeshes: Record<LrtCarKind, MeshGpuState>
 }
 
 /** Converts longitude in degrees to Web Mercator X in [0, 1]. */
@@ -829,6 +940,7 @@ function pushBodyInstance(
   buf: InstanceBuffer,
   offsetX: number,
   offsetY: number,
+  baseZMerc: number,
   scale: number,
   bearingRad: number,
   r: number,
@@ -842,21 +954,23 @@ function pushBodyInstance(
   const d = buf.data
   d[i] = offsetX
   d[i + 1] = offsetY
-  d[i + 2] = scale
-  d[i + 3] = bearingRad
-  d[i + 4] = r
-  d[i + 5] = g
-  d[i + 6] = b
-  d[i + 7] = alpha
-  d[i + 8] = selected
+  d[i + 2] = baseZMerc
+  d[i + 3] = scale
+  d[i + 4] = bearingRad
+  d[i + 5] = r
+  d[i + 6] = g
+  d[i + 7] = b
+  d[i + 8] = alpha
+  d[i + 9] = selected
   buf.count += 1
 }
 
-/** Appends one ground contact shadow and optional ping pulse into the buffer. */
+/** Appends one ground contact shadow, ping pulse, and car role mask into the buffer. */
 function pushShadowInstance(
   buf: InstanceBuffer,
   offsetX: number,
   offsetY: number,
+  baseZMerc: number,
   scale: number,
   bearingRad: number,
   halfW: number,
@@ -867,22 +981,25 @@ function pushShadowInstance(
   b: number,
   selected: number,
   pingProgress: number,
+  carRole: number,
 ): void {
   ensureInstanceCapacity(buf, buf.count + 1)
   const i = buf.count * SHADOW_INSTANCE_FLOATS
   const d = buf.data
   d[i] = offsetX
   d[i + 1] = offsetY
-  d[i + 2] = scale
-  d[i + 3] = bearingRad
-  d[i + 4] = halfW
-  d[i + 5] = halfL
-  d[i + 6] = alpha
-  d[i + 7] = r
-  d[i + 8] = g
-  d[i + 9] = b
-  d[i + 10] = selected
-  d[i + 11] = pingProgress
+  d[i + 2] = baseZMerc
+  d[i + 3] = scale
+  d[i + 4] = bearingRad
+  d[i + 5] = halfW
+  d[i + 6] = halfL
+  d[i + 7] = alpha
+  d[i + 8] = r
+  d[i + 9] = g
+  d[i + 10] = b
+  d[i + 11] = selected
+  d[i + 12] = pingProgress
+  d[i + 13] = carRole
   buf.count += 1
 }
 
@@ -926,19 +1043,19 @@ function createMeshGpuState(
   gl.bufferData(gl.ARRAY_BUFFER, initialData, gl.DYNAMIC_DRAW)
 
   gl.enableVertexAttribArray(4)
-  gl.vertexAttribPointer(4, 2, gl.FLOAT, false, BODY_INSTANCE_BYTES, 0)
+  gl.vertexAttribPointer(4, 3, gl.FLOAT, false, BODY_INSTANCE_BYTES, 0)
   gl.vertexAttribDivisor(4, 1)
 
   gl.enableVertexAttribArray(5)
-  gl.vertexAttribPointer(5, 2, gl.FLOAT, false, BODY_INSTANCE_BYTES, 8)
+  gl.vertexAttribPointer(5, 2, gl.FLOAT, false, BODY_INSTANCE_BYTES, 12)
   gl.vertexAttribDivisor(5, 1)
 
   gl.enableVertexAttribArray(6)
-  gl.vertexAttribPointer(6, 4, gl.FLOAT, false, BODY_INSTANCE_BYTES, 16)
+  gl.vertexAttribPointer(6, 4, gl.FLOAT, false, BODY_INSTANCE_BYTES, 20)
   gl.vertexAttribDivisor(6, 1)
 
   gl.enableVertexAttribArray(7)
-  gl.vertexAttribPointer(7, 1, gl.FLOAT, false, BODY_INSTANCE_BYTES, 32)
+  gl.vertexAttribPointer(7, 1, gl.FLOAT, false, BODY_INSTANCE_BYTES, 36)
   gl.vertexAttribDivisor(7, 1)
 
   gl.bindVertexArray(null)
@@ -995,32 +1112,36 @@ function createShadowResources(gl: WebGL2RenderingContext): {
   gl.bufferData(gl.ARRAY_BUFFER, initialData, gl.DYNAMIC_DRAW)
 
   gl.enableVertexAttribArray(1)
-  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 0)
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 0)
   gl.vertexAttribDivisor(1, 1)
 
   gl.enableVertexAttribArray(2)
-  gl.vertexAttribPointer(2, 2, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 8)
+  gl.vertexAttribPointer(2, 2, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 12)
   gl.vertexAttribDivisor(2, 1)
 
   gl.enableVertexAttribArray(3)
-  gl.vertexAttribPointer(3, 2, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 16)
+  gl.vertexAttribPointer(3, 2, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 20)
   gl.vertexAttribDivisor(3, 1)
 
   gl.enableVertexAttribArray(4)
-  gl.vertexAttribPointer(4, 1, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 24)
+  gl.vertexAttribPointer(4, 1, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 28)
   gl.vertexAttribDivisor(4, 1)
 
   gl.enableVertexAttribArray(5)
-  gl.vertexAttribPointer(5, 3, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 28)
+  gl.vertexAttribPointer(5, 3, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 32)
   gl.vertexAttribDivisor(5, 1)
 
   gl.enableVertexAttribArray(6)
-  gl.vertexAttribPointer(6, 1, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 40)
+  gl.vertexAttribPointer(6, 1, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 44)
   gl.vertexAttribDivisor(6, 1)
 
   gl.enableVertexAttribArray(7)
-  gl.vertexAttribPointer(7, 1, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 44)
+  gl.vertexAttribPointer(7, 1, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 48)
   gl.vertexAttribDivisor(7, 1)
+
+  gl.enableVertexAttribArray(8)
+  gl.vertexAttribPointer(8, 1, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 52)
+  gl.vertexAttribDivisor(8, 1)
 
   gl.bindVertexArray(null)
   gl.bindBuffer(gl.ARRAY_BUFFER, null)
@@ -1304,12 +1425,191 @@ function bindStringInstanceBuffer(
   gl.vertexAttribPointer(6, 1, gl.FLOAT, false, STRING_INSTANCE_BYTES, 44)
 }
 
+/** Creates the WebGL2 VAO and dynamic buffer for curved elevated LRT motion trails. */
+function createTrailResources(gl: WebGL2RenderingContext): {
+  vao: WebGLVertexArrayObject
+  buffer: WebGLBuffer
+  data: Float32Array
+} | null {
+  const vao = gl.createVertexArray() as WebGLVertexArrayObject | null
+  const buffer = gl.createBuffer() as WebGLBuffer | null
+  if (!vao || !buffer) {
+    if (vao) gl.deleteVertexArray(vao)
+    if (buffer) gl.deleteBuffer(buffer)
+    return null
+  }
+  const data = new Float32Array(INITIAL_TRAIL_CAPACITY_FLOATS)
+  gl.bindVertexArray(vao)
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW)
+  gl.enableVertexAttribArray(0)
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, TRAIL_VERTEX_BYTES, 0)
+  gl.enableVertexAttribArray(1)
+  gl.vertexAttribPointer(1, 4, gl.FLOAT, false, TRAIL_VERTEX_BYTES, 12)
+  gl.bindVertexArray(null)
+  gl.bindBuffer(gl.ARRAY_BUFFER, null)
+  return { vao, buffer, data }
+}
+
+/** Ensures the dynamic trail vertex array can hold at least neededFloats values. */
+function ensureTrailCapacity(res: GlResources, neededFloats: number): void {
+  if (neededFloats <= res.trailData.length) return
+  let nextFloats = res.trailData.length || INITIAL_TRAIL_CAPACITY_FLOATS
+  while (nextFloats < neededFloats) nextFloats *= 2
+  const grown = new Float32Array(nextFloats)
+  grown.set(res.trailData)
+  res.trailData = grown
+}
+
+/** Writes one trail vertex [x, y, z, r, g, b, a] into the trail buffer. */
+function writeTrailVertex(
+  data: Float32Array,
+  offset: number,
+  x: number,
+  y: number,
+  z: number,
+  r: number,
+  g: number,
+  b: number,
+  a: number,
+): void {
+  data[offset] = x
+  data[offset + 1] = y
+  data[offset + 2] = z
+  data[offset + 3] = r
+  data[offset + 4] = g
+  data[offset + 5] = b
+  data[offset + 6] = a
+}
+
+/** Emits tapered ribbon quads along a polyline ordered from rear bumper backward. */
+function appendTrailRibbon(
+  res: GlResources,
+  trail: Array<{ lng: number; lat: number }>,
+  originX: number,
+  originY: number,
+  elevationM: number,
+  visualScale: number,
+  r: number,
+  g: number,
+  b: number,
+  baseAlpha: number,
+  neonGlow: number,
+): void {
+  const n = trail.length
+  if (n < 2 || baseAlpha <= 0.001) return
+
+  const neededVerts = res.trailVertexCount + (n - 1) * 6
+  ensureTrailCapacity(res, neededVerts * TRAIL_VERTEX_FLOATS)
+
+  const xs = new Array<number>(n)
+  const ys = new Array<number>(n)
+  const zs = new Array<number>(n)
+  const halfWs = new Array<number>(n)
+  const alphas = new Array<number>(n)
+  const peakAlpha = baseAlpha * (0.52 + 0.28 * neonGlow)
+
+  for (let i = 0; i < n; i++) {
+    const pt = trail[i]
+    const oneMeter = meterInMercator(pt.lat)
+    const t = i / (n - 1)
+    xs[i] = mercatorXFromLng(pt.lng) - originX
+    ys[i] = mercatorYFromLat(pt.lat) - originY
+    // Unscaled viaduct deck height plus 0.14m keeps the ribbon flush above the deck.
+    zs[i] = (elevationM + 0.14) * oneMeter
+    halfWs[i] = (0.95 * (1 - t) + 0.15 * t) * oneMeter * visualScale
+    alphas[i] = peakAlpha * (1 - t) * (1 - t)
+  }
+
+  let prevLx = 0
+  let prevLy = 0
+  let prevRx = 0
+  let prevRy = 0
+  let prevIdx = -1
+
+  for (let i = 0; i < n; i++) {
+    const iA = Math.max(0, i - 1)
+    const iB = Math.min(n - 1, i + 1)
+    const dx = xs[iB] - xs[iA]
+    const dy = ys[iB] - ys[iA]
+    const len = Math.hypot(dx, dy)
+    if (len < 1e-12) continue
+    const nx = -dy / len
+    const ny = dx / len
+    const hw = halfWs[i]
+    const lx = xs[i] + nx * hw
+    const ly = ys[i] + ny * hw
+    const rx = xs[i] - nx * hw
+    const ry = ys[i] - ny * hw
+
+    if (prevIdx >= 0) {
+      let off = res.trailVertexCount * TRAIL_VERTEX_FLOATS
+      const d = res.trailData
+      writeTrailVertex(
+        d,
+        off,
+        prevLx,
+        prevLy,
+        zs[prevIdx],
+        r,
+        g,
+        b,
+        alphas[prevIdx],
+      )
+      off += TRAIL_VERTEX_FLOATS
+      writeTrailVertex(
+        d,
+        off,
+        prevRx,
+        prevRy,
+        zs[prevIdx],
+        r,
+        g,
+        b,
+        alphas[prevIdx],
+      )
+      off += TRAIL_VERTEX_FLOATS
+      writeTrailVertex(d, off, lx, ly, zs[i], r, g, b, alphas[i])
+      off += TRAIL_VERTEX_FLOATS
+      writeTrailVertex(d, off, lx, ly, zs[i], r, g, b, alphas[i])
+      off += TRAIL_VERTEX_FLOATS
+      writeTrailVertex(
+        d,
+        off,
+        prevRx,
+        prevRy,
+        zs[prevIdx],
+        r,
+        g,
+        b,
+        alphas[prevIdx],
+      )
+      off += TRAIL_VERTEX_FLOATS
+      writeTrailVertex(d, off, rx, ry, zs[i], r, g, b, alphas[i])
+      res.trailVertexCount += 6
+    }
+
+    prevLx = lx
+    prevLy = ly
+    prevRx = rx
+    prevRy = ry
+    prevIdx = i
+  }
+}
+
 /** Releases all WebGL2 programs, VAOs, textures, and buffers owned by this layer. */
 function disposeGlResources(res: GlResources): void {
   const { gl } = res
   if (gl.isContextLost()) return
   for (const kind of VEHICLE_KINDS) {
     const mesh = res.meshes[kind]
+    gl.deleteVertexArray(mesh.vao)
+    gl.deleteBuffer(mesh.vertexBuffer)
+    gl.deleteBuffer(mesh.indexBuffer)
+    gl.deleteBuffer(mesh.instances.buffer)
+  }
+  for (const kind of LRT_CAR_KINDS) {
+    const mesh = res.carMeshes[kind]
     gl.deleteVertexArray(mesh.vao)
     gl.deleteBuffer(mesh.vertexBuffer)
     gl.deleteBuffer(mesh.indexBuffer)
@@ -1322,6 +1622,8 @@ function disposeGlResources(res: GlResources): void {
   gl.deleteBuffer(res.stringSegBuffer)
   gl.deleteBuffer(res.stringInstances.buffer)
   gl.deleteBuffer(res.stringSelectedInstances.buffer)
+  gl.deleteVertexArray(res.trailVao)
+  gl.deleteBuffer(res.trailBuffer)
   gl.deleteVertexArray(res.balloonVao)
   gl.deleteBuffer(res.balloonQuadBuffer)
   for (const entry of res.balloonTextures.values()) {
@@ -1331,6 +1633,7 @@ function disposeGlResources(res: GlResources): void {
   gl.deleteProgram(res.bodyProgram)
   gl.deleteProgram(res.shadowProgram)
   gl.deleteProgram(res.stringProgram)
+  gl.deleteProgram(res.trailProgram)
   gl.deleteProgram(res.balloonProgram)
 }
 
@@ -1355,6 +1658,12 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
     STRING_FRAGMENT_SHADER,
     'string',
   )
+  const trailProgram = createProgram(
+    gl,
+    TRAIL_VERTEX_SHADER,
+    TRAIL_FRAGMENT_SHADER,
+    'trail',
+  )
   const balloonProgram = createProgram(
     gl,
     BALLOON_VERTEX_SHADER,
@@ -1365,17 +1674,25 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
     if (bodyProgram) gl.deleteProgram(bodyProgram)
     if (shadowProgram) gl.deleteProgram(shadowProgram)
     if (stringProgram) gl.deleteProgram(stringProgram)
+    if (trailProgram) gl.deleteProgram(trailProgram)
     if (balloonProgram) gl.deleteProgram(balloonProgram)
   }
-  if (!bodyProgram || !shadowProgram || !stringProgram || !balloonProgram) {
+  if (
+    !bodyProgram ||
+    !shadowProgram ||
+    !stringProgram ||
+    !trailProgram ||
+    !balloonProgram
+  ) {
     cleanupPrograms()
     return null
   }
 
   const shadow = createShadowResources(gl)
   const stringRes = createStringResources(gl)
+  const trailRes = createTrailResources(gl)
   const balloonRes = createBalloonResources(gl)
-  if (!shadow || !stringRes || !balloonRes) {
+  if (!shadow || !stringRes || !trailRes || !balloonRes) {
     if (shadow) {
       gl.deleteVertexArray(shadow.vao)
       gl.deleteBuffer(shadow.quadBuffer)
@@ -1387,6 +1704,10 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
       gl.deleteBuffer(stringRes.instances.buffer)
       gl.deleteBuffer(stringRes.selectedInstances.buffer)
     }
+    if (trailRes) {
+      gl.deleteVertexArray(trailRes.vao)
+      gl.deleteBuffer(trailRes.buffer)
+    }
     if (balloonRes) {
       gl.deleteVertexArray(balloonRes.vao)
       gl.deleteBuffer(balloonRes.quadBuffer)
@@ -1396,30 +1717,46 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
   }
 
   const meshData = getVehicleMeshes()
+  const carMeshData = getLrtCarMeshes()
   const meshes = {} as Record<VehicleKind, MeshGpuState>
+  const carMeshes = {} as Record<LrtCarKind, MeshGpuState>
   const created: Array<MeshGpuState> = []
+  const abortMeshes = () => {
+    for (const item of created) {
+      gl.deleteVertexArray(item.vao)
+      gl.deleteBuffer(item.vertexBuffer)
+      gl.deleteBuffer(item.indexBuffer)
+      gl.deleteBuffer(item.instances.buffer)
+    }
+    gl.deleteVertexArray(shadow.vao)
+    gl.deleteBuffer(shadow.quadBuffer)
+    gl.deleteBuffer(shadow.instances.buffer)
+    gl.deleteVertexArray(stringRes.vao)
+    gl.deleteBuffer(stringRes.segBuffer)
+    gl.deleteBuffer(stringRes.instances.buffer)
+    gl.deleteBuffer(stringRes.selectedInstances.buffer)
+    gl.deleteVertexArray(trailRes.vao)
+    gl.deleteBuffer(trailRes.buffer)
+    gl.deleteVertexArray(balloonRes.vao)
+    gl.deleteBuffer(balloonRes.quadBuffer)
+    cleanupPrograms()
+  }
   for (const kind of VEHICLE_KINDS) {
     const state = createMeshGpuState(gl, meshData[kind])
     if (!state) {
-      for (const item of created) {
-        gl.deleteVertexArray(item.vao)
-        gl.deleteBuffer(item.vertexBuffer)
-        gl.deleteBuffer(item.indexBuffer)
-        gl.deleteBuffer(item.instances.buffer)
-      }
-      gl.deleteVertexArray(shadow.vao)
-      gl.deleteBuffer(shadow.quadBuffer)
-      gl.deleteBuffer(shadow.instances.buffer)
-      gl.deleteVertexArray(stringRes.vao)
-      gl.deleteBuffer(stringRes.segBuffer)
-      gl.deleteBuffer(stringRes.instances.buffer)
-      gl.deleteBuffer(stringRes.selectedInstances.buffer)
-      gl.deleteVertexArray(balloonRes.vao)
-      gl.deleteBuffer(balloonRes.quadBuffer)
-      cleanupPrograms()
+      abortMeshes()
       return null
     }
     meshes[kind] = state
+    created.push(state)
+  }
+  for (const kind of LRT_CAR_KINDS) {
+    const state = createMeshGpuState(gl, carMeshData[kind])
+    if (!state) {
+      abortMeshes()
+      return null
+    }
+    carMeshes[kind] = state
     created.push(state)
   }
 
@@ -1459,6 +1796,14 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
     stringVertexCount: stringRes.vertexCount,
     stringInstances: stringRes.instances,
     stringSelectedInstances: stringRes.selectedInstances,
+    trailProgram,
+    trailMatrixLoc: gl.getUniformLocation(trailProgram, 'u_matrix'),
+    trailNeonGlowLoc: gl.getUniformLocation(trailProgram, 'u_neonGlow'),
+    trailVao: trailRes.vao,
+    trailBuffer: trailRes.buffer,
+    trailData: trailRes.data,
+    trailVertexCount: 0,
+    trailGpuCapacityFloats: trailRes.data.length,
     balloonProgram,
     balloonAnchorLoc: gl.getUniformLocation(balloonProgram, 'u_anchorNdc'),
     balloonViewportLoc: gl.getUniformLocation(balloonProgram, 'u_viewport'),
@@ -1472,6 +1817,7 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
     balloonQuadBuffer: balloonRes.quadBuffer,
     balloonTextures: new Map(),
     meshes,
+    carMeshes,
   }
 }
 
@@ -1578,10 +1924,15 @@ function resetFrameBuffers(
   for (const kind of VEHICLE_KINDS) {
     res.meshes[kind].instances.count = 0
   }
+  for (const kind of LRT_CAR_KINDS) {
+    res.carMeshes[kind].instances.count = 0
+  }
   res.shadowInstances.count = 0
   res.stringInstances.count = 0
   res.stringSelectedInstances.count = 0
+  res.trailVertexCount = 0
   selected.visible = false
+  selected.articulated = false
 }
 
 /**
@@ -1611,6 +1962,17 @@ export function createBus3DLayer(
   const rteMatrix32 = new Float32Array(16)
   const cameraPos32 = new Float32Array(3)
   const selectedInstanceData = new Float32Array(BODY_INSTANCE_FLOATS)
+  const selectedCars: Array<{
+    kind: LrtCarKind
+    data: Float32Array
+    mercX: number
+    mercY: number
+    scale: number
+    baseZMerc: number
+    bearingRad: number
+    carRole: number
+  }> = []
+  let selectedCarCount = 0
   const balloonItems: Array<BalloonDrawItem> = []
   const screenBalloons: Array<ScreenBalloonHit> = []
   const frameVehicles: Array<FrameVehicle> = []
@@ -1633,7 +1995,9 @@ export function createBus3DLayer(
     oy: 0,
     oz: 0,
     roofZ: 3.25,
+    baseZMerc: 0,
     pingProgress: 0,
+    articulated: false,
   }
 
   let reducedMotion =
@@ -1807,6 +2171,7 @@ export function createBus3DLayer(
       const maxLat = bounds.getNorth() + BOUNDS_PAD_DEG
 
       resetFrameBuffers(resources, selectedScratch)
+      selectedCarCount = 0
       balloonItems.length = 0
       screenBalloons.length = 0
       frameVehicles.length = 0
@@ -1825,13 +2190,13 @@ export function createBus3DLayer(
       ) => {
         const sx = ox * swayScale
         const sy = oy * swayScale
-        const p0z = v.roofZ * v.scale
+        const p0z = v.baseZMerc + v.roofZ * v.scale
         const p1x = v.offsetX + sx * 0.38 * v.scale
         const p1y = v.offsetY + sy * 0.38 * v.scale
-        const p1z = (v.roofZ + oz * 0.58) * v.scale
+        const p1z = v.baseZMerc + (v.roofZ + oz * 0.58) * v.scale
         const p2x = v.offsetX + sx * v.scale
         const p2y = v.offsetY + sy * v.scale
-        const p2z = (v.roofZ + oz) * v.scale
+        const p2z = v.baseZMerc + (v.roofZ + oz) * v.scale
 
         const s0 = projectPoint(rteMatrix64, v.offsetX, v.offsetY, p0z)
         const s2 = projectPoint(rteMatrix64, p2x, p2y, p2z)
@@ -1899,7 +2264,8 @@ export function createBus3DLayer(
         })
       }
 
-      const { meshes, shadowInstances } = resources
+      const lrtElevationM = lrtElevationForZoom(zoom)
+      const { meshes, carMeshes, shadowInstances } = resources
       source.forEachVehicle(
         (
           busId,
@@ -1911,6 +2277,8 @@ export function createBus3DLayer(
           label,
           kind,
           pingProgress,
+          cars,
+          trail,
         ) => {
           if (lng < minLng || lng > maxLng || lat < minLat || lat > maxLat) {
             return
@@ -1918,7 +2286,11 @@ export function createBus3DLayer(
           const mesh = meshes[kind]
           const mercX = mercatorXFromLng(lng)
           const mercY = mercatorYFromLat(lat)
-          const scale = meterInMercator(lat) * visualScale
+          const oneMeter = meterInMercator(lat)
+          const scale = oneMeter * visualScale
+          const isLrt = kind === 'lrt' || kind === 'lrt_jabodebek'
+          // Real-world viaduct elevation is never multiplied by visualScale so wheels stay on the deck.
+          const baseZMerc = isLrt ? lrtElevationM * oneMeter : 0
           const bearingRad = bearing * DEG_TO_RAD
           const baseRgb = parseHexColor(color, colorCache)
           let r = baseRgb[0]
@@ -1939,8 +2311,25 @@ export function createBus3DLayer(
             nowMs,
             reducedMotion,
           )
+          const hasCars = cars !== undefined && cars.length > 0
+          const isSelectedVehicle = hasSelection && busId === selectedId
+          if (trail && trail.length >= 2) {
+            appendTrailRibbon(
+              resources!,
+              trail,
+              originX,
+              originY,
+              isLrt ? lrtElevationM : 0,
+              visualScale,
+              r,
+              g,
+              b,
+              isSelectedVehicle ? fadeOpacity : unselectedAlpha,
+              lighting.neonGlow,
+            )
+          }
 
-          if (hasSelection && busId === selectedId) {
+          if (isSelectedVehicle) {
             selectedScratch.visible = true
             selectedScratch.id = busId
             selectedScratch.kind = kind
@@ -1958,44 +2347,126 @@ export function createBus3DLayer(
             selectedScratch.oy = pose.oy
             selectedScratch.oz = pose.oz
             selectedScratch.roofZ = pose.roofZ
+            selectedScratch.baseZMerc = baseZMerc
             selectedScratch.pingProgress = pingProgress
+            selectedScratch.articulated = hasCars
+            if (hasCars) {
+              for (const car of cars) {
+                const carKind = roleToCarKind(car.role)
+                const carMeter = meterInMercator(car.lat)
+                const carScale = carMeter * visualScale
+                const carBaseZMerc = isLrt ? lrtElevationM * carMeter : 0
+                let slot =
+                  selectedCarCount < selectedCars.length
+                    ? selectedCars[selectedCarCount]
+                    : null
+                if (!slot) {
+                  slot = {
+                    kind: carKind,
+                    data: new Float32Array(BODY_INSTANCE_FLOATS),
+                    mercX: 0,
+                    mercY: 0,
+                    scale: 0,
+                    baseZMerc: 0,
+                    bearingRad: 0,
+                    carRole: 0,
+                  }
+                  selectedCars.push(slot)
+                }
+                slot.kind = carKind
+                slot.mercX = mercatorXFromLng(car.lng)
+                slot.mercY = mercatorYFromLat(car.lat)
+                slot.scale = carScale
+                slot.baseZMerc = carBaseZMerc
+                slot.bearingRad = car.bearing * DEG_TO_RAD
+                slot.carRole = roleToShaderCode(car.role)
+                selectedCarCount += 1
+              }
+            }
             return
           }
 
           const offsetX = mercX - originX
           const offsetY = mercY - originY
-          pushShadowInstance(
-            shadowInstances,
-            offsetX,
-            offsetY,
-            scale,
-            bearingRad,
-            mesh.width * 0.5,
-            mesh.length * 0.5,
-            unselectedAlpha,
-            r,
-            g,
-            b,
-            0,
-            hasSelection ? 0 : pingProgress,
-          )
-          pushBodyInstance(
-            mesh.instances,
-            offsetX,
-            offsetY,
-            scale,
-            bearingRad,
-            r,
-            g,
-            b,
-            unselectedAlpha,
-            0,
-          )
+          if (hasCars) {
+            for (const car of cars) {
+              const carKind = roleToCarKind(car.role)
+              const carMesh = carMeshes[carKind]
+              const carMeter = meterInMercator(car.lat)
+              const carScale = carMeter * visualScale
+              const carBaseZMerc = isLrt ? lrtElevationM * carMeter : 0
+              const carOffsetX = mercatorXFromLng(car.lng) - originX
+              const carOffsetY = mercatorYFromLat(car.lat) - originY
+              const carBearingRad = car.bearing * DEG_TO_RAD
+              pushShadowInstance(
+                shadowInstances,
+                carOffsetX,
+                carOffsetY,
+                carBaseZMerc,
+                carScale,
+                carBearingRad,
+                carMesh.width * 0.5,
+                carMesh.length * 0.5,
+                unselectedAlpha,
+                r,
+                g,
+                b,
+                0,
+                0,
+                roleToShaderCode(car.role),
+              )
+              pushBodyInstance(
+                carMesh.instances,
+                carOffsetX,
+                carOffsetY,
+                carBaseZMerc,
+                carScale,
+                carBearingRad,
+                r,
+                g,
+                b,
+                unselectedAlpha,
+                0,
+              )
+            }
+          } else {
+            pushShadowInstance(
+              shadowInstances,
+              offsetX,
+              offsetY,
+              baseZMerc,
+              scale,
+              bearingRad,
+              mesh.width * 0.5,
+              mesh.length * 0.5,
+              unselectedAlpha,
+              r,
+              g,
+              b,
+              0,
+              hasSelection ? 0 : pingProgress,
+              0,
+            )
+            pushBodyInstance(
+              mesh.instances,
+              offsetX,
+              offsetY,
+              baseZMerc,
+              scale,
+              bearingRad,
+              r,
+              g,
+              b,
+              unselectedAlpha,
+              0,
+            )
+          }
           frameVehicles.push({
             id: busId,
             kind,
             offsetX,
             offsetY,
+            baseZMerc,
             scale,
             roofZ: pose.roofZ,
             alpha: unselectedAlpha,
@@ -2008,44 +2479,85 @@ export function createBus3DLayer(
             id: busId,
             anchorX: offsetX / scale,
             anchorY: offsetY / scale,
-            roofZ: pose.roofZ,
+            roofZ: pose.roofZ + baseZMerc / scale,
           })
         },
+        visualScale,
       )
 
       if (selectedScratch.visible) {
-        const mesh = meshes[selectedScratch.kind]
         const offsetX = selectedScratch.mercX - originX
         const offsetY = selectedScratch.mercY - originY
-        pushShadowInstance(
-          shadowInstances,
-          offsetX,
-          offsetY,
-          selectedScratch.scale,
-          selectedScratch.bearingRad,
-          mesh.width * 0.5,
-          mesh.length * 0.5,
-          fadeOpacity,
-          selectedScratch.r,
-          selectedScratch.g,
-          selectedScratch.b,
-          1,
-          selectedScratch.pingProgress,
-        )
-        selectedInstanceData[0] = offsetX
-        selectedInstanceData[1] = offsetY
-        selectedInstanceData[2] = selectedScratch.scale
-        selectedInstanceData[3] = selectedScratch.bearingRad
-        selectedInstanceData[4] = selectedScratch.r
-        selectedInstanceData[5] = selectedScratch.g
-        selectedInstanceData[6] = selectedScratch.b
-        selectedInstanceData[7] = fadeOpacity
-        selectedInstanceData[8] = 1
+        if (selectedScratch.articulated && selectedCarCount > 0) {
+          for (let i = 0; i < selectedCarCount; i++) {
+            const slot = selectedCars[i]
+            const carMesh = carMeshes[slot.kind]
+            const carOffsetX = slot.mercX - originX
+            const carOffsetY = slot.mercY - originY
+            pushShadowInstance(
+              shadowInstances,
+              carOffsetX,
+              carOffsetY,
+              slot.baseZMerc,
+              slot.scale,
+              slot.bearingRad,
+              carMesh.width * 0.5,
+              carMesh.length * 0.5,
+              fadeOpacity,
+              selectedScratch.r,
+              selectedScratch.g,
+              selectedScratch.b,
+              1,
+              0,
+              slot.carRole,
+            )
+            slot.data[0] = carOffsetX
+            slot.data[1] = carOffsetY
+            slot.data[2] = slot.baseZMerc
+            slot.data[3] = slot.scale
+            slot.data[4] = slot.bearingRad
+            slot.data[5] = selectedScratch.r
+            slot.data[6] = selectedScratch.g
+            slot.data[7] = selectedScratch.b
+            slot.data[8] = fadeOpacity
+            slot.data[9] = 1
+          }
+        } else {
+          const mesh = meshes[selectedScratch.kind]
+          pushShadowInstance(
+            shadowInstances,
+            offsetX,
+            offsetY,
+            selectedScratch.baseZMerc,
+            selectedScratch.scale,
+            selectedScratch.bearingRad,
+            mesh.width * 0.5,
+            mesh.length * 0.5,
+            fadeOpacity,
+            selectedScratch.r,
+            selectedScratch.g,
+            selectedScratch.b,
+            1,
+            selectedScratch.pingProgress,
+            0,
+          )
+          selectedInstanceData[0] = offsetX
+          selectedInstanceData[1] = offsetY
+          selectedInstanceData[2] = selectedScratch.baseZMerc
+          selectedInstanceData[3] = selectedScratch.scale
+          selectedInstanceData[4] = selectedScratch.bearingRad
+          selectedInstanceData[5] = selectedScratch.r
+          selectedInstanceData[6] = selectedScratch.g
+          selectedInstanceData[7] = selectedScratch.b
+          selectedInstanceData[8] = fadeOpacity
+          selectedInstanceData[9] = 1
+        }
         frameVehicles.push({
           id: selectedScratch.id,
           kind: selectedScratch.kind,
           offsetX,
           offsetY,
+          baseZMerc: selectedScratch.baseZMerc,
           scale: selectedScratch.scale,
           roofZ: selectedScratch.roofZ,
           alpha: fadeOpacity,
@@ -2058,7 +2570,9 @@ export function createBus3DLayer(
           id: selectedScratch.id,
           anchorX: offsetX / selectedScratch.scale,
           anchorY: offsetY / selectedScratch.scale,
-          roofZ: selectedScratch.roofZ,
+          roofZ:
+            selectedScratch.roofZ +
+            selectedScratch.baseZMerc / selectedScratch.scale,
         })
       }
 
@@ -2106,6 +2620,31 @@ export function createBus3DLayer(
       gl.bindVertexArray(resources.shadowVao)
       uploadInstanceBuffer(gl, shadowInstances)
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, shadowInstances.count)
+
+      // Curved elevated motion trails drawn directly after shadows with depth writes off.
+      if (resources.trailVertexCount > 0) {
+        const usedTrailFloats = resources.trailVertexCount * TRAIL_VERTEX_FLOATS
+        gl.useProgram(resources.trailProgram)
+        if (resources.trailMatrixLoc) {
+          gl.uniformMatrix4fv(resources.trailMatrixLoc, false, rteMatrix32)
+        }
+        if (resources.trailNeonGlowLoc) {
+          gl.uniform1f(resources.trailNeonGlowLoc, lighting.neonGlow)
+        }
+        gl.bindVertexArray(resources.trailVao)
+        gl.bindBuffer(gl.ARRAY_BUFFER, resources.trailBuffer)
+        if (usedTrailFloats > resources.trailGpuCapacityFloats) {
+          gl.bufferData(gl.ARRAY_BUFFER, resources.trailData, gl.DYNAMIC_DRAW)
+          resources.trailGpuCapacityFloats = resources.trailData.length
+        } else {
+          gl.bufferSubData(
+            gl.ARRAY_BUFFER,
+            0,
+            resources.trailData.subarray(0, usedTrailFloats),
+          )
+        }
+        gl.drawArrays(gl.TRIANGLES, 0, resources.trailVertexCount)
+      }
 
       gl.useProgram(resources.bodyProgram)
       if (resources.bodyMatrixLoc) {
@@ -2180,48 +2719,84 @@ export function createBus3DLayer(
 
       const isFading = fadeOpacity < 0.999
 
-      // Draw the selected vehicle first so its depth protects it from dimmed buses behind it.
+      // Draw the selected vehicle first so its depth protects it from dimmed vehicles behind it.
       if (selectedScratch.visible) {
-        const mesh = meshes[selectedScratch.kind]
-        gl.bindVertexArray(mesh.vao)
-        gl.bindBuffer(gl.ARRAY_BUFFER, mesh.instances.buffer)
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, selectedInstanceData)
-        if (isFading) {
-          gl.colorMask(false, false, false, false)
-          gl.depthMask(true)
-          gl.depthFunc(gl.LEQUAL)
-          gl.drawElementsInstanced(
-            gl.TRIANGLES,
-            mesh.indexCount,
-            gl.UNSIGNED_SHORT,
-            0,
-            1,
-          )
-          gl.colorMask(true, true, true, true)
-          gl.depthMask(false)
-          gl.depthFunc(gl.EQUAL)
-          gl.drawElementsInstanced(
-            gl.TRIANGLES,
-            mesh.indexCount,
-            gl.UNSIGNED_SHORT,
-            0,
-            1,
-          )
+        if (selectedScratch.articulated && selectedCarCount > 0) {
+          /** Draws every selected articulated car using the currently bound color/depth masks. */
+          const drawSelectedCars = () => {
+            for (let i = 0; i < selectedCarCount; i++) {
+              const slot = selectedCars[i]
+              const carMesh = carMeshes[slot.kind]
+              gl.bindVertexArray(carMesh.vao)
+              gl.bindBuffer(gl.ARRAY_BUFFER, carMesh.instances.buffer)
+              gl.bufferSubData(gl.ARRAY_BUFFER, 0, slot.data)
+              gl.drawElementsInstanced(
+                gl.TRIANGLES,
+                carMesh.indexCount,
+                gl.UNSIGNED_SHORT,
+                0,
+                1,
+              )
+            }
+          }
+          if (isFading) {
+            // Depth prepass across all cars prevents X-ray blending between adjacent cars.
+            gl.colorMask(false, false, false, false)
+            gl.depthMask(true)
+            gl.depthFunc(gl.LEQUAL)
+            drawSelectedCars()
+            gl.colorMask(true, true, true, true)
+            gl.depthMask(false)
+            gl.depthFunc(gl.EQUAL)
+            drawSelectedCars()
+          } else {
+            gl.colorMask(true, true, true, true)
+            gl.depthMask(true)
+            gl.depthFunc(gl.LEQUAL)
+            drawSelectedCars()
+          }
         } else {
-          gl.colorMask(true, true, true, true)
-          gl.depthMask(true)
-          gl.depthFunc(gl.LEQUAL)
-          gl.drawElementsInstanced(
-            gl.TRIANGLES,
-            mesh.indexCount,
-            gl.UNSIGNED_SHORT,
-            0,
-            1,
-          )
+          const mesh = meshes[selectedScratch.kind]
+          gl.bindVertexArray(mesh.vao)
+          gl.bindBuffer(gl.ARRAY_BUFFER, mesh.instances.buffer)
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, selectedInstanceData)
+          if (isFading) {
+            gl.colorMask(false, false, false, false)
+            gl.depthMask(true)
+            gl.depthFunc(gl.LEQUAL)
+            gl.drawElementsInstanced(
+              gl.TRIANGLES,
+              mesh.indexCount,
+              gl.UNSIGNED_SHORT,
+              0,
+              1,
+            )
+            gl.colorMask(true, true, true, true)
+            gl.depthMask(false)
+            gl.depthFunc(gl.EQUAL)
+            gl.drawElementsInstanced(
+              gl.TRIANGLES,
+              mesh.indexCount,
+              gl.UNSIGNED_SHORT,
+              0,
+              1,
+            )
+          } else {
+            gl.colorMask(true, true, true, true)
+            gl.depthMask(true)
+            gl.depthFunc(gl.LEQUAL)
+            gl.drawElementsInstanced(
+              gl.TRIANGLES,
+              mesh.indexCount,
+              gl.UNSIGNED_SHORT,
+              0,
+              1,
+            )
+          }
         }
       }
 
-      // Upload non-empty unselected archetype buffers once before drawing.
+      // Upload non-empty unselected archetype and articulated car buffers once before drawing.
       let hasUnselected = false
       for (const kind of VEHICLE_KINDS) {
         const mesh = meshes[kind]
@@ -2229,56 +2804,57 @@ export function createBus3DLayer(
         uploadInstanceBuffer(gl, mesh.instances)
         hasUnselected = true
       }
+      for (const kind of LRT_CAR_KINDS) {
+        const mesh = carMeshes[kind]
+        if (mesh.instances.count === 0) continue
+        uploadInstanceBuffer(gl, mesh.instances)
+        hasUnselected = true
+      }
+
+      /** Draws all non-empty unselected vehicle and articulated LRT car batches. */
+      const drawUnselectedBatches = () => {
+        for (const kind of VEHICLE_KINDS) {
+          const mesh = meshes[kind]
+          if (mesh.instances.count === 0) continue
+          gl.bindVertexArray(mesh.vao)
+          gl.drawElementsInstanced(
+            gl.TRIANGLES,
+            mesh.indexCount,
+            gl.UNSIGNED_SHORT,
+            0,
+            mesh.instances.count,
+          )
+        }
+        for (const kind of LRT_CAR_KINDS) {
+          const mesh = carMeshes[kind]
+          if (mesh.instances.count === 0) continue
+          gl.bindVertexArray(mesh.vao)
+          gl.drawElementsInstanced(
+            gl.TRIANGLES,
+            mesh.indexCount,
+            gl.UNSIGNED_SHORT,
+            0,
+            mesh.instances.count,
+          )
+        }
+      }
 
       if (hasUnselected) {
         if (!hasSelection && !isFading) {
           gl.colorMask(true, true, true, true)
           gl.depthMask(true)
           gl.depthFunc(gl.LEQUAL)
-          for (const kind of VEHICLE_KINDS) {
-            const mesh = meshes[kind]
-            if (mesh.instances.count === 0) continue
-            gl.bindVertexArray(mesh.vao)
-            gl.drawElementsInstanced(
-              gl.TRIANGLES,
-              mesh.indexCount,
-              gl.UNSIGNED_SHORT,
-              0,
-              mesh.instances.count,
-            )
-          }
+          drawUnselectedBatches()
         } else {
           // Two-pass depth prepass keeps only the frontmost translucent surface per pixel.
           gl.colorMask(false, false, false, false)
           gl.depthMask(true)
           gl.depthFunc(gl.LEQUAL)
-          for (const kind of VEHICLE_KINDS) {
-            const mesh = meshes[kind]
-            if (mesh.instances.count === 0) continue
-            gl.bindVertexArray(mesh.vao)
-            gl.drawElementsInstanced(
-              gl.TRIANGLES,
-              mesh.indexCount,
-              gl.UNSIGNED_SHORT,
-              0,
-              mesh.instances.count,
-            )
-          }
+          drawUnselectedBatches()
           gl.colorMask(true, true, true, true)
           gl.depthMask(false)
           gl.depthFunc(gl.EQUAL)
-          for (const kind of VEHICLE_KINDS) {
-            const mesh = meshes[kind]
-            if (mesh.instances.count === 0) continue
-            gl.bindVertexArray(mesh.vao)
-            gl.drawElementsInstanced(
-              gl.TRIANGLES,
-              mesh.indexCount,
-              gl.UNSIGNED_SHORT,
-              0,
-              mesh.instances.count,
-            )
-          }
+          drawUnselectedBatches()
         }
       }
 
