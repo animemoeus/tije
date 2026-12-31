@@ -13,8 +13,10 @@ import 'maplibre-gl/dist/maplibre-gl.css'
 // pre-bundles it; let Vite bundle the worker and hand maplibre the URL.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
 import { API } from '#/api'
+import { isChristmasSeason } from '#/season'
 import { DiscussionEmbed } from 'disqus-react'
 import { BusInfo } from './BusInfo'
+import { ChristmasSnow } from './ChristmasSnow'
 
 type Route = {
   route_code: string
@@ -636,6 +638,37 @@ function busBadge(label: string, color: string, textColor: string) {
   return ctx.getImageData(0, 0, c.width, c.height)
 }
 
+/** Small decorative pine tree icon shown during the Christmas season. */
+function FestivePineIcon({ className = 'h-5 w-5' }: { className?: string }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+    >
+      <path
+        d="M12 5 16.5 10.5h-2.1l4.1 4h-2.4l3.9 4H4l3.9-4H5.5l4.1-4H7.5Z"
+        fill="var(--accent, #146c43)"
+      />
+      <rect
+        x="10.5"
+        y="18.5"
+        width="3"
+        height="3.2"
+        rx="0.7"
+        fill="var(--accent, #146c43)"
+      />
+      <path
+        d="M12 1.2 12.9 3.1 14.8 4l-1.9.9L12 6.8l-.9-1.9L9.2 4l1.9-.9Z"
+        fill="var(--festive-gold, #b7791f)"
+      />
+      <circle cx="10.2" cy="12.6" r="1.35" fill="var(--festive-red, #b91c1c)" />
+      <circle cx="14.3" cy="16.1" r="1.35" fill="var(--festive-red, #b91c1c)" />
+    </svg>
+  )
+}
+
 /**
  * Map of the routes of the chosen types with their live buses, and the side
  * panel that picks the types and routes. An empty `types` means every type,
@@ -709,6 +742,10 @@ export function RouteMap({
     sync()
     mq.addEventListener('change', sync)
     return () => mq.removeEventListener('change', sync)
+  }, [])
+  const [christmas, setChristmas] = useState(false)
+  useEffect(() => {
+    setChristmas(isChristmasSeason())
   }, [])
   const sheetRef = useRef<HTMLElement>(null)
   const sheetBodyRef = useRef<HTMLDivElement>(null)
@@ -969,11 +1006,17 @@ export function RouteMap({
         }
       })
       m.on('load', () => {
-        // Positron is grey; give water and greenery their natural colours.
-        m.setPaintProperty('water', 'fill-color', '#c4dbe7')
-        m.setPaintProperty('waterway', 'line-color', '#c4dbe7')
-        m.setPaintProperty('park', 'fill-color', '#dce8d5')
-        m.setPaintProperty('landcover_wood', 'fill-color', '#cde0c4')
+        const christmasMap = isChristmasSeason()
+        const halteColor = christmasMap ? '#146c43' : HALTE_COLOR
+        // Positron is grey; give water and greenery natural or winter tints.
+        const waterColor = christmasMap ? '#bcd6e6' : '#c4dbe7'
+        const parkColor = christmasMap ? '#cfe0d3' : '#dce8d5'
+        const woodColor = christmasMap ? '#bfd4c5' : '#cde0c4'
+        const grassColor = christmasMap ? '#dce7df' : '#e2ecd8'
+        m.setPaintProperty('water', 'fill-color', waterColor)
+        m.setPaintProperty('waterway', 'line-color', waterColor)
+        m.setPaintProperty('park', 'fill-color', parkColor)
+        m.setPaintProperty('landcover_wood', 'fill-color', woodColor)
         m.addLayer(
           {
             id: 'landcover_grass',
@@ -985,7 +1028,7 @@ export function RouteMap({
               ['get', 'class'],
               ['literal', ['grass', 'farmland']],
             ],
-            paint: { 'fill-color': '#e2ecd8' },
+            paint: { 'fill-color': grassColor },
           },
           'water',
         )
@@ -1057,7 +1100,7 @@ export function RouteMap({
                 ['zoom'],
                 '#ffffff',
                 HALTE_LABEL_ZOOM,
-                halte(HALTE_COLOR, '#ffffff'),
+                halte(halteColor, '#ffffff'),
               ],
               'circle-stroke-color': [
                 'step',
@@ -1095,9 +1138,9 @@ export function RouteMap({
           source: 'stop-focus',
           paint: {
             'circle-radius': 12,
-            'circle-color': HALTE_COLOR,
+            'circle-color': halteColor,
             'circle-opacity': 0.15,
-            'circle-stroke-color': HALTE_COLOR,
+            'circle-stroke-color': halteColor,
             'circle-stroke-width': 2,
           },
         })
@@ -2294,7 +2337,16 @@ export function RouteMap({
           className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto overscroll-contain px-5 pb-6 md:gap-7 md:p-6"
         >
           <header className="max-md:hidden">
-            <h1 className="m-0 text-xl font-bold leading-tight">Tije</h1>
+            <div className="flex items-center gap-2">
+              <h1 className="m-0 text-xl font-bold leading-tight">Tije</h1>
+              <span
+                aria-hidden="true"
+                className="christmas-only items-center"
+                title="Edisi Natal"
+              >
+                <FestivePineIcon className="h-5 w-5" />
+              </span>
+            </div>
             <p className="m-0 text-sm text-[var(--ink-soft)]">
               Bus Transjakarta, langsung di peta
             </p>
@@ -2428,6 +2480,10 @@ export function RouteMap({
           <footer
             className={`flex flex-col gap-3 border-t border-[var(--line)] pt-5 md:mt-auto ${onTab('info')}`}
           >
+            <p className="christmas-only-block m-0 items-center gap-2 rounded-xl bg-[var(--accent-soft)] px-3 py-2 text-xs font-semibold text-[var(--accent-on-soft)]">
+              <FestivePineIcon className="h-4 w-4 shrink-0" />
+              <span>Edisi Natal · Selamat Natal dan Tahun Baru</span>
+            </p>
             <ul className="m-0 list-disc space-y-1.5 pl-4 text-sm leading-snug text-[var(--ink-soft)]">
               <li>
                 Posisi bus di peta memiliki jeda sekitar 1 sampai 5 detik dari
@@ -2508,6 +2564,7 @@ export function RouteMap({
           role="region"
           aria-label="Peta rute Transjakarta"
         />
+        {christmas && <ChristmasSnow />}
         {selectedBus && (
           <BusInfo busNo={selectedBus} onClose={() => setSelectedBus(null)} />
         )}
@@ -2525,6 +2582,12 @@ export function RouteMap({
           </>
         ) : (
           <>
+            <span
+              aria-hidden="true"
+              className="christmas-only shrink-0 items-center"
+            >
+              <FestivePineIcon className="h-4 w-4" />
+            </span>
             <p
               aria-hidden="true"
               className="m-0 min-w-0 flex-1 truncate text-[15px] font-semibold tabular-nums"

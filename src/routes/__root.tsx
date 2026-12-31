@@ -9,6 +9,7 @@ import { TanStackRouterDevtoolsPanel } from '@tanstack/react-router-devtools'
 import { TanStackDevtools } from '@tanstack/react-devtools'
 
 import appCss from '../styles.css?url'
+import { SEASON_INIT_SCRIPT } from '#/season'
 
 export const Route = createRootRoute({
   head: () => ({
@@ -65,7 +66,8 @@ export const Route = createRootRoute({
       { name: 'twitter:image', content: 'https://tije.info/icon-512.png' },
       // Installable from the browser menu ("Add to Home Screen") and opened
       // without browser chrome; iOS reads its own meta tags for that.
-      { name: 'theme-color', content: '#ffffff' },
+      // theme-color is managed by SEASON_INIT_SCRIPT so React 19 does not add
+      // a duplicate tag after the seasonal color is applied before hydration.
       { name: 'mobile-web-app-capable', content: 'yes' },
       { name: 'apple-mobile-web-app-capable', content: 'yes' },
       { name: 'apple-mobile-web-app-status-bar-style', content: 'default' },
@@ -85,6 +87,9 @@ export const Route = createRootRoute({
       { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' },
     ],
     scripts: [
+      {
+        children: SEASON_INIT_SCRIPT,
+      },
       {
         // Microsoft Clarity analytics
         children: `(function(c,l,a,r,i,t,y){c[a]=c[a]||function(){(c[a].q=c[a].q||[]).push(arguments)};t=l.createElement(r);t.async=1;t.src="https://www.clarity.ms/tag/"+i;y=l.getElementsByTagName(r)[0];y.parentNode.insertBefore(t,y);})(window,document,"clarity","script","yxggzxrs1j");`,
@@ -154,7 +159,7 @@ function RouteError({ reset }: ErrorComponentProps) {
 /** Root HTML shell wrapping the app, devtools, and client scripts. */
 function RootDocument({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="id">
+    <html lang="id" suppressHydrationWarning>
       <head>
         <HeadContent />
       </head>
