@@ -23,6 +23,38 @@
   --shadow: 0 1px 3px rgb(60 64 67 / 0.3), 0 4px 8px 3px rgb(60 64 67 / 0.15);
 }
 
+:root[data-season='christmas'] {
+  --ground: #f6f3ee;
+  --surface: #fffdfa;
+  --field: #f2ece3;
+  --line: #e3dad0;
+  --ink: #1d241e;
+  --ink-soft: #536055;
+  --accent: #146c43;
+  --accent-ink: #ffffff;
+  --accent-soft: #dcefe3;
+  --accent-on-soft: #0a3622;
+  --festive-red: #b91c1c;
+  --festive-gold: #b7791f;
+  --shadow: 0 1px 3px rgb(42 35 28 / 0.22), 0 4px 10px 3px rgb(42 35 28 / 0.11);
+}
+
+.christmas-only {
+  display: none;
+}
+
+.christmas-only-block {
+  display: none;
+}
+
+:root[data-season='christmas'] .christmas-only {
+  display: inline-flex;
+}
+
+:root[data-season='christmas'] .christmas-only-block {
+  display: flex;
+}
+
 /* Base rules sit in the base layer so Tailwind utilities can override them. */
 @layer base {
   body {
@@ -69,6 +101,10 @@
   color: var(--ink);
   box-shadow: var(--shadow);
   font: 500 15px/1.4 var(--font-sans);
+}
+
+:root[data-season='christmas'] .maplibregl-popup-content {
+  border: 1px solid var(--line);
 }
 
 /* The popup's content is one div; stack what's inside it. */
@@ -258,6 +294,39 @@
   }
 }
 
+/* Subtle snowfall drawn above map tiles without blocking pointer events. */
+.christmas-snow {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.christmas-flake {
+  position: absolute;
+  top: -12px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    rgb(255 255 255 / 0.95) 0%,
+    rgb(208 228 242 / 0.72) 65%,
+    rgb(208 228 242 / 0) 100%
+  );
+  opacity: var(--flake-opacity);
+  animation: snow-fall var(--fall-duration) linear var(--fall-delay) infinite;
+  will-change: transform;
+}
+
+@keyframes snow-fall {
+  from {
+    transform: translate3d(0, -16px, 0);
+  }
+  to {
+    transform: translate3d(var(--flake-drift), calc(100dvh + 24px), 0);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .rise-in,
   .fade-in,
@@ -265,5 +334,9 @@
   .user-pin,
   .maplibregl-popup-content {
     animation: none;
+  }
+
+  .christmas-snow {
+    display: none;
   }
 }
