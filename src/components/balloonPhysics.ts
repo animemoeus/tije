@@ -1,3 +1,4 @@
+import { contrastTextForHex, liftColorForDark } from '#/mapTime'
 import type { VehicleKind } from './vehicleMeshes'
 
 /** Roof height above ground in local metres for each 3D vehicle archetype. */
@@ -479,7 +480,10 @@ export function paintBalloonSprite(
   label: string,
   color: string,
   textColor: string,
+  dark = false,
 ): BalloonSprite {
+  const displayColor = dark ? liftColorForDark(color) : color
+  const displayTextColor = dark ? contrastTextForHex(displayColor) : textColor
   const scale = 2
   const font =
     '700 10.5px "Plus Jakarta Sans", "Noto Sans", system-ui, sans-serif'
@@ -492,8 +496,8 @@ export function paintBalloonSprite(
   const rx = Math.max(13.5, textW * 0.5 + 8.5)
   const knotH = 2.8
   const rimW = 1.15
-  const pad = 7
-  const bottomPad = 6
+  const pad = dark ? 10 : 7
+  const bottomPad = dark ? 9 : 6
 
   const widthCss = Math.ceil((rx + rimW + pad) * 2)
   const cx = widthCss / 2
@@ -509,6 +513,7 @@ export function paintBalloonSprite(
   ctx.scale(scale, scale)
 
   // Draw the unified white outer silhouette (balloon rim + knot rim).
+  const rimStyle = dark ? 'rgba(255, 255, 255, 0.92)' : '#ffffff'
   const drawRim = () => {
     traceBalloonBody(ctx, cx, cy, rx, ry)
     ctx.lineWidth = rimW * 2
@@ -522,23 +527,31 @@ export function paintBalloonSprite(
     ctx.fill()
   }
 
-  // Pass 1 casts a single soft drop shadow; pass 2 repaints white over internal seams.
+  // Pass 1 casts a soft drop shadow in daylight or a colored neon halo at night; pass 2 cleans seams.
   ctx.save()
-  ctx.shadowColor = 'rgba(15, 23, 42, 0.24)'
-  ctx.shadowBlur = 5.5
-  ctx.shadowOffsetY = 2
-  ctx.fillStyle = '#ffffff'
-  ctx.strokeStyle = '#ffffff'
+  if (dark) {
+    ctx.shadowColor = displayColor
+    ctx.shadowBlur = 9
+    ctx.shadowOffsetY = 0
+    ctx.fillStyle = displayColor
+    ctx.strokeStyle = displayColor
+  } else {
+    ctx.shadowColor = 'rgba(15, 23, 42, 0.24)'
+    ctx.shadowBlur = 5.5
+    ctx.shadowOffsetY = 2
+    ctx.fillStyle = '#ffffff'
+    ctx.strokeStyle = '#ffffff'
+  }
   drawRim()
   ctx.restore()
 
-  ctx.fillStyle = '#ffffff'
-  ctx.strokeStyle = '#ffffff'
+  ctx.fillStyle = rimStyle
+  ctx.strokeStyle = rimStyle
   drawRim()
 
   // Pass 3 fills the base route color for body and knot.
   traceBalloonKnot(ctx, cx, botY, knotH)
-  ctx.fillStyle = color
+  ctx.fillStyle = displayColor
   ctx.fill()
 
   ctx.save()
@@ -553,7 +566,7 @@ export function paintBalloonSprite(
   ctx.restore()
 
   traceBalloonBody(ctx, cx, cy, rx, ry)
-  ctx.fillStyle = color
+  ctx.fillStyle = displayColor
   ctx.fill()
 
   // Clip spherical shading, rim bounce, and specular sheen inside the balloon body.
@@ -605,10 +618,10 @@ export function paintBalloonSprite(
   // Pass 4 draws the crisp route label centered on the balloon belly.
   ctx.save()
   ctx.font = font
-  ctx.fillStyle = textColor
+  ctx.fillStyle = displayTextColor
   ctx.textAlign = 'center'
   ctx.textBaseline = 'middle'
-  if (isLightColor(textColor)) {
+  if (isLightColor(displayTextColor)) {
     ctx.shadowColor = 'rgba(15, 23, 42, 0.34)'
     ctx.shadowBlur = 2
     ctx.shadowOffsetY = 0.75

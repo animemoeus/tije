@@ -1,5 +1,5 @@
 import type { CustomLayerInterface, Map as MlMap } from 'maplibre-gl'
-import { DAY_MINUTES, evaluateMapTimePalette } from '#/mapTime'
+import { DAY_MINUTES, evaluateMapTimePalette, liftRgbForDark } from '#/mapTime'
 import type { Bus3DLighting } from '#/mapTime'
 import { BalloonPhysicsWorld, paintBalloonSprite } from './balloonPhysics'
 import type { BalloonCollisionBody, BalloonSprite } from './balloonPhysics'
@@ -164,6 +164,7 @@ uniform vec3 u_glassSkyLow;
 uniform vec3 u_glassSkyHigh;
 uniform vec4 u_lightParams;
 uniform float u_glassSpecWeight;
+uniform float u_neonGlow;
 
 in vec3 v_worldPos;
 in vec3 v_normal;
@@ -196,8 +197,9 @@ void main() {
     float ao = mix(0.84, 1.0, smoothstep(0.0, 1.1, v_localZ));
     lit = (mix(base, skyTint, 0.26 + 0.42 * fresnel) + u_sunColor * (spec * u_glassSpecWeight)) * ao;
   } else {
-    // Matte-lacquered diffuse body and trim with hemisphere ambient and ground-proximity AO.
-    vec3 base = mix(v_color, v_routeColor, clamp(v_mat, 0.0, 1.0));
+    // Matte-lacquered diffuse body and trim with hemisphere ambient, night rim glow, and ground AO.
+    float matRoute = clamp(v_mat, 0.0, 1.0);
+    vec3 base = mix(v_color, v_routeColor, matRoute);
     float rawNdotL = dot(n, u_sunDir);
     float diffuse = max(rawNdotL, 0.0);
     float wrap = rawNdotL * 0.5 + 0.5;
@@ -205,9 +207,11 @@ void main() {
     vec3 halfVec = normalize(u_sunDir + viewDir);
     float spec = pow(max(dot(n, halfVec), 0.0), 22.0) * u_lightParams.z;
     float ao = mix(0.72, 1.0, smoothstep(0.0, 0.95, v_localZ));
-    float rim = pow(1.0 - max(dot(n, viewDir), 0.0), 2.5) * v_selected * 0.24;
+    float rim = pow(1.0 - max(dot(n, viewDir), 0.0), 2.2) * (0.36 * u_neonGlow + 0.26 * v_selected);
+    vec3 routeGlow = matRoute * v_routeColor * (0.28 * u_neonGlow);
+    vec3 bodyLift = base * (0.08 * u_neonGlow);
     vec3 shade = hemi * (u_lightParams.x + 0.16 * wrap) + u_sunColor * (diffuse * u_lightParams.y);
-    lit = (base * shade + u_sunColor * spec + mix(v_routeColor, vec3(1.0), 0.5) * rim) * ao;
+    lit = (base * shade + u_sunColor * spec + mix(v_routeColor, vec3(1.0), 0.45) * rim + routeGlow + bodyLift) * ao;
   }
 
   lit = clamp(lit, 0.0, 1.0);
@@ -230,6 +234,7 @@ layout(location = 7) in float i_ping;
 
 uniform mat4 u_matrix;
 uniform vec2 u_shadowShift;
+uniform float u_neonGlow;
 
 out vec2 v_localMeters;
 out vec2 v_halfSize;
@@ -244,14 +249,16 @@ void main() {
   float c = cos(rad);
   float s = sin(rad);
 
-  // Expand quad past the vehicle footprint so shadows, halos, and ping pulses never clip.
-  float basePad = i_selected > 0.5 ? 1.55 : 0.9;
+  // Expand quad past the vehicle footprint so shadows, neon underglow, headlights, and ping pulses never clip.
+  float glowPad = mix(0.9, 3.6, u_neonGlow);
+  float basePad = i_selected > 0.5 ? max(1.65, glowPad + 0.3) : glowPad;
   float pingPad = i_ping > 0.001 ? 1.0 + i_ping * 3.4 : 0.0;
   float pad = max(basePad, pingPad);
   vec2 extent = i_halfSize + vec2(pad);
   vec2 localPos = a_quad * extent;
 
-  // Offset shadow opposite the active sun direction in Mercator coordinates.
+  // Offset shadow opposite the active sun direction during daylight; keep neon underglow centered at night.
+  float shiftWeight = (1.0 - i_selected) * (1.0 - u_neonGlow);
   float shadowShiftX = u_shadowShift.x * scale;
   float shadowShiftY = u_shadowShift.y * scale;
   vec2 rotated = vec2(
@@ -259,8 +266,8 @@ void main() {
     localPos.x * s - localPos.y * c
   );
   vec3 worldPos = vec3(
-    i_offset.x + shadowShiftX * (1.0 - i_selected) + rotated.x * scale,
-    i_offset.y + shadowShiftY * (1.0 - i_selected) + rotated.y * scale,
+    i_offset.x + shadowShiftX * shiftWeight + rotated.x * scale,
+    i_offset.y + shadowShiftY * shiftWeight + rotated.y * scale,
     0.03 * scale
   );
 
@@ -278,6 +285,7 @@ const SHADOW_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 
 uniform float u_shadowAlpha;
+uniform float u_neonGlow;
 
 in vec2 v_localMeters;
 in vec2 v_halfSize;
@@ -298,17 +306,59 @@ void main() {
   float d = sdRoundRect(v_localMeters, v_halfSize + vec2(0.1), radius);
 
   float targetAlpha = v_selected > 0.5 ? min(0.75, u_shadowAlpha + 0.06) : u_shadowAlpha;
-  float shadowAlpha = smoothstep(0.62, -0.35, d) * targetAlpha;
+  float shadowAlpha = (1.0 - smoothstep(-0.35, 0.62, d)) * targetAlpha;
   vec3 shadowColor = vec3(0.06, 0.09, 0.14);
   vec3 rgb = shadowColor * shadowAlpha;
   float a = shadowAlpha;
 
+  if (u_neonGlow > 0.01) {
+    // Route-colored neon underglow around the footprint outside the core shadow.
+    // Use 1.0 - smoothstep(lo, hi, x) because GLSL ES 3.00 leaves edge0 >= edge1 undefined.
+    float outerMask = smoothstep(-0.15, 0.12, d);
+    float underHalo = (1.0 - smoothstep(-0.05, 2.0, d)) * outerMask;
+    float underEdge = (1.0 - smoothstep(0.02, 0.55, abs(d - 0.16))) * outerMask;
+    float underStrength = clamp((underHalo * 0.34 + underEdge * 0.32) * u_neonGlow, 0.0, 0.72);
+    vec3 neonColor = mix(v_color, vec3(1.0), 0.14);
+
+    // Warm twin-lobe headlight beam extending forward (+Y) from the front bumper.
+    float frontDist = v_localMeters.y - (v_halfSize.y - 0.15);
+    float coneHalfW = v_halfSize.x * 0.95 + max(frontDist, 0.0) * 0.6;
+    float beamEnvelope =
+      smoothstep(-0.05, 0.25, frontDist) *
+      (1.0 - smoothstep(0.15, 3.55, frontDist)) *
+      (1.0 - smoothstep(coneHalfW * 0.18, coneHalfW, abs(v_localMeters.x)));
+    float lampOffset = v_halfSize.x * 0.52;
+    float twinBias = 0.65 + 0.35 * max(
+      1.0 - smoothstep(0.0, 0.65, abs(v_localMeters.x - lampOffset)),
+      1.0 - smoothstep(0.0, 0.65, abs(v_localMeters.x + lampOffset))
+    );
+    float headStrength = clamp(beamEnvelope * twinBias * 0.78 * u_neonGlow, 0.0, 0.78);
+
+    // Soft red taillight wash behind the rear bumper (-Y).
+    float rearDist = -(v_localMeters.y + v_halfSize.y - 0.2);
+    float tailHalfW = v_halfSize.x * 0.95 + max(rearDist, 0.0) * 0.38;
+    float taillight =
+      smoothstep(0.0, 0.18, rearDist) *
+      (1.0 - smoothstep(0.08, 1.55, rearDist)) *
+      (1.0 - smoothstep(tailHalfW * 0.2, tailHalfW, abs(v_localMeters.x)));
+    float tailStrength = taillight * 0.32 * u_neonGlow;
+
+    // Add glow energy slightly brighter than its alpha for an additive neon feel under premultiplied blending.
+    vec3 glowRgb =
+      neonColor * underStrength * 1.18 +
+      vec3(1.0, 0.95, 0.74) * headStrength * 1.35 +
+      vec3(1.0, 0.22, 0.18) * tailStrength * 1.18;
+    float glowAlpha = clamp((underStrength + headStrength + tailStrength) * 0.76, 0.0, 0.88);
+    rgb = rgb + glowRgb * (1.0 - a * 0.45);
+    a = clamp(a + glowAlpha * (1.0 - a), 0.0, 1.0);
+  }
+
   if (v_selected > 0.5) {
     // Draw a subtle route-tinted ring outside the contact shadow for the selected bus.
-    float haloOuter = smoothstep(1.15, 0.38, d);
-    float ring = smoothstep(0.12, 0.36, d) * smoothstep(0.92, 0.56, d);
-    vec3 haloColor = mix(v_color, vec3(0.1, 0.45, 0.9), 0.35);
-    float haloAlpha = clamp(haloOuter * 0.16 + ring * 0.62, 0.0, 0.72);
+    float haloOuter = 1.0 - smoothstep(0.38, 1.25, d);
+    float ring = smoothstep(0.12, 0.36, d) * (1.0 - smoothstep(0.56, 0.95, d));
+    vec3 haloColor = mix(v_color, vec3(1.0), 0.28 * u_neonGlow);
+    float haloAlpha = clamp(haloOuter * (0.18 + 0.12 * u_neonGlow) + ring * (0.62 + 0.18 * u_neonGlow), 0.0, 0.82);
     // Composite halo under the darker contact shadow inside the footprint.
     float outA = a + haloAlpha * (1.0 - a);
     rgb = rgb + haloColor * haloAlpha * (1.0 - a);
@@ -574,10 +624,12 @@ type GlResources = {
   bodyGlassSkyHighLoc: WebGLUniformLocation | null
   bodyLightParamsLoc: WebGLUniformLocation | null
   bodyGlassSpecWeightLoc: WebGLUniformLocation | null
+  bodyNeonGlowLoc: WebGLUniformLocation | null
   shadowProgram: WebGLProgram
   shadowMatrixLoc: WebGLUniformLocation | null
   shadowShiftLoc: WebGLUniformLocation | null
   shadowAlphaLoc: WebGLUniformLocation | null
+  shadowNeonGlowLoc: WebGLUniformLocation | null
   shadowVao: WebGLVertexArrayObject
   shadowQuadBuffer: WebGLBuffer
   shadowInstances: InstanceBuffer
@@ -1061,8 +1113,9 @@ function getOrCreateBalloonTexture(
   label: string,
   color: string,
   textColor: string,
+  dark: boolean,
 ): BalloonTexture | null {
-  const key = `${label}|${color}|${textColor}`
+  const key = `${dark ? 'dark' : 'light'}|${label}|${color}|${textColor}`
   const existing = res.balloonTextures.get(key)
   if (existing) return existing
 
@@ -1076,7 +1129,12 @@ function getOrCreateBalloonTexture(
     }
   }
 
-  const sprite: BalloonSprite = paintBalloonSprite(label, color, textColor)
+  const sprite: BalloonSprite = paintBalloonSprite(
+    label,
+    color,
+    textColor,
+    dark,
+  )
   const tex = gl.createTexture() as WebGLTexture | null
   if (!tex) return null
 
@@ -1381,10 +1439,12 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
       bodyProgram,
       'u_glassSpecWeight',
     ),
+    bodyNeonGlowLoc: gl.getUniformLocation(bodyProgram, 'u_neonGlow'),
     shadowProgram,
     shadowMatrixLoc: gl.getUniformLocation(shadowProgram, 'u_matrix'),
     shadowShiftLoc: gl.getUniformLocation(shadowProgram, 'u_shadowShift'),
     shadowAlphaLoc: gl.getUniformLocation(shadowProgram, 'u_shadowAlpha'),
+    shadowNeonGlowLoc: gl.getUniformLocation(shadowProgram, 'u_neonGlow'),
     shadowVao: shadow.vao,
     shadowQuadBuffer: shadow.quadBuffer,
     shadowInstances: shadow.instances,
@@ -1860,7 +1920,17 @@ export function createBus3DLayer(
           const mercY = mercatorYFromLat(lat)
           const scale = meterInMercator(lat) * visualScale
           const bearingRad = bearing * DEG_TO_RAD
-          const rgb = parseHexColor(color, colorCache)
+          const baseRgb = parseHexColor(color, colorCache)
+          let r = baseRgb[0]
+          let g = baseRgb[1]
+          let b = baseRgb[2]
+          if (lighting.neonGlow > 0.01) {
+            const lifted = liftRgbForDark(baseRgb)
+            const mix = lighting.neonGlow
+            r += (lifted[0] - r) * mix
+            g += (lifted[1] - g) * mix
+            b += (lifted[2] - b) * mix
+          }
           const pose = physics.stepVehicle(
             busId,
             lng,
@@ -1878,9 +1948,9 @@ export function createBus3DLayer(
             selectedScratch.mercY = mercY
             selectedScratch.scale = scale
             selectedScratch.bearingRad = bearingRad
-            selectedScratch.r = rgb[0]
-            selectedScratch.g = rgb[1]
-            selectedScratch.b = rgb[2]
+            selectedScratch.r = r
+            selectedScratch.g = g
+            selectedScratch.b = b
             selectedScratch.color = color
             selectedScratch.textColor = textColor
             selectedScratch.label = label
@@ -1903,9 +1973,9 @@ export function createBus3DLayer(
             mesh.width * 0.5,
             mesh.length * 0.5,
             unselectedAlpha,
-            rgb[0],
-            rgb[1],
-            rgb[2],
+            r,
+            g,
+            b,
             0,
             hasSelection ? 0 : pingProgress,
           )
@@ -1915,9 +1985,9 @@ export function createBus3DLayer(
             offsetY,
             scale,
             bearingRad,
-            rgb[0],
-            rgb[1],
-            rgb[2],
+            r,
+            g,
+            b,
             unselectedAlpha,
             0,
           )
@@ -2030,6 +2100,9 @@ export function createBus3DLayer(
       if (resources.shadowAlphaLoc) {
         gl.uniform1f(resources.shadowAlphaLoc, lighting.shadowAlpha)
       }
+      if (resources.shadowNeonGlowLoc) {
+        gl.uniform1f(resources.shadowNeonGlowLoc, lighting.neonGlow)
+      }
       gl.bindVertexArray(resources.shadowVao)
       uploadInstanceBuffer(gl, shadowInstances)
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, shadowInstances.count)
@@ -2100,6 +2173,9 @@ export function createBus3DLayer(
       }
       if (resources.bodyGlassSpecWeightLoc) {
         gl.uniform1f(resources.bodyGlassSpecWeightLoc, lighting.glassSpecWeight)
+      }
+      if (resources.bodyNeonGlowLoc) {
+        gl.uniform1f(resources.bodyNeonGlowLoc, lighting.neonGlow)
       }
 
       const isFading = fadeOpacity < 0.999
@@ -2292,12 +2368,14 @@ export function createBus3DLayer(
         gl.activeTexture(gl.TEXTURE0)
         gl.bindVertexArray(resources.balloonVao)
 
+        const darkBalloon = lighting.neonGlow >= 0.45
         for (const item of balloonItems) {
           const entry = getOrCreateBalloonTexture(
             resources,
             item.label,
             item.color,
             item.textColor,
+            darkBalloon,
           )
           if (!entry) continue
           const sizeW = entry.widthCss * balloonScale * (1 + item.squash)

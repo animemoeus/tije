@@ -18,13 +18,17 @@ import {
   DEFAULT_MAP_MODE,
   ZOOM_3D_START,
   applyMapTimePalette,
+  applyRouteAndBusGlow,
   busBadgeIconExpr,
   busHeadingIconExpr,
+  contrastTextForHex,
   evaluateMapTimePalette,
   getDeviceMinutes,
   getSavedMapMode,
   getTimePhase,
+  liftColorForDark,
   resolveEffectiveMinutes,
+  resolveRouteBadgeColors,
   saveMapMode,
 } from '#/mapTime'
 import type { MapMode } from '#/mapTime'
@@ -497,7 +501,9 @@ type BusProperties = {
   no: string
   next: string
   color: string
+  darkColor: string
   textColor: string
+  darkTextColor: string
   bearing: number
   sortKey: number
   label: string
@@ -510,6 +516,8 @@ type BusFeature = Feature<Point, BusProperties>
 
 /** Builds a GeoJSON point feature for one bus. */
 function busFeature(b: Bus): BusFeature {
+  const color = `#${b.route_color || '555555'}`
+  const darkColor = liftColorForDark(color)
   return {
     type: 'Feature',
     properties: {
@@ -517,8 +525,10 @@ function busFeature(b: Bus): BusFeature {
       headsign: b.trip_headsign,
       no: b.bus_body_no,
       next: b.next_stop_name,
-      color: `#${b.route_color || '555555'}`,
+      color,
+      darkColor,
       textColor: `#${b.route_text_color || 'ffffff'}`,
+      darkTextColor: contrastTextForHex(darkColor),
       bearing: Number.isFinite(b.bearing) ? b.bearing : 0,
       sortKey: busSortKey(b.bus_body_no),
       ...markerSize(b.route_code),
@@ -552,20 +562,23 @@ function sameCounts(a: Map<string, number>, b: Map<string, number>) {
 function toGeoJSON(routes: Array<Route>): FeatureCollection {
   return {
     type: 'FeatureCollection',
-    features: routes.flatMap((r) =>
-      r.directions.map((d) => ({
+    features: routes.flatMap((r) => {
+      const color = `#${r.route_color || '555555'}`
+      const darkColor = liftColorForDark(color)
+      return r.directions.map((d) => ({
         type: 'Feature' as const,
         properties: {
           code: r.route_code,
           name: r.route_name,
-          color: `#${r.route_color || '555555'}`,
+          color,
+          darkColor,
         },
         geometry: {
           type: 'LineString' as const,
           coordinates: d.path.map(([lat, lon]) => [lon, lat]),
         },
-      })),
-    ),
+      }))
+    }),
   }
 }
 
@@ -610,6 +623,7 @@ function stopCard(
   codes: Array<string>,
   routes: Array<Route>,
   incomingBuses: number,
+  dark: boolean,
   onPickRoute: (code: string) => void,
 ) {
   const el = document.createElement('div')
@@ -644,8 +658,14 @@ function stopCard(
       `Tampilkan rute ${code}${r ? `, ${r.route_name}` : ''}`,
     )
     if (r) btn.title = r.route_name
-    btn.style.background = `#${r?.route_color || '555555'}`
-    btn.style.color = `#${r?.route_text_color || 'ffffff'}`
+    const badge = resolveRouteBadgeColors(
+      r?.route_color,
+      r?.route_text_color,
+      dark,
+      '555555',
+    )
+    btn.style.background = badge.background
+    btn.style.color = badge.color
     btn.addEventListener('click', (e) => {
       e.stopPropagation()
       onPickRoute(code)
@@ -745,6 +765,7 @@ function focusTrip(bus: Bus, routes: Array<Route>): FocusTrip {
 function focusStopsToGeoJSON(
   stops: Array<RouteStop>,
   color: string,
+  darkColor: string,
   excludeName: string,
 ): FeatureCollection {
   const skip = normalizeStopName(excludeName)
@@ -754,7 +775,12 @@ function focusStopsToGeoJSON(
       .filter((s) => !skip || normalizeStopName(s.name) !== skip)
       .map((s) => ({
         type: 'Feature' as const,
-        properties: { name: s.name, color, halte: s.type === 'halte' },
+        properties: {
+          name: s.name,
+          color,
+          darkColor,
+          halte: s.type === 'halte',
+        },
         geometry: { type: 'Point' as const, coordinates: [s.lon, s.lat] },
       })),
   }
@@ -764,6 +790,7 @@ function focusStopsToGeoJSON(
 function nextStopToGeoJSON(
   stop: RouteStop | null,
   color: string,
+  darkColor: string,
 ): FeatureCollection {
   if (!stop) return { type: 'FeatureCollection', features: [] }
   return {
@@ -771,7 +798,7 @@ function nextStopToGeoJSON(
     features: [
       {
         type: 'Feature' as const,
-        properties: { name: stop.name, color },
+        properties: { name: stop.name, color, darkColor },
         geometry: { type: 'Point' as const, coordinates: [stop.lon, stop.lat] },
       },
     ],
@@ -891,23 +918,43 @@ function boundsAround(
  * Chevron pointing north in the route colour with a polarity-matched rim,
  * drawn at 2x; the map rotates it by bearing.
  */
-function headingArrow(color: string, rimColor = '#ffffff') {
-  const size = 24
+function headingArrow(color: string, rimColor = '#ffffff', glow = false) {
+  const size = glow ? 28 : 24
+  const pad = glow ? 2 : 0
   const c = document.createElement('canvas')
   c.width = c.height = size
   const ctx = c.getContext('2d')!
   ctx.beginPath()
-  ctx.moveTo(6, 15)
-  ctx.lineTo(12, 8)
-  ctx.lineTo(18, 15)
+  ctx.moveTo(6 + pad, 15 + pad)
+  ctx.lineTo(12 + pad, 8 + pad)
+  ctx.lineTo(18 + pad, 15 + pad)
   ctx.lineCap = 'round'
   ctx.lineJoin = 'round'
-  ctx.lineWidth = 7
-  ctx.strokeStyle = rimColor
-  ctx.stroke()
-  ctx.lineWidth = 3.5
-  ctx.strokeStyle = color
-  ctx.stroke()
+  if (glow) {
+    ctx.save()
+    ctx.shadowColor = color
+    ctx.shadowBlur = 6
+    ctx.lineWidth = 4.5
+    ctx.strokeStyle = color
+    ctx.stroke()
+    ctx.restore()
+    ctx.lineWidth = 5.5
+    ctx.strokeStyle = 'rgba(11, 17, 26, 0.72)'
+    ctx.stroke()
+    ctx.lineWidth = 3.2
+    ctx.strokeStyle = color
+    ctx.stroke()
+    ctx.lineWidth = 1.4
+    ctx.strokeStyle = rimColor
+    ctx.stroke()
+  } else {
+    ctx.lineWidth = 7
+    ctx.strokeStyle = rimColor
+    ctx.stroke()
+    ctx.lineWidth = 3.5
+    ctx.strokeStyle = color
+    ctx.stroke()
+  }
   return ctx.getImageData(0, 0, size, size)
 }
 
@@ -936,7 +983,7 @@ function routeChevron(color: string, rimColor: string) {
 }
 
 /**
- * Composite bus badge (filled route circle, 2px rim, and centred route code)
+ * Composite bus badge (filled route circle, rim, and centred route code)
  * drawn at 2x so an overlapping front bus hides the label behind it.
  */
 function busBadge(
@@ -944,21 +991,39 @@ function busBadge(
   color: string,
   textColor: string,
   rimColor = '#ffffff',
+  glow = false,
 ) {
   const { textSize, radius } = badgeMetrics(label)
   const scale = 2
-  const size = Math.ceil((radius + 2) * 2) + 2
+  const pad = glow ? 7 : 1
+  const size = Math.ceil((radius + 2 + pad) * 2)
   const c = document.createElement('canvas')
   c.width = c.height = size * scale
   const ctx = c.getContext('2d')!
   ctx.scale(scale, scale)
   const cx = size / 2
-  // Stroke centered at radius + 1 so the 2px rim sits outside the fill.
-  ctx.beginPath()
-  ctx.arc(cx, cx, radius + 1, 0, Math.PI * 2)
-  ctx.lineWidth = 2
-  ctx.strokeStyle = rimColor
-  ctx.stroke()
+  if (glow) {
+    ctx.save()
+    ctx.beginPath()
+    ctx.arc(cx, cx, radius + 0.5, 0, Math.PI * 2)
+    ctx.shadowColor = color
+    ctx.shadowBlur = 9
+    ctx.fillStyle = color
+    ctx.fill()
+    ctx.restore()
+    ctx.beginPath()
+    ctx.arc(cx, cx, radius + 0.8, 0, Math.PI * 2)
+    ctx.lineWidth = 1.6
+    ctx.strokeStyle = rimColor
+    ctx.stroke()
+  } else {
+    // Stroke centered at radius + 1 so the 2px rim sits outside the fill.
+    ctx.beginPath()
+    ctx.arc(cx, cx, radius + 1, 0, Math.PI * 2)
+    ctx.lineWidth = 2
+    ctx.strokeStyle = rimColor
+    ctx.stroke()
+  }
   ctx.beginPath()
   ctx.arc(cx, cx, radius, 0, Math.PI * 2)
   ctx.fillStyle = color
@@ -1186,8 +1251,11 @@ export function RouteMap({
       if (!m) return
       applyMapTimePalette(m, palette, {
         hasSelectedBus: selectedBusRef.current !== null,
+        selectedBusId: selectedBusRef.current,
         hasPickedRoutes: pickedRef.current.size > 0,
         pickedRouteOpacity: PICKED_ROUTE_OPACITY,
+        dimBusOpacity: DIM_BUS_OPACITY,
+        bus3DZoom: VEHICLE_3D_ZOOM,
       })
       bus3DRef.current?.setLighting(palette.bus3d)
     })
@@ -1716,7 +1784,7 @@ export function RouteMap({
         if (id.startsWith('arrow-dark-')) {
           m.addImage(
             id,
-            headingArrow(id.slice('arrow-dark-'.length), '#0f141b'),
+            headingArrow(id.slice('arrow-dark-'.length), '#e2e8f0', true),
             { pixelRatio: 2 },
           )
           return
@@ -1745,8 +1813,9 @@ export function RouteMap({
           const parts = id.split('|')
           if (parts.length !== 5) return
           const [, tone, label, color, textColor] = parts
-          const rim = tone === 'dark' ? '#0f141b' : '#ffffff'
-          m.addImage(id, busBadge(label, color, textColor, rim), {
+          const isDarkBadge = tone === 'dark'
+          const rim = isDarkBadge ? 'rgba(255, 255, 255, 0.88)' : '#ffffff'
+          m.addImage(id, busBadge(label, color, textColor, rim, isDarkBadge), {
             pixelRatio: 2,
           })
         }
@@ -1881,7 +1950,84 @@ export function RouteMap({
         const motionMs = matchMedia('(prefers-reduced-motion: reduce)').matches
           ? 0
           : 400
+        if (hasOpenMapTiles && !m.getLayer('roads-night-glow')) {
+          const roadGlowAnchor = m.getLayer('highway_major_casing')
+            ? 'highway_major_casing'
+            : m.getLayer('highway_major_inner')
+              ? 'highway_major_inner'
+              : labels
+          m.addLayer(
+            {
+              id: 'roads-night-glow',
+              type: 'line',
+              source: 'openmaptiles',
+              'source-layer': 'transportation',
+              minzoom: 10,
+              filter: [
+                'in',
+                ['get', 'class'],
+                ['literal', ['motorway', 'trunk', 'primary', 'secondary']],
+              ],
+              layout: { 'line-cap': 'round', 'line-join': 'round' },
+              paint: {
+                'line-color': initialPalette.roadGlowColor,
+                'line-width': [
+                  'interpolate',
+                  ['linear'],
+                  ['zoom'],
+                  10,
+                  4,
+                  13,
+                  7,
+                  16,
+                  12,
+                  18.5,
+                  18,
+                ],
+                'line-blur': [
+                  'interpolate',
+                  ['linear'],
+                  ['zoom'],
+                  10,
+                  4,
+                  14,
+                  6,
+                  18,
+                  9,
+                ],
+                'line-opacity': initialPalette.roadGlowOpacity,
+              },
+            },
+            roadGlowAnchor,
+          )
+        }
         m.addSource('routes', { type: 'geojson', data: data.current })
+        m.addLayer(
+          {
+            id: 'routes-glow',
+            type: 'line',
+            source: 'routes',
+            layout: { 'line-cap': 'round', 'line-join': 'round' },
+            paint: {
+              'line-color': ['get', 'darkColor'],
+              'line-width': routeWidthExpression(7.5),
+              'line-blur': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                10,
+                4.5,
+                14,
+                6.5,
+                18,
+                9.5,
+              ],
+              'line-opacity': initialPalette.routeGlowOpacity,
+              'line-opacity-transition': { duration: motionMs },
+            },
+          },
+          labels,
+        )
         m.addLayer(
           {
             id: 'routes-casing',
@@ -1904,7 +2050,7 @@ export function RouteMap({
             source: 'routes',
             layout: { 'line-cap': 'round', 'line-join': 'round' },
             paint: {
-              'line-color': ['get', 'color'],
+              'line-color': ['get', dark ? 'darkColor' : 'color'],
               'line-width': routeWidthExpression(),
               'line-opacity': initialPalette.routeOpacity,
               'line-opacity-transition': { duration: motionMs },
@@ -1936,8 +2082,33 @@ export function RouteMap({
           labels,
         )
 
-        // The selected bus's route ahead of it, with casing and direction chevrons.
+        // The selected bus's route ahead of it, with glow, casing, and direction chevrons.
         m.addSource('focus', { type: 'geojson', data: toGeoJSON([]) })
+        m.addLayer(
+          {
+            id: 'route-ahead-glow',
+            type: 'line',
+            source: 'focus',
+            layout: { 'line-cap': 'round', 'line-join': 'round' },
+            paint: {
+              'line-color': ['get', 'darkColor'],
+              'line-width': focusWidthExpression(11),
+              'line-blur': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                10,
+                5.5,
+                15,
+                8.5,
+                18.5,
+                12,
+              ],
+              'line-opacity': initialPalette.focusGlowOpacity,
+            },
+          },
+          labels,
+        )
         m.addLayer(
           {
             id: 'route-ahead-casing',
@@ -1947,7 +2118,7 @@ export function RouteMap({
             paint: {
               'line-color': routeCasingColor,
               'line-width': focusWidthExpression(3.5),
-              'line-opacity': 0.92,
+              'line-opacity': dark ? 0.55 : 0.92,
             },
           },
           labels,
@@ -1959,8 +2130,33 @@ export function RouteMap({
             source: 'focus',
             layout: { 'line-cap': 'round', 'line-join': 'round' },
             paint: {
-              'line-color': ['get', 'color'],
+              'line-color': ['get', dark ? 'darkColor' : 'color'],
               'line-width': focusWidthExpression(),
+            },
+          },
+          labels,
+        )
+        m.addLayer(
+          {
+            id: 'route-ahead-core',
+            type: 'line',
+            source: 'focus',
+            layout: { 'line-cap': 'round', 'line-join': 'round' },
+            paint: {
+              'line-color': '#ffffff',
+              'line-width': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                10,
+                1.1,
+                14,
+                1.6,
+                18.5,
+                2.6,
+              ],
+              'line-blur': 0.6,
+              'line-opacity': initialPalette.focusCoreOpacity,
             },
           },
           labels,
@@ -2106,7 +2302,7 @@ export function RouteMap({
               halte(6.5, 4.5),
             ],
             'circle-color': dark ? '#18202b' : '#ffffff',
-            'circle-stroke-color': ['get', 'color'],
+            'circle-stroke-color': ['get', dark ? 'darkColor' : 'color'],
             'circle-stroke-width': 2.5,
           },
         })
@@ -2139,9 +2335,10 @@ export function RouteMap({
           source: 'next-stop',
           paint: {
             'circle-radius': 15,
-            'circle-color': ['get', 'color'],
-            'circle-opacity': 0.22,
-            'circle-stroke-color': ['get', 'color'],
+            'circle-color': ['get', dark ? 'darkColor' : 'color'],
+            'circle-opacity': dark ? 0.34 : 0.22,
+            'circle-blur': dark ? 0.45 : 0,
+            'circle-stroke-color': ['get', dark ? 'darkColor' : 'color'],
             'circle-stroke-width': 2,
           },
         })
@@ -2152,7 +2349,7 @@ export function RouteMap({
           paint: {
             'circle-radius': 7,
             'circle-color': dark ? '#18202b' : '#ffffff',
-            'circle-stroke-color': ['get', 'color'],
+            'circle-stroke-color': ['get', dark ? 'darkColor' : 'color'],
             'circle-stroke-width': 3.5,
           },
         })
@@ -2223,7 +2420,7 @@ export function RouteMap({
           source: 'pings',
           maxzoom: VEHICLE_3D_ZOOM[1],
           paint: {
-            'circle-color': ['get', 'color'],
+            'circle-color': ['get', dark ? 'darkColor' : 'color'],
             'circle-blur': PING_BLUR,
             'circle-pitch-alignment': 'map',
           },
@@ -2232,6 +2429,35 @@ export function RouteMap({
           type: 'geojson',
           data: busData.current,
           promoteId: 'no',
+        })
+        m.addLayer({
+          id: 'bus-glow',
+          type: 'circle',
+          source: 'buses',
+          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
+          layout: {
+            'circle-sort-key': ['get', 'sortKey'],
+          },
+          paint: {
+            'circle-radius': [
+              'interpolate',
+              ['linear'],
+              ['zoom'],
+              10,
+              6,
+              12,
+              9,
+              LABEL_ZOOM[0],
+              14,
+              LABEL_ZOOM[1],
+              ['+', ['get', 'radius'], 9],
+              VEHICLE_3D_ZOOM[0],
+              ['+', ['get', 'radius'], 11],
+            ],
+            'circle-color': ['get', 'darkColor'],
+            'circle-blur': 0.85,
+            'circle-opacity': 0,
+          },
         })
         m.addLayer({
           id: 'buses',
@@ -2255,7 +2481,7 @@ export function RouteMap({
               LABEL_ZOOM[1],
               ['get', 'radius'],
             ],
-            'circle-color': ['get', 'color'],
+            'circle-color': ['get', dark ? 'darkColor' : 'color'],
             'circle-stroke-width': [
               'interpolate',
               ['linear'],
@@ -2265,7 +2491,7 @@ export function RouteMap({
               LABEL_ZOOM[1],
               2,
             ],
-            'circle-stroke-color': haloColor,
+            'circle-stroke-color': initialPalette.busRim,
           },
         })
         const bus3D = createBus3DLayer(
@@ -2388,8 +2614,11 @@ export function RouteMap({
           if (m.getLayer(id)) m.moveLayer(id)
         applyMapTimePalette(m, initialPalette, {
           hasSelectedBus: selectedBusRef.current !== null,
+          selectedBusId: selectedBusRef.current,
           hasPickedRoutes: pickedRef.current.size > 0,
           pickedRouteOpacity: PICKED_ROUTE_OPACITY,
+          dimBusOpacity: DIM_BUS_OPACITY,
+          bus3DZoom: VEHICLE_3D_ZOOM,
         })
         setReady(true)
       }
@@ -2422,12 +2651,13 @@ export function RouteMap({
           if (!entry) continue
           const p = entry.feature.properties
           seen.add(no)
+          const isDark = paletteRef.current.uiTone === 'dark'
           items.push({
             no,
             code: p.code,
             headsign: p.headsign,
-            color: p.color,
-            textColor: p.textColor,
+            color: isDark ? p.darkColor : p.color,
+            textColor: isDark ? p.darkTextColor : p.textColor,
           })
         }
         const hits = m.getLayer('buses-hit')
@@ -2440,12 +2670,15 @@ export function RouteMap({
           const no = String(p.no ?? '')
           if (!no || seen.has(no)) continue
           seen.add(no)
+          const isDark = paletteRef.current.uiTone === 'dark'
           items.push({
             no,
             code: String(p.code ?? ''),
             headsign: String(p.headsign ?? ''),
-            color: String(p.color ?? '#555555'),
-            textColor: String(p.textColor ?? '#ffffff'),
+            color: String((isDark ? p.darkColor : p.color) ?? '#555555'),
+            textColor: String(
+              (isDark ? p.darkTextColor : p.textColor) ?? '#ffffff',
+            ),
           })
         }
         return items
@@ -2487,14 +2720,22 @@ export function RouteMap({
         }
         const opened = popup(
           at,
-          stopCard(name, halte, codes, routesRef.current, incoming, (code) => {
-            opened.remove()
-            stopFollowBus()
-            busSheetOpenRef.current = true
-            setBusSheetOpen(true)
-            setSelectedBus(null)
-            onRoutesChangeRef.current([code])
-          }),
+          stopCard(
+            name,
+            halte,
+            codes,
+            routesRef.current,
+            incoming,
+            paletteRef.current.uiTone === 'dark',
+            (code) => {
+              opened.remove()
+              stopFollowBus()
+              busSheetOpenRef.current = true
+              setBusSheetOpen(true)
+              setSelectedBus(null)
+              onRoutesChangeRef.current([code])
+            },
+          ),
           14,
         )
         stopPopup = opened
@@ -2762,6 +3003,7 @@ export function RouteMap({
   const focusRef = useRef<{
     bus: Bus | undefined
     color: string
+    darkColor: string
     path: Array<[number, number]>
     tail: Array<[number, number]>
     upcomingStops: Array<RouteStop>
@@ -2769,6 +3011,7 @@ export function RouteMap({
   }>({
     bus: undefined,
     color: '#555555',
+    darkColor: liftColorForDark('#555555'),
     path: [],
     tail: [],
     upcomingStops: [],
@@ -2805,6 +3048,7 @@ export function RouteMap({
     const focusColor = focusBus
       ? `#${focusBus.route_color || '555555'}`
       : '#555555'
+    const focusDarkColor = liftColorForDark(focusColor)
     const trip = focusBus
       ? focusTrip(focusBus, routesRef.current)
       : { tail: [], upcomingStops: [], nextStop: null }
@@ -2814,6 +3058,7 @@ export function RouteMap({
     focusRef.current = {
       bus: focusBus,
       color: focusColor,
+      darkColor: focusDarkColor,
       path: focusPath,
       tail: trip.tail,
       upcomingStops: trip.upcomingStops,
@@ -2825,12 +3070,15 @@ export function RouteMap({
         ? focusStopsToGeoJSON(
             trip.upcomingStops,
             focusColor,
+            focusDarkColor,
             trip.nextStop?.name ?? '',
           )
         : toGeoJSON([]),
     )
     m?.getSource<GeoJSONSource>('next-stop')?.setData(
-      focusBus ? nextStopToGeoJSON(trip.nextStop, focusColor) : toGeoJSON([]),
+      focusBus
+        ? nextStopToGeoJSON(trip.nextStop, focusColor, focusDarkColor)
+        : toGeoJSON([]),
     )
 
     const still = matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -2932,8 +3180,16 @@ export function RouteMap({
         }
         if (prevBus.route_color !== bus.route_color) {
           const color = `#${bus.route_color || '555555'}`
+          const darkColor = liftColorForDark(color)
+          const darkTextColor = contrastTextForHex(darkColor)
           existing.feature.properties.color = color
-          propDiffs.push({ key: 'color', value: color })
+          existing.feature.properties.darkColor = darkColor
+          existing.feature.properties.darkTextColor = darkTextColor
+          propDiffs.push(
+            { key: 'color', value: color },
+            { key: 'darkColor', value: darkColor },
+            { key: 'darkTextColor', value: darkTextColor },
+          )
         }
         if (prevBus.route_text_color !== bus.route_text_color) {
           const textColor = `#${bus.route_text_color || 'ffffff'}`
@@ -2996,7 +3252,7 @@ export function RouteMap({
           ? [
               {
                 type: 'Feature',
-                properties: { color: focusColor },
+                properties: { color: focusColor, darkColor: focusDarkColor },
                 geometry: { type: 'LineString', coordinates: initialFocusPath },
               },
             ]
@@ -3105,7 +3361,10 @@ export function RouteMap({
           features: [
             {
               type: 'Feature',
-              properties: { color: focusRef.current.color },
+              properties: {
+                color: focusRef.current.color,
+                darkColor: focusRef.current.darkColor,
+              },
               geometry: {
                 type: 'LineString',
                 coordinates: [selectedMovedAt, ...focusRef.current.tail],
@@ -3203,22 +3462,14 @@ export function RouteMap({
       ? ['case', on, 1, DIM_BUS_OPACITY]
       : 1
     const hasPick = picked.size > 0
-    m.setPaintProperty(
-      'routes',
-      'line-opacity',
-      selectedBus
-        ? paletteRef.current.dimRouteOpacity
-        : hasPick
-          ? PICKED_ROUTE_OPACITY
-          : paletteRef.current.routeOpacity,
-    )
-    if (m.getLayer('routes-casing')) {
-      m.setPaintProperty(
-        'routes-casing',
-        'line-opacity',
-        hasPick && !selectedBus ? 0.85 : 0,
-      )
-    }
+    applyRouteAndBusGlow(m, paletteRef.current, {
+      hasSelectedBus: selectedBus !== null,
+      selectedBusId: selectedBus,
+      hasPickedRoutes: hasPick,
+      pickedRouteOpacity: PICKED_ROUTE_OPACITY,
+      dimBusOpacity: DIM_BUS_OPACITY,
+      bus3DZoom: VEHICLE_3D_ZOOM,
+    })
     if (m.getLayer('picked-route-arrows')) {
       m.setLayoutProperty(
         'picked-route-arrows',
@@ -3260,6 +3511,7 @@ export function RouteMap({
       ? ['case', on, SELECTED_SORT_KEY, ['get', 'sortKey']]
       : ['get', 'sortKey']
     m.setLayoutProperty('buses', 'circle-sort-key', sortKey)
+    m.setLayoutProperty('bus-glow', 'circle-sort-key', sortKey)
     m.setLayoutProperty('buses-hit', 'circle-sort-key', sortKey)
     m.setLayoutProperty('bus-heading', 'symbol-sort-key', sortKey)
     m.setLayoutProperty('bus-badge', 'symbol-sort-key', sortKey)
@@ -3466,6 +3718,9 @@ export function RouteMap({
     setStatus('loading')
     // Fade the old lines out while the new ones load.
     map.current?.setPaintProperty('routes', 'line-opacity', 0)
+    if (map.current?.getLayer('routes-glow')) {
+      map.current.setPaintProperty('routes-glow', 'line-opacity', 0)
+    }
     const qs = typeKey ? `?type=${encodeURIComponent(typeKey)}` : ''
     fetch(`${API}/routes${qs}`, { signal: ctrl.signal })
       .then((r) => (r.ok ? r.json() : Promise.reject(r)))
@@ -3474,15 +3729,16 @@ export function RouteMap({
         routesRef.current = d.routes
         setRouteList(d.routes)
         const m = map.current
-        m?.setPaintProperty(
-          'routes',
-          'line-opacity',
-          selectedBusRef.current
-            ? paletteRef.current.dimRouteOpacity
-            : pickedRef.current.size > 0
-              ? PICKED_ROUTE_OPACITY
-              : paletteRef.current.routeOpacity,
-        )
+        if (m) {
+          applyRouteAndBusGlow(m, paletteRef.current, {
+            hasSelectedBus: selectedBusRef.current !== null,
+            selectedBusId: selectedBusRef.current,
+            hasPickedRoutes: pickedRef.current.size > 0,
+            pickedRouteOpacity: PICKED_ROUTE_OPACITY,
+            dimBusOpacity: DIM_BUS_OPACITY,
+            bus3DZoom: VEHICLE_3D_ZOOM,
+          })
+        }
         // Keep the map within 5 km of the routes shown instead of the world.
         const b = boundsAround(d.routes, 5)
         if (m && b) {
@@ -4048,10 +4304,12 @@ export function RouteMap({
                     {tick}
                     <span
                       className="min-w-6 rounded-md px-1.5 text-center text-xs font-bold leading-5 tabular-nums"
-                      style={{
-                        background: `#${r.route_color || '5f6368'}`,
-                        color: `#${r.route_text_color || 'ffffff'}`,
-                      }}
+                      style={resolveRouteBadgeColors(
+                        r.route_color,
+                        r.route_text_color,
+                        palette.uiTone === 'dark',
+                        '5f6368',
+                      )}
                     >
                       {r.route_code}
                     </span>
@@ -4218,6 +4476,7 @@ export function RouteMap({
         {selectedBus && (
           <BusInfo
             busNo={selectedBus}
+            dark={palette.uiTone === 'dark'}
             following={followBus}
             onToggleFollow={toggleFollowBus}
             cameraMode={followCamera}
@@ -4487,6 +4746,7 @@ export function RouteMap({
       <MapSearch
         key={stopsVersion}
         open={searchOpen}
+        dark={palette.uiTone === 'dark'}
         onClose={() => setSearchOpen(false)}
         routes={routeList}
         perRoute={perRoute}

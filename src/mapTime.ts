@@ -29,6 +29,7 @@ export type Bus3DLighting = {
   specWeight: number
   glassSpecWeight: number
   emissiveBoost: number
+  neonGlow: number
   shadowAlpha: number
   shadowShift: [number, number]
   stringHalo: [number, number, number]
@@ -77,6 +78,14 @@ export type MapTimePalette = {
   stopText: string
   stopMinorText: string
   markerRim: string
+  busRim: string
+  roadGlowColor: string
+  roadGlowOpacity: number
+  routeGlowOpacity: number
+  focusGlowOpacity: number
+  focusCoreOpacity: number
+  busGlowOpacity: number
+  neonGlow: number
   routeOpacity: number
   dimRouteOpacity: number
   sky: {
@@ -152,6 +161,13 @@ type PaletteKeyframe = {
   boundary: Rgb
   routeOpacity: number
   dimRouteOpacity: number
+  roadGlowColor: Rgb
+  roadGlowOpacity: number
+  routeGlowOpacity: number
+  focusGlowOpacity: number
+  focusCoreOpacity: number
+  busGlowOpacity: number
+  neonGlow: number
   skyColor: Rgb
   horizonColor: Rgb
   fogColor: Rgb
@@ -207,6 +223,139 @@ function lerpRgb(a: Rgb, b: Rgb, t: number): Rgb {
   return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]
 }
 
+/** Converts normalized RGB floats in [0, 1] into HSL floats in [0, 1]. */
+function rgbToHsl(c: Rgb): [number, number, number] {
+  const [r, g, b] = c
+  const max = Math.max(r, g, b)
+  const min = Math.min(r, g, b)
+  const l = (max + min) / 2
+  const d = max - min
+  if (d === 0) return [0, 0, l]
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
+  let h = 0
+  if (max === r) h = (g - b) / d + (g < b ? 6 : 0)
+  else if (max === g) h = (b - r) / d + 2
+  else h = (r - g) / d + 4
+  return [h / 6, s, l]
+}
+
+/** Converts HSL floats in [0, 1] into normalized RGB floats in [0, 1]. */
+function hslToRgb(h: number, s: number, l: number): Rgb {
+  if (s === 0) return [l, l, l]
+  const hueToChannel = (p: number, q: number, t: number): number => {
+    let x = t
+    if (x < 0) x += 1
+    if (x > 1) x -= 1
+    if (x < 1 / 6) return p + (q - p) * 6 * x
+    if (x < 1 / 2) return q
+    if (x < 2 / 3) return p + (q - p) * (2 / 3 - x) * 6
+    return p
+  }
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s
+  const p = 2 * l - q
+  return [
+    hueToChannel(p, q, h + 1 / 3),
+    hueToChannel(p, q, h),
+    hueToChannel(p, q, h - 1 / 3),
+  ]
+}
+
+/** Computes perceptual brightness in [0, 1] for an RGB color. */
+function perceivedBrightness(c: Rgb): number {
+  return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+}
+
+/**
+ * Lifts dark route colors into luminous neon variants that keep the original
+ * hue readable against dark map surfaces.
+ */
+export function liftRgbForDark(c: Rgb): Rgb {
+  const [h, s, l] = rgbToHsl(c)
+  const lum = perceivedBrightness(c)
+  // Shift near-black and neutral greys toward cool silver-blue so they stand out.
+  if (s <= 0.08 && lum < 0.56) {
+    return hslToRgb(212 / 360, 0.34, Math.max(l, 0.68))
+  }
+  if (lum < 0.5) {
+    // Deep blues and purples have lower perceptual weight, so lift them higher.
+    const blueWeight = Math.max(0, 1 - Math.abs(h - 245 / 360) / (95 / 360))
+    const targetL = Math.max(l, 0.58 + blueWeight * 0.08)
+    const targetS = Math.min(0.95, Math.max(s, 0.74))
+    const lifted = hslToRgb(h, targetS, targetL)
+    const liftedLum = perceivedBrightness(lifted)
+    if (liftedLum < 0.48) {
+      const mix = Math.min(
+        0.55,
+        (0.48 - liftedLum) / Math.max(0.01, 1 - liftedLum),
+      )
+      return lerpRgb(lifted, [1, 1, 1], mix)
+    }
+    return lifted
+  }
+  if (s > 0.08 && s < 0.72) {
+    return hslToRgb(h, Math.min(0.92, s + 0.12), Math.max(l, 0.56))
+  }
+  return c
+}
+
+const DARK_COLOR_CACHE_LIMIT = 512
+const darkColorCache = new Map<string, string>()
+
+/** Lifts a hex color string for dark-mode visibility with a bounded cache. */
+export function liftColorForDark(hex: string): string {
+  const key = hex.trim().toLowerCase()
+  const cached = darkColorCache.get(key)
+  if (cached) return cached
+  const clean = key.replace('#', '')
+  const full =
+    clean.length === 3
+      ? clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2]
+      : clean
+  const lifted = /^[0-9a-f]{6}$/.test(full)
+    ? toHex(liftRgbForDark(rgb(full)))
+    : '#93c5fd'
+  if (darkColorCache.size >= DARK_COLOR_CACHE_LIMIT) darkColorCache.clear()
+  darkColorCache.set(key, lifted)
+  return lifted
+}
+
+/** Converts a single sRGB channel to linear light for WCAG relative luminance. */
+function srgbToLinear(v: number): number {
+  return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4
+}
+
+/** Picks a high-contrast foreground text hex color for a given background hex. */
+export function contrastTextForHex(hex: string): string {
+  const clean = hex.trim().replace('#', '')
+  const full =
+    clean.length === 3
+      ? clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2]
+      : clean
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) return '#ffffff'
+  const [r, g, b] = rgb(full)
+  const relLum =
+    0.2126 * srgbToLinear(r) +
+    0.7152 * srgbToLinear(g) +
+    0.0722 * srgbToLinear(b)
+  return relLum > 0.42 ? '#0b1220' : '#ffffff'
+}
+
+/** Resolves background and text colors for route badges under light or dark UI polarity. */
+export function resolveRouteBadgeColors(
+  rawColor: string | null | undefined,
+  rawTextColor: string | null | undefined,
+  dark: boolean,
+  fallback = '555555',
+): { background: string; color: string } {
+  const baseHex = `#${(rawColor || fallback).replace(/^#/, '')}`
+  if (!dark) {
+    const textHex = `#${(rawTextColor || 'ffffff').replace(/^#/, '')}`
+    return { background: baseHex, color: textHex }
+  }
+  const background = liftColorForDark(baseHex)
+  return { background, color: contrastTextForHex(background) }
+}
+
 /** Normalizes any minute value into the [0, 1440) range. */
 function wrapMinutes(minutes: number): number {
   if (!Number.isFinite(minutes)) return DAY_MINUTES
@@ -241,6 +390,7 @@ const LIGHT_LABELS = {
   stopText: '#0d1b2a',
   stopMinorText: '#4a5866',
   markerRim: '#ffffff',
+  busRim: '#ffffff',
 }
 
 const DARK_LABELS = {
@@ -254,6 +404,7 @@ const DARK_LABELS = {
   stopText: '#f1f5f9',
   stopMinorText: '#9fb0c4',
   markerRim: '#0f141b',
+  busRim: '#e2e8f0',
 }
 
 const NIGHT_FRAME: Omit<PaletteKeyframe, 'minute'> = {
@@ -275,19 +426,26 @@ const NIGHT_FRAME: Omit<PaletteKeyframe, 'minute'> = {
   aerowayCasing: rgb('#1d2738'),
   pier: rgb('#1b2534'),
   path: rgb('#202b3d'),
-  roadMinor: rgb('#233043'),
-  roadMajorSubtle: rgb('#2b3b52'),
+  roadMinor: rgb('#28374d'),
+  roadMajorSubtle: rgb('#334663'),
   roadMajorCasing: rgb('#182232'),
-  roadMajorInner: rgb('#31435c'),
-  motorwaySubtle: rgb('#344864'),
+  roadMajorInner: rgb('#3e5678'),
+  motorwaySubtle: rgb('#3d5475'),
   motorwayCasing: rgb('#182232'),
-  motorwayInner: rgb('#3e5575'),
+  motorwayInner: rgb('#50709c'),
   tunnelInner: rgb('#243247'),
   railway: rgb('#304158'),
   railwayDash: rgb('#151e2c'),
   boundary: rgb('#3f5169'),
-  routeOpacity: 0.44,
-  dimRouteOpacity: 0.14,
+  routeOpacity: 0.62,
+  dimRouteOpacity: 0.18,
+  roadGlowColor: rgb('#4da3ff'),
+  roadGlowOpacity: 0.28,
+  routeGlowOpacity: 0.3,
+  focusGlowOpacity: 0.68,
+  focusCoreOpacity: 0.42,
+  busGlowOpacity: 0.66,
+  neonGlow: 1,
   skyColor: rgb('#09101c'),
   horizonColor: rgb('#1c2a40'),
   fogColor: rgb('#121a28'),
@@ -307,11 +465,11 @@ const NIGHT_FRAME: Omit<PaletteKeyframe, 'minute'> = {
   diffuseWeight: 0.36,
   specWeight: 0.16,
   glassSpecWeight: 0.48,
-  emissiveBoost: 1.38,
+  emissiveBoost: 1.55,
   shadowAlpha: 0.52,
   stringHalo: rgb('#243246'),
-  stringCore: rgb('#b7c7de'),
-  balloonTint: rgb('#d8e2f0'),
+  stringCore: rgb('#dce8f8'),
+  balloonTint: rgb('#f4f8ff'),
 }
 
 const DAWN_FRAME: Omit<PaletteKeyframe, 'minute'> = {
@@ -336,16 +494,23 @@ const DAWN_FRAME: Omit<PaletteKeyframe, 'minute'> = {
   roadMinor: rgb('#3d3855'),
   roadMajorSubtle: rgb('#4a4263'),
   roadMajorCasing: rgb('#29253a'),
-  roadMajorInner: rgb('#5a4e73'),
+  roadMajorInner: rgb('#695a84'),
   motorwaySubtle: rgb('#5d5075'),
   motorwayCasing: rgb('#29253a'),
-  motorwayInner: rgb('#735f84'),
+  motorwayInner: rgb('#836e98'),
   tunnelInner: rgb('#3e3857'),
   railway: rgb('#4d4666'),
   railwayDash: rgb('#28243a'),
   boundary: rgb('#685d82'),
-  routeOpacity: 0.4,
-  dimRouteOpacity: 0.13,
+  routeOpacity: 0.56,
+  dimRouteOpacity: 0.16,
+  roadGlowColor: rgb('#e08a78'),
+  roadGlowOpacity: 0.2,
+  routeGlowOpacity: 0.22,
+  focusGlowOpacity: 0.48,
+  focusCoreOpacity: 0.28,
+  busGlowOpacity: 0.46,
+  neonGlow: 0.65,
   skyColor: rgb('#2e345c'),
   horizonColor: rgb('#d98470'),
   fogColor: rgb('#4b4059'),
@@ -365,11 +530,11 @@ const DAWN_FRAME: Omit<PaletteKeyframe, 'minute'> = {
   diffuseWeight: 0.5,
   specWeight: 0.18,
   glassSpecWeight: 0.62,
-  emissiveBoost: 1.28,
+  emissiveBoost: 1.42,
   shadowAlpha: 0.42,
   stringHalo: rgb('#4a425e'),
   stringCore: rgb('#e8dbe8'),
-  balloonTint: rgb('#f2dde3'),
+  balloonTint: rgb('#fff0f2'),
 }
 
 const EARLY_SUNRISE_FRAME: Omit<PaletteKeyframe, 'minute'> = {
@@ -404,6 +569,13 @@ const EARLY_SUNRISE_FRAME: Omit<PaletteKeyframe, 'minute'> = {
   boundary: rgb('#aaa099'),
   routeOpacity: 0.3,
   dimRouteOpacity: 0.09,
+  roadGlowColor: rgb('#f2b699'),
+  roadGlowOpacity: 0.06,
+  routeGlowOpacity: 0.08,
+  focusGlowOpacity: 0.15,
+  focusCoreOpacity: 0.1,
+  busGlowOpacity: 0.12,
+  neonGlow: 0.15,
   skyColor: rgb('#9db9df'),
   horizonColor: rgb('#f4cbb3'),
   fogColor: rgb('#ece0d8'),
@@ -462,6 +634,13 @@ const MORNING_FRAME: Omit<PaletteKeyframe, 'minute'> = {
   boundary: rgb('#b2b2ae'),
   routeOpacity: 0.27,
   dimRouteOpacity: 0.08,
+  roadGlowColor: rgb('#ffffff'),
+  roadGlowOpacity: 0,
+  routeGlowOpacity: 0,
+  focusGlowOpacity: 0,
+  focusCoreOpacity: 0,
+  busGlowOpacity: 0,
+  neonGlow: 0,
   skyColor: rgb('#b9d6f2'),
   horizonColor: rgb('#f6eadb'),
   fogColor: rgb('#f0efe9'),
@@ -520,6 +699,13 @@ const DAY_FRAME: Omit<PaletteKeyframe, 'minute'> = {
   boundary: rgb('#b3b3b3'),
   routeOpacity: 0.25,
   dimRouteOpacity: 0.08,
+  roadGlowColor: rgb('#ffffff'),
+  roadGlowOpacity: 0,
+  routeGlowOpacity: 0,
+  focusGlowOpacity: 0,
+  focusCoreOpacity: 0,
+  busGlowOpacity: 0,
+  neonGlow: 0,
   skyColor: rgb('#c6dcf4'),
   horizonColor: rgb('#eef3f8'),
   fogColor: rgb('#eef1f5'),
@@ -578,6 +764,13 @@ const AFTERNOON_FRAME: Omit<PaletteKeyframe, 'minute'> = {
   boundary: rgb('#b3a99e'),
   routeOpacity: 0.28,
   dimRouteOpacity: 0.09,
+  roadGlowColor: rgb('#ffffff'),
+  roadGlowOpacity: 0,
+  routeGlowOpacity: 0,
+  focusGlowOpacity: 0,
+  focusCoreOpacity: 0,
+  busGlowOpacity: 0,
+  neonGlow: 0,
   skyColor: rgb('#b6c8e4'),
   horizonColor: rgb('#f7d5b2'),
   fogColor: rgb('#f0e2d3'),
@@ -636,6 +829,13 @@ const LATE_AFTERNOON_FRAME: Omit<PaletteKeyframe, 'minute'> = {
   boundary: rgb('#a39790'),
   routeOpacity: 0.32,
   dimRouteOpacity: 0.1,
+  roadGlowColor: rgb('#f2ad8c'),
+  roadGlowOpacity: 0.06,
+  routeGlowOpacity: 0.08,
+  focusGlowOpacity: 0.15,
+  focusCoreOpacity: 0.1,
+  busGlowOpacity: 0.12,
+  neonGlow: 0.15,
   skyColor: rgb('#8fa2c9'),
   horizonColor: rgb('#f2ae88'),
   fogColor: rgb('#e5cfbf'),
@@ -684,16 +884,23 @@ const DUSK_FRAME: Omit<PaletteKeyframe, 'minute'> = {
   roadMinor: rgb('#3b354f'),
   roadMajorSubtle: rgb('#473f5e'),
   roadMajorCasing: rgb('#262236'),
-  roadMajorInner: rgb('#574b6e'),
+  roadMajorInner: rgb('#695880'),
   motorwaySubtle: rgb('#5a4d70'),
   motorwayCasing: rgb('#262236'),
-  motorwayInner: rgb('#735b7e'),
+  motorwayInner: rgb('#836990'),
   tunnelInner: rgb('#3c3552'),
   railway: rgb('#4a4361'),
   railwayDash: rgb('#262236'),
   boundary: rgb('#63587a'),
-  routeOpacity: 0.42,
-  dimRouteOpacity: 0.13,
+  routeOpacity: 0.58,
+  dimRouteOpacity: 0.16,
+  roadGlowColor: rgb('#e0826c'),
+  roadGlowOpacity: 0.2,
+  routeGlowOpacity: 0.22,
+  focusGlowOpacity: 0.48,
+  focusCoreOpacity: 0.28,
+  busGlowOpacity: 0.46,
+  neonGlow: 0.65,
   skyColor: rgb('#282b52'),
   horizonColor: rgb('#d9765f'),
   fogColor: rgb('#443952'),
@@ -713,11 +920,11 @@ const DUSK_FRAME: Omit<PaletteKeyframe, 'minute'> = {
   diffuseWeight: 0.48,
   specWeight: 0.18,
   glassSpecWeight: 0.6,
-  emissiveBoost: 1.32,
+  emissiveBoost: 1.42,
   shadowAlpha: 0.44,
   stringHalo: rgb('#423a54'),
   stringCore: rgb('#e8d9e4'),
-  balloonTint: rgb('#f0d8df'),
+  balloonTint: rgb('#fff0f2'),
 }
 
 const KEYFRAMES: Array<PaletteKeyframe> = [
@@ -871,6 +1078,7 @@ export function evaluateMapTimePalette(
     lerpRgb(a.building3d[2], b.building3d[2], t),
   ]
 
+  let roadGlowColor = lerpRgb(a.roadGlowColor, b.roadGlowColor, t)
   let halteColor = isDark ? '#60a5fa' : '#0057b8'
   if (christmas) {
     // Blend seasonal tones toward winter light or evergreen night variants.
@@ -885,8 +1093,14 @@ export function evaluateMapTimePalette(
       lerpRgb(building3d[1], target.building3d[1], mix * 0.6),
       lerpRgb(building3d[2], target.building3d[2], mix * 0.6),
     ]
+    if (isDark && darkness > 0.8) {
+      // Blend night road glow gently toward cool teal-green without muting warm dawn/dusk hues.
+      roadGlowColor = lerpRgb(roadGlowColor, rgb('#34d399'), 0.28)
+    }
     halteColor = target.halteColor
   }
+
+  const neonGlow = lerp(a.neonGlow, b.neonGlow, t)
 
   // Keep label and halo polarity split so text never fades into mid-grey at twilight.
   const labels = isDark ? DARK_LABELS : LIGHT_LABELS
@@ -936,6 +1150,13 @@ export function evaluateMapTimePalette(
     boundary: toHex(lerpRgb(a.boundary, b.boundary, t)),
     ...labels,
     halteColor,
+    roadGlowColor: toHex(roadGlowColor),
+    roadGlowOpacity: lerp(a.roadGlowOpacity, b.roadGlowOpacity, t),
+    routeGlowOpacity: lerp(a.routeGlowOpacity, b.routeGlowOpacity, t),
+    focusGlowOpacity: lerp(a.focusGlowOpacity, b.focusGlowOpacity, t),
+    focusCoreOpacity: lerp(a.focusCoreOpacity, b.focusCoreOpacity, t),
+    busGlowOpacity: lerp(a.busGlowOpacity, b.busGlowOpacity, t),
+    neonGlow,
     routeOpacity: lerp(a.routeOpacity, b.routeOpacity, t),
     dimRouteOpacity: lerp(a.dimRouteOpacity, b.dimRouteOpacity, t),
     sky: {
@@ -967,6 +1188,7 @@ export function evaluateMapTimePalette(
       specWeight: lerp(a.specWeight, b.specWeight, t),
       glassSpecWeight: lerp(a.glassSpecWeight, b.glassSpecWeight, t),
       emissiveBoost: lerp(a.emissiveBoost, b.emissiveBoost, t),
+      neonGlow,
       shadowAlpha: lerp(a.shadowAlpha, b.shadowAlpha, t),
       shadowShift: [-sunDir[0] * shadowScale, -sunDir[1] * shadowScale],
       stringHalo: lerpRgb(a.stringHalo, b.stringHalo, t),
@@ -1005,27 +1227,132 @@ const PRIMARY_LABELS = [
 
 /** Builds the icon-image expression for bus heading arrows matching the UI tone. */
 export function busHeadingIconExpr(tone: UiTone): ExpressionSpecification {
-  return ['concat', `arrow-${tone}-`, ['get', 'color']]
+  return [
+    'concat',
+    `arrow-${tone}-`,
+    ['get', tone === 'dark' ? 'darkColor' : 'color'],
+  ]
 }
 
 /** Builds the icon-image expression for composite bus badges matching the UI tone. */
 export function busBadgeIconExpr(tone: UiTone): ExpressionSpecification {
+  const colorProp = tone === 'dark' ? 'darkColor' : 'color'
+  const textProp = tone === 'dark' ? 'darkTextColor' : 'textColor'
   return [
     'concat',
     `badge|${tone}|`,
     ['get', 'label'],
     '|',
-    ['get', 'color'],
+    ['get', colorProp],
     '|',
-    ['get', 'textColor'],
+    ['get', textProp],
   ]
 }
 
 /** Route state flags passed when applying a time palette to MapLibre layers. */
 export type MapPaletteOptions = {
   hasSelectedBus: boolean
+  selectedBusId?: string | null
   hasPickedRoutes: boolean
   pickedRouteOpacity?: number
+  dimBusOpacity?: number
+  bus3DZoom?: [number, number]
+}
+
+/**
+ * Applies road, route, focus, next-stop, and 2D bus glow opacities based on
+ * active time palette and selection/filter state so callers stay in sync.
+ */
+export function applyRouteAndBusGlow(
+  map: MlMap,
+  palette: MapTimePalette,
+  options: MapPaletteOptions,
+): void {
+  const {
+    hasSelectedBus,
+    selectedBusId = null,
+    hasPickedRoutes,
+    pickedRouteOpacity = 0.85,
+    dimBusOpacity = 0.16,
+    bus3DZoom = [15.3, 16.0],
+  } = options
+  const isDark = palette.uiTone === 'dark'
+  const setPaint = (
+    layerId: string,
+    prop: Parameters<MlMap['setPaintProperty']>[1],
+    value: unknown,
+  ) => {
+    if (map.getLayer(layerId)) {
+      map.setPaintProperty(layerId, prop, value as never)
+    }
+  }
+
+  setPaint('roads-night-glow', 'line-color', palette.roadGlowColor)
+  setPaint('roads-night-glow', 'line-opacity', palette.roadGlowOpacity)
+
+  const routeGlowOpacity = hasSelectedBus
+    ? palette.routeGlowOpacity * 0.28
+    : hasPickedRoutes
+      ? Math.min(0.58, palette.routeGlowOpacity * 1.75)
+      : palette.routeGlowOpacity
+  setPaint('routes-glow', 'line-opacity', routeGlowOpacity)
+
+  setPaint('routes-casing', 'line-color', palette.markerRim)
+  setPaint(
+    'routes-casing',
+    'line-opacity',
+    hasPickedRoutes && !hasSelectedBus ? (isDark ? 0.45 : 0.85) : 0,
+  )
+
+  setPaint(
+    'routes',
+    'line-opacity',
+    hasSelectedBus
+      ? palette.dimRouteOpacity
+      : hasPickedRoutes
+        ? isDark
+          ? Math.max(pickedRouteOpacity, 0.92)
+          : pickedRouteOpacity
+        : palette.routeOpacity,
+  )
+
+  setPaint('route-ahead-glow', 'line-opacity', palette.focusGlowOpacity)
+  setPaint('route-ahead-casing', 'line-color', palette.markerRim)
+  setPaint('route-ahead-casing', 'line-opacity', isDark ? 0.55 : 0.92)
+  setPaint('route-ahead-core', 'line-opacity', palette.focusCoreOpacity)
+
+  setPaint('buses', 'circle-stroke-color', palette.busRim)
+
+  const baseBusGlow = palette.busGlowOpacity
+  const busGlowExpr: ExpressionSpecification =
+    hasSelectedBus && selectedBusId
+      ? [
+          'interpolate',
+          ['linear'],
+          ['zoom'],
+          bus3DZoom[0],
+          [
+            'case',
+            ['==', ['get', 'no'], selectedBusId],
+            Math.min(0.9, baseBusGlow * 1.35),
+            baseBusGlow * dimBusOpacity,
+          ],
+          bus3DZoom[1],
+          0,
+        ]
+      : [
+          'interpolate',
+          ['linear'],
+          ['zoom'],
+          bus3DZoom[0],
+          baseBusGlow,
+          bus3DZoom[1],
+          0,
+        ]
+  setPaint('bus-glow', 'circle-opacity', busGlowExpr)
+
+  setPaint('next-stop-ring', 'circle-opacity', isDark ? 0.34 : 0.22)
+  setPaint('next-stop-ring', 'circle-blur', isDark ? 0.45 : 0)
 }
 
 /**
@@ -1037,7 +1364,6 @@ export function applyMapTimePalette(
   palette: MapTimePalette,
   options: MapPaletteOptions,
 ): void {
-  const { hasSelectedBus, hasPickedRoutes, pickedRouteOpacity = 0.85 } = options
   const setPaint = (
     layerId: string,
     prop: Parameters<MlMap['setPaintProperty']>[1],
@@ -1158,17 +1484,7 @@ export function applyMapTimePalette(
     palette.building3dOpacity,
   ])
 
-  setPaint('routes-casing', 'line-color', palette.markerRim)
-  setPaint('route-ahead-casing', 'line-color', palette.markerRim)
-  setPaint(
-    'routes',
-    'line-opacity',
-    hasSelectedBus
-      ? palette.dimRouteOpacity
-      : hasPickedRoutes
-        ? pickedRouteOpacity
-        : palette.routeOpacity,
-  )
+  applyRouteAndBusGlow(map, palette, options)
 
   const halte = (yes: string, no: string): ExpressionSpecification => [
     'case',
@@ -1199,11 +1515,28 @@ export function applyMapTimePalette(
     halte(palette.stopText, palette.stopMinorText),
   )
   setPaint('stop-label', 'text-halo-color', palette.labelHalo)
-  setPaint('buses', 'circle-stroke-color', palette.markerRim)
+  setPaint('focus-stops', 'circle-color', palette.stopFill)
+  setPaint('focus-stop-label', 'text-color', palette.stopText)
+  setPaint('focus-stop-label', 'text-halo-color', palette.labelHalo)
+  setPaint('next-stop-dot', 'circle-color', palette.stopFill)
+  setPaint('next-stop-label', 'text-color', palette.stopText)
+  setPaint('next-stop-label', 'text-halo-color', palette.labelHalo)
 
-  // Only swap symbol icon-image layouts when polarity flips so slider scrubbing stays fast.
+  // Only swap symbol icon-image layouts and data-driven color keys when polarity flips so slider scrubbing stays fast.
   if (lastAppliedTone.get(map) !== palette.uiTone) {
     lastAppliedTone.set(map, palette.uiTone)
+    const colorExpr: ExpressionSpecification = [
+      'get',
+      palette.uiTone === 'dark' ? 'darkColor' : 'color',
+    ]
+    setPaint('routes', 'line-color', colorExpr)
+    setPaint('route-ahead', 'line-color', colorExpr)
+    setPaint('buses', 'circle-color', colorExpr)
+    setPaint('bus-ping', 'circle-color', colorExpr)
+    setPaint('focus-stops', 'circle-stroke-color', colorExpr)
+    setPaint('next-stop-ring', 'circle-color', colorExpr)
+    setPaint('next-stop-ring', 'circle-stroke-color', colorExpr)
+    setPaint('next-stop-dot', 'circle-stroke-color', colorExpr)
     if (map.getLayer('bus-heading')) {
       map.setLayoutProperty(
         'bus-heading',
@@ -1226,6 +1559,9 @@ export function applyMapTimePalette(
           ? 'route-chevron-dark'
           : 'route-chevron-light',
       )
+    }
+    if (map.getLayer('route-arrows')) {
+      map.setLayoutProperty('route-arrows', 'icon-image', 'route-chevron-light')
     }
   }
 }
