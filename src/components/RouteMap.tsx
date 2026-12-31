@@ -295,14 +295,6 @@ function makeGlide(
   return { path, len, k, ...rest }
 }
 
-/** Opacity going from 0 at zoom `from` to `full` at zoom `to`. */
-function fadeIn(
-  [from, to]: Array<number>,
-  full: number | ExpressionSpecification = 1,
-): ExpressionSpecification {
-  return ['interpolate', ['linear'], ['zoom'], from, 0, to, full]
-}
-
 /** Opacity fading in over `[inFrom, inTo]` and back out over `[outFrom, outTo]`. */
 function fadeInOut(
   [inFrom, inTo]: Array<number>,
@@ -692,58 +684,6 @@ function busBadge(label: string, color: string, textColor: string) {
   ctx.textAlign = 'center'
   ctx.textBaseline = 'middle'
   ctx.fillText(label, cx, cx + 0.5)
-  return ctx.getImageData(0, 0, c.width, c.height)
-}
-
-/**
- * Compact rounded route pill drawn at 2x to float above 3D vehicles without
- * covering the vehicle body.
- */
-function busPill(label: string, color: string, textColor: string) {
-  const scale = 2
-  const font =
-    '700 10px "Plus Jakarta Sans", "Noto Sans", system-ui, sans-serif'
-  const height = 18
-  const border = 1.5
-  const padX = 6
-  const shadowPad = 4
-  const measure = document.createElement('canvas').getContext('2d')!
-  measure.font = font
-  const textW = Math.ceil(measure.measureText(label).width)
-  const pillW = Math.max(24, textW + padX * 2)
-  const totalW = pillW + shadowPad * 2 + 2
-  const totalH = height + shadowPad * 2 + 2
-  const c = document.createElement('canvas')
-  c.width = totalW * scale
-  c.height = totalH * scale
-  const ctx = c.getContext('2d')!
-  ctx.scale(scale, scale)
-
-  const x = (totalW - pillW) / 2
-  const y = (totalH - height) / 2
-  const r = height / 2
-
-  ctx.save()
-  ctx.shadowColor = 'rgba(15, 23, 42, 0.24)'
-  ctx.shadowBlur = 4
-  ctx.shadowOffsetY = 1
-  ctx.beginPath()
-  ctx.roundRect(x, y, pillW, height, r)
-  ctx.fillStyle = color
-  ctx.fill()
-  ctx.restore()
-
-  ctx.beginPath()
-  ctx.roundRect(x, y, pillW, height, r)
-  ctx.lineWidth = border
-  ctx.strokeStyle = '#ffffff'
-  ctx.stroke()
-
-  ctx.font = font
-  ctx.fillStyle = textColor
-  ctx.textAlign = 'center'
-  ctx.textBaseline = 'middle'
-  ctx.fillText(label, totalW / 2, totalH / 2 + 0.5)
   return ctx.getImageData(0, 0, c.width, c.height)
 }
 
@@ -1216,13 +1156,6 @@ export function RouteMap({
           if (parts.length !== 4) return
           const [, label, color, textColor] = parts
           m.addImage(id, busBadge(label, color, textColor), { pixelRatio: 2 })
-          return
-        }
-        if (id.startsWith('pill|')) {
-          const parts = id.split('|')
-          if (parts.length !== 4) return
-          const [, label, color, textColor] = parts
-          m.addImage(id, busPill(label, color, textColor), { pixelRatio: 2 })
         }
       })
       m.on('load', () => {
@@ -1533,7 +1466,16 @@ export function RouteMap({
               for (const entry of busFeatures.current.values()) {
                 const p = entry.feature.properties
                 const c = entry.feature.geometry.coordinates
-                visit(p.no, c[0], c[1], p.bearing, p.color, p.kind)
+                visit(
+                  p.no,
+                  c[0],
+                  c[1],
+                  p.bearing,
+                  p.color,
+                  p.textColor,
+                  p.label,
+                  p.kind,
+                )
               }
             },
           },
@@ -1610,43 +1552,6 @@ export function RouteMap({
             'icon-opacity': fadeInOut(LABEL_FADE, VEHICLE_3D_ZOOM),
           },
         })
-        // Compact floating route pill shown above 3D vehicles once badges fade out.
-        m.addLayer({
-          id: 'bus-vehicle-label',
-          type: 'symbol',
-          source: 'buses',
-          minzoom: VEHICLE_3D_ZOOM[0],
-          layout: {
-            'icon-image': [
-              'concat',
-              'pill|',
-              ['get', 'label'],
-              '|',
-              ['get', 'color'],
-              '|',
-              ['get', 'textColor'],
-            ],
-            'icon-offset': [
-              'interpolate',
-              ['linear'],
-              ['zoom'],
-              VEHICLE_3D_ZOOM[0],
-              ['literal', [0, -18]],
-              17.5,
-              ['literal', [0, -28]],
-              19,
-              ['literal', [0, -36]],
-            ],
-            'icon-pitch-alignment': 'viewport',
-            'icon-allow-overlap': true,
-            'icon-ignore-placement': true,
-            'symbol-z-order': 'source',
-            'symbol-sort-key': ['get', 'sortKey'],
-          },
-          paint: {
-            'icon-opacity': fadeIn(VEHICLE_3D_ZOOM),
-          },
-        })
         // Zoomed out a bus is a dot of a few pixels; this invisible circle
         // around each one takes the taps, like stops-hit for the stops.
         m.addLayer({
@@ -1687,12 +1592,57 @@ export function RouteMap({
           .setLngLat(at)
           .setDOMContent(el)
           .addTo(m)
+      /** Collects unique buses hit by a 3D balloon or the invisible buses-hit circle. */
+      const busItemsAtPoint = (point: { x: number; y: number }) => {
+        const seen = new Set<string>()
+        const items: Array<{
+          no: string
+          code: string
+          headsign: string
+          color: string
+          textColor: string
+        }> = []
+        for (const no of bus3DRef.current?.hitTestBalloon(point.x, point.y) ??
+          []) {
+          if (!no || seen.has(no)) continue
+          const entry = busFeatures.current.get(no)
+          if (!entry) continue
+          const p = entry.feature.properties
+          seen.add(no)
+          items.push({
+            no,
+            code: p.code,
+            headsign: p.headsign,
+            color: p.color,
+            textColor: p.textColor,
+          })
+        }
+        const hits = m.getLayer('buses-hit')
+          ? m.queryRenderedFeatures([point.x, point.y], {
+              layers: ['buses-hit'],
+            })
+          : []
+        for (const f of hits) {
+          const p = f.properties
+          const no = String(p.no ?? '')
+          if (!no || seen.has(no)) continue
+          seen.add(no)
+          items.push({
+            no,
+            code: String(p.code ?? ''),
+            headsign: String(p.headsign ?? ''),
+            color: String(p.color ?? '#555555'),
+            textColor: String(p.textColor ?? '#ffffff'),
+          })
+        }
+        return items
+      }
       m.on('click', 'routes', (e) => {
         // A click on a bus or stop over a route goes to the bus or stop.
-        const layers = ['buses-hit', 'stops-hit'].filter((id) => m.getLayer(id))
+        if (busItemsAtPoint(e.point).length) return
         if (
-          layers.length &&
-          m.queryRenderedFeatures(e.point, { layers }).length
+          m.getLayer('stops-hit') &&
+          m.queryRenderedFeatures(e.point, { layers: ['stops-hit'] }).length
         )
           return
         const p = e.features?.[0]?.properties
@@ -1701,11 +1651,7 @@ export function RouteMap({
       let stopPopup: InstanceType<typeof Popup> | null = null
       let busPopup: InstanceType<typeof Popup> | null = null
       m.on('click', 'stops-hit', (e) => {
-        if (
-          m.getLayer('buses-hit') &&
-          m.queryRenderedFeatures(e.point, { layers: ['buses-hit'] }).length
-        )
-          return
+        if (busItemsAtPoint(e.point).length) return
         busPopup?.remove()
         busPopup = null
         const f = e.features?.[0]
@@ -1736,29 +1682,16 @@ export function RouteMap({
           if (stopPopup === opened) focus?.setData(toGeoJSON([]))
         })
       })
-      m.on('click', 'buses-hit', (e) => {
-        const seen = new Set<string>()
-        const items: Array<{
-          no: string
-          code: string
-          headsign: string
-          color: string
-          textColor: string
-        }> = []
-        for (const f of e.features ?? []) {
-          const p = f.properties
-          const no = String(p.no ?? '')
-          if (!no || seen.has(no)) continue
-          seen.add(no)
-          items.push({
-            no,
-            code: String(p.code ?? ''),
-            headsign: String(p.headsign ?? ''),
-            color: String(p.color ?? '#555555'),
-            textColor: String(p.textColor ?? '#ffffff'),
-          })
+      // Handle bus body and 3D balloon clicks together so overlapping hits fire once.
+      m.on('click', (e) => {
+        setTab('map')
+        const items = busItemsAtPoint(e.point)
+        if (!items.length) {
+          busPopup?.remove()
+          busPopup = null
+          setSelectedBus(null)
+          return
         }
-        if (!items.length) return
         busPopup?.remove()
         busPopup = null
         if (items.length === 1) {
@@ -1778,27 +1711,17 @@ export function RouteMap({
           if (busPopup === opened) busPopup = null
         })
       })
-      // A click on the map closes an open sheet, and away from any bus
-      // also the bus card.
-      m.on('click', (e) => {
-        setTab('map')
-        if (
-          !m.getLayer('buses-hit') ||
-          !m.queryRenderedFeatures(e.point, { layers: ['buses-hit'] }).length
-        ) {
-          busPopup?.remove()
-          busPopup = null
-          setSelectedBus(null)
-        }
+      const interactiveLayers = ['routes', 'stops-hit', 'buses-hit']
+      m.on('mousemove', (e) => {
+        const layers = interactiveLayers.filter((id) => m.getLayer(id))
+        const hitBalloon =
+          (bus3DRef.current?.hitTestBalloon(e.point.x, e.point.y).length ?? 0) >
+          0
+        const hitLayer =
+          layers.length > 0 &&
+          m.queryRenderedFeatures(e.point, { layers }).length > 0
+        m.getCanvas().style.cursor = hitBalloon || hitLayer ? 'pointer' : ''
       })
-      for (const layer of ['routes', 'stops-hit', 'buses-hit']) {
-        m.on(
-          'mouseenter',
-          layer,
-          () => (m.getCanvas().style.cursor = 'pointer'),
-        )
-        m.on('mouseleave', layer, () => (m.getCanvas().style.cursor = ''))
-      }
       const canvas = m.getCanvas()
       /** Lets the browser restore a dropped WebGL context and warns the user. */
       const onContextLost = (e: Event) => {
@@ -2277,11 +2200,6 @@ export function RouteMap({
       'icon-opacity',
       fadeInOut(ARROW_ZOOM, VEHICLE_3D_ZOOM, dim),
     )
-    m.setPaintProperty(
-      'bus-vehicle-label',
-      'icon-opacity',
-      fadeIn(VEHICLE_3D_ZOOM, dim),
-    )
     // Keep non-selected buses in deterministic body-number order under the selected one.
     const sortKey: ExpressionSpecification = selectedBus
       ? ['case', on, SELECTED_SORT_KEY, ['get', 'sortKey']]
@@ -2290,7 +2208,6 @@ export function RouteMap({
     m.setLayoutProperty('buses-hit', 'circle-sort-key', sortKey)
     m.setLayoutProperty('bus-heading', 'symbol-sort-key', sortKey)
     m.setLayoutProperty('bus-badge', 'symbol-sort-key', sortKey)
-    m.setLayoutProperty('bus-vehicle-label', 'symbol-sort-key', sortKey)
 
     const { bus, path } = focusRef.current
     if (!bus) return
