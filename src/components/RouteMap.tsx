@@ -17,6 +17,7 @@ import { isChristmasSeason } from '#/season'
 import { DiscussionEmbed } from 'disqus-react'
 import { BusInfo } from './BusInfo'
 import { ChristmasSnow } from './ChristmasSnow'
+import { CompassControl } from './CompassControl'
 
 type Route = {
   route_code: string
@@ -981,12 +982,10 @@ export function RouteMap({
         center: [106.8456, -6.2088],
         zoom: 11,
         attributionControl: false,
-        // Keep north up: there's no compass to reset rotation, and the
-        // heading arrows are placed for an unrotated map.
-        dragRotate: false,
+        // Allow 2D bearing rotation while keeping 3D pitch disabled.
         pitchWithRotate: false,
+        touchPitch: false,
       })
-      m.touchZoomRotate.disableRotation()
       // Draw the arrow and composite badge the first time a bus needs them.
       // A resolver, since a styleimagemissing listener can't supply the image
       // for the request that fired it (maplibre then warns it's missing).
@@ -1930,7 +1929,13 @@ export function RouteMap({
       : 600
     if (path.length > 1) {
       const b = pathBounds(path)
-      if (b) m.fitBounds(b, { padding, duration, maxZoom: 16 })
+      if (b)
+        m.fitBounds(b, {
+          padding,
+          duration,
+          maxZoom: 16,
+          bearing: m.getBearing(),
+        })
     } else if (
       Number.isFinite(bus.longitude) &&
       Number.isFinite(bus.latitude)
@@ -1967,7 +1972,11 @@ export function RouteMap({
         const b = boundsAround(d.routes, 5)
         if (m && b) {
           m.setMaxBounds(b)
-          m.fitBounds(b, { padding: 0, duration: 600 })
+          m.fitBounds(b, {
+            padding: 0,
+            duration: 600,
+            bearing: m.getBearing(),
+          })
         }
         setCount(d.routes.length)
         setRouteCodes(new Set(d.routes.map((r) => r.route_code)))
@@ -2018,6 +2027,7 @@ export function RouteMap({
       duration: matchMedia('(prefers-reduced-motion: reduce)').matches
         ? 0
         : 600,
+      bearing: m.getBearing(),
     })
   }
 
@@ -2759,6 +2769,9 @@ export function RouteMap({
           </div>
         </div>
       )}
+
+      {/* Compass button resets map bearing to North. */}
+      <CompassControl mapRef={map} ready={ready} />
 
       {/* Snackbar: centred above the locate button on phones, left of the
           bottom-right buttons from md up so it never covers them. */}
