@@ -16,9 +16,13 @@ import { API } from '#/api'
 import { isChristmasSeason } from '#/season'
 import { DiscussionEmbed } from 'disqus-react'
 import { BusInfo } from './BusInfo'
+import { VEHICLE_3D_ZOOM, createBus3DLayer } from './Bus3DLayer'
+import type { Bus3DLayerHandle } from './Bus3DLayer'
 import { ChristmasSnow } from './ChristmasSnow'
 import { CompassControl } from './CompassControl'
 import { FullscreenControl } from './FullscreenControl'
+import { classifyVehicle } from './vehicleMeshes'
+import type { VehicleKind } from './vehicleMeshes'
 import {
   SIDEBAR_DEFAULT,
   SIDEBAR_MAX,
@@ -299,6 +303,27 @@ function fadeIn(
   return ['interpolate', ['linear'], ['zoom'], from, 0, to, full]
 }
 
+/** Opacity fading in over `[inFrom, inTo]` and back out over `[outFrom, outTo]`. */
+function fadeInOut(
+  [inFrom, inTo]: Array<number>,
+  [outFrom, outTo]: Array<number>,
+  full: number | ExpressionSpecification = 1,
+): ExpressionSpecification {
+  return [
+    'interpolate',
+    ['linear'],
+    ['zoom'],
+    inFrom,
+    0,
+    inTo,
+    full,
+    outFrom,
+    full,
+    outTo,
+    0,
+  ]
+}
+
 /**
  * Deterministic z-order key in [0, 1_000_000) from a bus body number so
  * nearby buses keep a fixed stacking order across position updates.
@@ -342,6 +367,7 @@ type BusProperties = {
   label: string
   textSize: number
   radius: number
+  kind: VehicleKind
 }
 
 type BusFeature = Feature<Point, BusProperties>
@@ -360,6 +386,7 @@ function busFeature(b: Bus): BusFeature {
       bearing: Number.isFinite(b.bearing) ? b.bearing : 0,
       sortKey: busSortKey(b.bus_body_no),
       ...markerSize(b.route_code),
+      kind: classifyVehicle(b.type, b.route_code),
     },
     geometry: {
       type: 'Point',
@@ -668,6 +695,58 @@ function busBadge(label: string, color: string, textColor: string) {
   return ctx.getImageData(0, 0, c.width, c.height)
 }
 
+/**
+ * Compact rounded route pill drawn at 2x to float above 3D vehicles without
+ * covering the vehicle body.
+ */
+function busPill(label: string, color: string, textColor: string) {
+  const scale = 2
+  const font =
+    '700 10px "Plus Jakarta Sans", "Noto Sans", system-ui, sans-serif'
+  const height = 18
+  const border = 1.5
+  const padX = 6
+  const shadowPad = 4
+  const measure = document.createElement('canvas').getContext('2d')!
+  measure.font = font
+  const textW = Math.ceil(measure.measureText(label).width)
+  const pillW = Math.max(24, textW + padX * 2)
+  const totalW = pillW + shadowPad * 2 + 2
+  const totalH = height + shadowPad * 2 + 2
+  const c = document.createElement('canvas')
+  c.width = totalW * scale
+  c.height = totalH * scale
+  const ctx = c.getContext('2d')!
+  ctx.scale(scale, scale)
+
+  const x = (totalW - pillW) / 2
+  const y = (totalH - height) / 2
+  const r = height / 2
+
+  ctx.save()
+  ctx.shadowColor = 'rgba(15, 23, 42, 0.24)'
+  ctx.shadowBlur = 4
+  ctx.shadowOffsetY = 1
+  ctx.beginPath()
+  ctx.roundRect(x, y, pillW, height, r)
+  ctx.fillStyle = color
+  ctx.fill()
+  ctx.restore()
+
+  ctx.beginPath()
+  ctx.roundRect(x, y, pillW, height, r)
+  ctx.lineWidth = border
+  ctx.strokeStyle = '#ffffff'
+  ctx.stroke()
+
+  ctx.font = font
+  ctx.fillStyle = textColor
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(label, totalW / 2, totalH / 2 + 0.5)
+  return ctx.getImageData(0, 0, c.width, c.height)
+}
+
 /** Small decorative pine tree icon shown during the Christmas season. */
 function FestivePineIcon({ className = 'h-5 w-5' }: { className?: string }) {
   return (
@@ -744,6 +823,7 @@ export function RouteMap({
   const busFeatures = useRef(
     new Map<string, { feature: BusFeature; bus: Bus }>(),
   )
+  const bus3DRef = useRef<Bus3DLayerHandle | null>(null)
   const [busCounts, setBusCounts] = useState<{
     perRoute: Map<string, number>
     shown: number
@@ -1136,6 +1216,13 @@ export function RouteMap({
           if (parts.length !== 4) return
           const [, label, color, textColor] = parts
           m.addImage(id, busBadge(label, color, textColor), { pixelRatio: 2 })
+          return
+        }
+        if (id.startsWith('pill|')) {
+          const parts = id.split('|')
+          if (parts.length !== 4) return
+          const [, label, color, textColor] = parts
+          m.addImage(id, busPill(label, color, textColor), { pixelRatio: 2 })
         }
       })
       m.on('load', () => {
@@ -1395,6 +1482,7 @@ export function RouteMap({
           paint: {
             'circle-color': ['get', 'color'],
             'circle-blur': PING_BLUR,
+            'circle-pitch-alignment': 'map',
           },
         })
         m.addSource('buses', {
@@ -1439,12 +1527,28 @@ export function RouteMap({
             'circle-stroke-color': '#ffffff',
           },
         })
+        const bus3D = createBus3DLayer(
+          {
+            forEachVehicle: (visit) => {
+              for (const entry of busFeatures.current.values()) {
+                const p = entry.feature.properties
+                const c = entry.feature.geometry.coordinates
+                visit(p.no, c[0], c[1], p.bearing, p.color, p.kind)
+              }
+            },
+          },
+          { dimOpacity: 0.25 },
+        )
+        bus3D.setSelected(selectedBusRef.current)
+        bus3DRef.current = bus3D
+        m.addLayer(bus3D.layer)
         // Drawn under bus-badge so a rear bus's arrow never covers a front label.
         m.addLayer({
           id: 'bus-heading',
           type: 'symbol',
           source: 'buses',
           minzoom: ARROW_ZOOM[0],
+          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
           layout: {
             'icon-image': ['concat', 'arrow-', ['get', 'color']],
             'icon-rotate': ['get', 'bearing'],
@@ -1468,7 +1572,7 @@ export function RouteMap({
             'symbol-sort-key': ['get', 'sortKey'],
           },
           paint: {
-            'icon-opacity': fadeIn(ARROW_ZOOM),
+            'icon-opacity': fadeInOut(ARROW_ZOOM, VEHICLE_3D_ZOOM),
           },
         })
         // Atomic composite badge so an overlapping bus occludes the one behind.
@@ -1477,6 +1581,7 @@ export function RouteMap({
           type: 'symbol',
           source: 'buses',
           minzoom: LABEL_FADE[0],
+          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
           layout: {
             'icon-image': [
               'concat',
@@ -1502,7 +1607,44 @@ export function RouteMap({
             'symbol-sort-key': ['get', 'sortKey'],
           },
           paint: {
-            'icon-opacity': fadeIn(LABEL_FADE),
+            'icon-opacity': fadeInOut(LABEL_FADE, VEHICLE_3D_ZOOM),
+          },
+        })
+        // Compact floating route pill shown above 3D vehicles once badges fade out.
+        m.addLayer({
+          id: 'bus-vehicle-label',
+          type: 'symbol',
+          source: 'buses',
+          minzoom: VEHICLE_3D_ZOOM[0],
+          layout: {
+            'icon-image': [
+              'concat',
+              'pill|',
+              ['get', 'label'],
+              '|',
+              ['get', 'color'],
+              '|',
+              ['get', 'textColor'],
+            ],
+            'icon-offset': [
+              'interpolate',
+              ['linear'],
+              ['zoom'],
+              VEHICLE_3D_ZOOM[0],
+              ['literal', [0, -18]],
+              17.5,
+              ['literal', [0, -28]],
+              19,
+              ['literal', [0, -36]],
+            ],
+            'icon-pitch-alignment': 'viewport',
+            'icon-allow-overlap': true,
+            'icon-ignore-placement': true,
+            'symbol-z-order': 'source',
+            'symbol-sort-key': ['get', 'sortKey'],
+          },
+          paint: {
+            'icon-opacity': fadeIn(VEHICLE_3D_ZOOM),
           },
         })
         // Zoomed out a bus is a dot of a few pixels; this invisible circle
@@ -1514,7 +1656,20 @@ export function RouteMap({
           layout: {
             'circle-sort-key': ['get', 'sortKey'],
           },
-          paint: { 'circle-radius': 12, 'circle-opacity': 0 },
+          paint: {
+            'circle-radius': [
+              'interpolate',
+              ['linear'],
+              ['zoom'],
+              16,
+              12,
+              18,
+              20,
+              19,
+              26,
+            ],
+            'circle-opacity': 0,
+          },
         })
         // The city names sit where every route meets, so they go back on
         // top of the buses.
@@ -1669,6 +1824,7 @@ export function RouteMap({
       cancelled = true
       cancelAnimationFrame(frame.current)
       cleanupCanvas?.()
+      bus3DRef.current = null
       map.current?.remove()
       map.current = null
     }
@@ -1907,6 +2063,16 @@ export function RouteMap({
             { key: 'radius', value: size.radius },
           )
         }
+        if (
+          prevBus.type !== bus.type ||
+          prevBus.route_code !== bus.route_code
+        ) {
+          const kind = classifyVehicle(bus.type, bus.route_code)
+          if (existing.feature.properties.kind !== kind) {
+            existing.feature.properties.kind = kind
+            propDiffs.push({ key: 'kind', value: kind })
+          }
+        }
         if (prevBus.trip_headsign !== bus.trip_headsign) {
           existing.feature.properties.headsign = bus.trip_headsign
           propDiffs.push({ key: 'headsign', value: bus.trip_headsign })
@@ -1960,6 +2126,7 @@ export function RouteMap({
         ...(remove.length ? { remove } : {}),
         ...(update.length ? { update } : {}),
       })
+      bus3DRef.current?.repaint()
     }
 
     for (const [no, t0] of pings.current)
@@ -2027,6 +2194,7 @@ export function RouteMap({
         void mm?.getSource<GeoJSONSource>('buses')?.updateData({
           update: frameUpdates,
         })
+        bus3DRef.current?.repaint()
       }
       if (mm && rings.features.length) {
         const ringUpdates: Array<GeoJSONFeatureDiff> = []
@@ -2097,9 +2265,23 @@ export function RouteMap({
       selectedBus ? DIM_BUS_OPACITY : 1,
     )
     m.setFilter('bus-ping', selectedBus ? on : null)
+    bus3DRef.current?.setSelected(selectedBus)
     m.setPaintProperty('buses', 'circle-stroke-opacity', dim)
-    m.setPaintProperty('bus-badge', 'icon-opacity', fadeIn(LABEL_FADE, dim))
-    m.setPaintProperty('bus-heading', 'icon-opacity', fadeIn(ARROW_ZOOM, dim))
+    m.setPaintProperty(
+      'bus-badge',
+      'icon-opacity',
+      fadeInOut(LABEL_FADE, VEHICLE_3D_ZOOM, dim),
+    )
+    m.setPaintProperty(
+      'bus-heading',
+      'icon-opacity',
+      fadeInOut(ARROW_ZOOM, VEHICLE_3D_ZOOM, dim),
+    )
+    m.setPaintProperty(
+      'bus-vehicle-label',
+      'icon-opacity',
+      fadeIn(VEHICLE_3D_ZOOM, dim),
+    )
     // Keep non-selected buses in deterministic body-number order under the selected one.
     const sortKey: ExpressionSpecification = selectedBus
       ? ['case', on, SELECTED_SORT_KEY, ['get', 'sortKey']]
@@ -2108,6 +2290,7 @@ export function RouteMap({
     m.setLayoutProperty('buses-hit', 'circle-sort-key', sortKey)
     m.setLayoutProperty('bus-heading', 'symbol-sort-key', sortKey)
     m.setLayoutProperty('bus-badge', 'symbol-sort-key', sortKey)
+    m.setLayoutProperty('bus-vehicle-label', 'symbol-sort-key', sortKey)
 
     const { bus, path } = focusRef.current
     if (!bus) return
