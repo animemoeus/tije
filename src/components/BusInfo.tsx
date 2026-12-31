@@ -31,6 +31,9 @@ function formatAge(s: number) {
   return `${Math.round(s / 60)} menit lalu`
 }
 
+/** Camera orientation mode active while following a bus. */
+export type FollowCameraMode = 'free' | 'chase' | 'driver'
+
 /**
  * Card with the latest details of one bus, kept current by the API's event
  * stream while it stays open. Closes with the × button or Esc.
@@ -40,11 +43,17 @@ export function BusInfo({
   onClose,
   following = false,
   onToggleFollow,
+  cameraMode = 'chase',
+  onToggleChase,
+  onToggleDriver,
 }: {
   busNo: string
   onClose: () => void
   following?: boolean
   onToggleFollow?: () => void
+  cameraMode?: FollowCameraMode
+  onToggleChase?: () => void
+  onToggleDriver?: () => void
 }) {
   const titleId = useId()
   const [bus, setBus] = useState<BusDetail | null>(null)
@@ -269,13 +278,15 @@ export function BusInfo({
               </ol>
             )}
             {onToggleFollow && (
-              <div className={hasStops ? 'mt-4' : 'mt-1'}>
+              <div
+                className={`flex flex-wrap items-center gap-2 ${hasStops ? 'mt-4' : 'mt-1'}`}
+              >
                 <button
                   type="button"
                   data-keep-bus-info=""
                   aria-pressed={following}
                   onClick={onToggleFollow}
-                  className={`inline-flex h-10 min-h-10 cursor-pointer items-center gap-2 rounded-full px-4 text-sm font-semibold transition-colors duration-150 ${
+                  className={`inline-flex h-11 cursor-pointer items-center gap-2 rounded-full px-4 text-sm font-semibold transition-colors duration-150 md:h-10 ${
                     following
                       ? 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]'
                       : 'bg-[var(--field)] text-[var(--ink)] hover:brightness-95'
@@ -301,6 +312,77 @@ export function BusInfo({
                   </svg>
                   {following ? 'Mengikuti bus' : 'Ikuti bus'}
                 </button>
+                {following && onToggleChase && (
+                  <button
+                    type="button"
+                    data-keep-bus-info=""
+                    aria-pressed={cameraMode === 'chase'}
+                    title={
+                      cameraMode === 'chase'
+                        ? 'Matikan arah kamera ke depan'
+                        : 'Aktifkan arah kamera ke depan'
+                    }
+                    onClick={onToggleChase}
+                    className={`fade-in inline-flex h-11 cursor-pointer items-center gap-2 rounded-full px-4 text-sm font-semibold transition-colors duration-150 md:h-10 ${
+                      cameraMode === 'chase'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]'
+                        : 'bg-[var(--field)] text-[var(--ink)] hover:brightness-95'
+                    } ${focus}`}
+                  >
+                    <svg
+                      aria-hidden="true"
+                      viewBox="0 0 24 24"
+                      className="h-4 w-4"
+                      fill={cameraMode === 'chase' ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      strokeWidth={2}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M12 3 19 20l-7-3.5L5 20 12 3Z" />
+                    </svg>
+                    Arah ke depan
+                  </button>
+                )}
+                {following && onToggleDriver && (
+                  <button
+                    type="button"
+                    data-keep-bus-info=""
+                    aria-pressed={cameraMode === 'driver'}
+                    title={
+                      cameraMode === 'driver'
+                        ? 'Matikan perspektif supir'
+                        : 'Aktifkan perspektif supir'
+                    }
+                    onClick={onToggleDriver}
+                    className={`fade-in inline-flex h-11 cursor-pointer items-center gap-2 rounded-full px-4 text-sm font-semibold transition-colors duration-150 md:h-10 ${
+                      cameraMode === 'driver'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]'
+                        : 'bg-[var(--field)] text-[var(--ink)] hover:brightness-95'
+                    } ${focus}`}
+                  >
+                    <svg
+                      aria-hidden="true"
+                      viewBox="0 0 24 24"
+                      className="h-4 w-4"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth={2}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <circle cx="12" cy="12" r="9" />
+                      <circle
+                        cx="12"
+                        cy="12"
+                        r="2.2"
+                        fill={cameraMode === 'driver' ? 'currentColor' : 'none'}
+                      />
+                      <path d="M3.5 11h6.3m4.4 0h6.3M12 14.2V21" />
+                    </svg>
+                    Kamera supir
+                  </button>
+                )}
               </div>
             )}
             <p

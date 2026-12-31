@@ -22,9 +22,11 @@ function normalizeBearing(deg: number): number {
 export function CompassControl({
   mapRef,
   ready,
+  onResetNorth,
 }: {
   mapRef: RefObject<MlMap | null>
   ready: boolean
+  onResetNorth?: () => boolean | void
 }) {
   const [bearing, setBearing] = useState(0)
   const [pitch, setPitch] = useState(0)
@@ -61,6 +63,7 @@ export function CompassControl({
 
   /** Rotates the map back to North, skipping animation for reduced motion. */
   const resetNorth = () => {
+    if (onResetNorth?.() === true) return
     const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
       ? 0
       : 350
@@ -92,7 +95,7 @@ export function CompassControl({
         style={{
           transform:
             pitch > 0
-              ? `perspective(80px) rotateX(${pitch * 0.75}deg) rotate(${-bearing}deg)`
+              ? `perspective(80px) rotateX(${Math.min(pitch * 0.75, 60)}deg) rotate(${-bearing}deg)`
               : `rotate(${-bearing}deg)`,
         }}
       >
