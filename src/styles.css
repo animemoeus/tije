@@ -6,7 +6,7 @@
   --font-sans: 'Plus Jakarta Sans', ui-sans-serif, system-ui, sans-serif;
 }
 
-/* Light only: the positron basemap has no dark style. */
+/* Light palette is the default; dark overrides live under [data-theme='dark']. */
 :root {
   color-scheme: light;
   --ground: #f1f3f4;
@@ -23,6 +23,21 @@
   --shadow: 0 1px 3px rgb(60 64 67 / 0.3), 0 4px 8px 3px rgb(60 64 67 / 0.15);
 }
 
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --ground: #0f141b;
+  --surface: #18202b;
+  --field: #232d3b;
+  --line: #2f3b4c;
+  --ink: #f1f5f9;
+  --ink-soft: #9aa7b8;
+  --accent: #60a5fa;
+  --accent-ink: #071426;
+  --accent-soft: #1d3557;
+  --accent-on-soft: #dbeafe;
+  --shadow: 0 2px 6px rgb(0 0 0 / 0.45), 0 6px 16px rgb(0 0 0 / 0.35);
+}
+
 :root[data-season='christmas'] {
   --ground: #f6f3ee;
   --surface: #fffdfa;
@@ -37,6 +52,22 @@
   --festive-red: #b91c1c;
   --festive-gold: #b7791f;
   --shadow: 0 1px 3px rgb(42 35 28 / 0.22), 0 4px 10px 3px rgb(42 35 28 / 0.11);
+}
+
+:root[data-theme='dark'][data-season='christmas'] {
+  --ground: #111815;
+  --surface: #17201c;
+  --field: #212e28;
+  --line: #2e3f37;
+  --ink: #edf3ef;
+  --ink-soft: #9ab0a2;
+  --accent: #4ade80;
+  --accent-ink: #052e16;
+  --accent-soft: #143524;
+  --accent-on-soft: #dcfce7;
+  --festive-red: #f87171;
+  --festive-gold: #fbbf24;
+  --shadow: 0 2px 6px rgb(0 0 0 / 0.48), 0 6px 16px rgb(0 0 0 / 0.38);
 }
 
 .christmas-only {
@@ -93,8 +124,8 @@
   }
 }
 
-/* MapLibre popups follow the theme tokens. */
-.maplibregl-popup-content {
+/* MapLibre popups follow the theme tokens. Extra specificity beats maplibre-gl.css loaded later. */
+.maplibregl-popup .maplibregl-popup-content {
   padding: 12px 14px;
   border-radius: 16px;
   background: var(--surface);
@@ -103,7 +134,8 @@
   font: 500 15px/1.4 var(--font-sans);
 }
 
-:root[data-season='christmas'] .maplibregl-popup-content {
+:root[data-season='christmas'] .maplibregl-popup .maplibregl-popup-content,
+:root[data-theme='dark'] .maplibregl-popup .maplibregl-popup-content {
   border: 1px solid var(--line);
 }
 
@@ -138,14 +170,39 @@
 }
 
 .stop-routes li {
-  min-width: 2rem;
-  padding: 2px 8px;
+  display: flex;
+}
+
+.stop-route-chip {
+  min-width: 2.25rem;
+  min-height: 28px;
+  padding: 2px 9px;
+  border: 0;
   border-radius: 6px;
+  font-family: inherit;
   font-size: 13px;
   font-weight: 700;
   line-height: 1.5;
   text-align: center;
   font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: filter 120ms ease;
+}
+
+.stop-route-chip:hover {
+  filter: brightness(1.08);
+}
+
+.stop-route-chip:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.stop-meta {
+  margin-top: 2px;
+  color: var(--ink-soft);
+  font-size: 13px;
+  font-weight: 500;
 }
 
 /* Picker popup when multiple stacked buses are tapped at the same spot. */

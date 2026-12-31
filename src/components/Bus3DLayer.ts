@@ -19,6 +19,7 @@ export type Bus3DSource = {
       textColor: string,
       label: string,
       kind: VehicleKind,
+      pingProgress: number,
     ) => void,
   ) => void
 }
@@ -27,6 +28,7 @@ export type Bus3DSource = {
 export type Bus3DLayerHandle = {
   layer: CustomLayerInterface
   setSelected: (busNo: string | null) => void
+  setDarkMode: (dark: boolean) => void
   repaint: () => void
   hitTestBalloon: (screenX: number, screenY: number) => Array<string>
 }
@@ -47,11 +49,11 @@ const DEG_TO_RAD = Math.PI / 180
 const BOUNDS_PAD_DEG = 0.002
 const M_PER_PX_Z0 = 78271.517
 
-// Stride constants: vertex has 10 floats, body 9, shadow 11, tether string 12.
+// Stride constants: vertex has 10 floats, body 9, shadow 12, tether string 12.
 const VERTEX_STRIDE_BYTES = 10 * 4
 const BODY_INSTANCE_FLOATS = 9
 const BODY_INSTANCE_BYTES = BODY_INSTANCE_FLOATS * 4
-const SHADOW_INSTANCE_FLOATS = 11
+const SHADOW_INSTANCE_FLOATS = 12
 const SHADOW_INSTANCE_BYTES = SHADOW_INSTANCE_FLOATS * 4
 const STRING_INSTANCE_FLOATS = 12
 const STRING_INSTANCE_BYTES = STRING_INSTANCE_FLOATS * 4
@@ -156,6 +158,7 @@ precision highp float;
 
 uniform vec3 u_cameraPos;
 uniform vec3 u_sunDir;
+uniform float u_dark;
 
 in vec3 v_worldPos;
 in vec3 v_normal;
@@ -174,32 +177,38 @@ void main() {
   vec3 lit;
 
   if (v_mat < -1.5) {
-    // Emissive lights and LED destination sign stay bright regardless of sun angle.
-    lit = clamp(v_color * 1.06, 0.0, 1.0);
+    // Emissive lights and LED destination sign glow stronger in dark mode.
+    float boost = mix(1.06, 1.25, u_dark);
+    lit = clamp(v_color * boost, 0.0, 1.0);
   } else if (v_mat < -0.5) {
     // Glossy tinted glass with sky reflection gradient, Fresnel lift, and crisp sun specular.
     vec3 halfVec = normalize(u_sunDir + viewDir);
     vec3 refl = reflect(-viewDir, n);
     float skyFactor = smoothstep(-0.2, 0.8, refl.z);
-    vec3 skyTint = mix(vec3(0.28, 0.34, 0.42), vec3(0.76, 0.87, 0.99), skyFactor);
+    vec3 daySky = mix(vec3(0.28, 0.34, 0.42), vec3(0.76, 0.87, 0.99), skyFactor);
+    vec3 nightSky = mix(vec3(0.08, 0.11, 0.16), vec3(0.22, 0.31, 0.46), skyFactor);
+    vec3 skyTint = mix(daySky, nightSky, u_dark);
     vec3 base = mix(vec3(0.08, 0.13, 0.2), v_color, 0.35);
     float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0);
     float spec = pow(max(dot(n, halfVec), 0.0), 48.0);
     float ao = mix(0.84, 1.0, smoothstep(0.0, 1.1, v_localZ));
-    lit = (mix(base, skyTint, 0.26 + 0.42 * fresnel) + vec3(1.0, 0.97, 0.92) * (spec * 0.72)) * ao;
+    float specWeight = mix(0.72, 0.5, u_dark);
+    lit = (mix(base, skyTint, 0.26 + 0.42 * fresnel) + vec3(1.0, 0.97, 0.92) * (spec * specWeight)) * ao;
   } else {
     // Matte-lacquered diffuse body and trim with hemisphere ambient and ground-proximity AO.
     vec3 base = mix(v_color, v_routeColor, clamp(v_mat, 0.0, 1.0));
     float rawNdotL = dot(n, u_sunDir);
     float diffuse = max(rawNdotL, 0.0);
     float wrap = rawNdotL * 0.5 + 0.5;
-    vec3 hemi = mix(vec3(0.68, 0.66, 0.63), vec3(0.84, 0.9, 0.98), n.z * 0.5 + 0.5);
-    vec3 sunColor = vec3(1.0, 0.97, 0.91);
+    vec3 dayHemi = mix(vec3(0.68, 0.66, 0.63), vec3(0.84, 0.9, 0.98), n.z * 0.5 + 0.5);
+    vec3 nightHemi = mix(vec3(0.26, 0.3, 0.38), vec3(0.46, 0.54, 0.68), n.z * 0.5 + 0.5);
+    vec3 hemi = mix(dayHemi, nightHemi, u_dark);
+    vec3 sunColor = mix(vec3(1.0, 0.97, 0.91), vec3(0.78, 0.86, 1.0), u_dark);
     vec3 halfVec = normalize(u_sunDir + viewDir);
-    float spec = pow(max(dot(n, halfVec), 0.0), 22.0) * 0.13;
+    float spec = pow(max(dot(n, halfVec), 0.0), 22.0) * mix(0.13, 0.16, u_dark);
     float ao = mix(0.72, 1.0, smoothstep(0.0, 0.95, v_localZ));
-    float rim = pow(1.0 - max(dot(n, viewDir), 0.0), 2.5) * v_selected * 0.2;
-    vec3 shade = hemi * (0.48 + 0.16 * wrap) + sunColor * (diffuse * 0.58);
+    float rim = pow(1.0 - max(dot(n, viewDir), 0.0), 2.5) * v_selected * mix(0.2, 0.34, u_dark);
+    vec3 shade = hemi * mix(0.48 + 0.16 * wrap, 0.72 + 0.18 * wrap, u_dark) + sunColor * (diffuse * mix(0.58, 0.42, u_dark));
     lit = (base * shade + sunColor * spec + mix(v_routeColor, vec3(1.0), 0.5) * rim) * ao;
   }
 
@@ -219,6 +228,7 @@ layout(location = 3) in vec2 i_halfSize;
 layout(location = 4) in float i_alpha;
 layout(location = 5) in vec3 i_color;
 layout(location = 6) in float i_selected;
+layout(location = 7) in float i_ping;
 
 uniform mat4 u_matrix;
 
@@ -227,6 +237,7 @@ out vec2 v_halfSize;
 out float v_alpha;
 out vec3 v_color;
 out float v_selected;
+out float v_ping;
 
 void main() {
   float scale = i_scaleRot.x;
@@ -234,8 +245,10 @@ void main() {
   float c = cos(rad);
   float s = sin(rad);
 
-  // Expand quad past the vehicle footprint so the soft penumbra and selection halo never clip.
-  float pad = i_selected > 0.5 ? 1.55 : 0.9;
+  // Expand quad past the vehicle footprint so shadows, halos, and ping pulses never clip.
+  float basePad = i_selected > 0.5 ? 1.55 : 0.9;
+  float pingPad = i_ping > 0.001 ? 1.0 + i_ping * 3.4 : 0.0;
+  float pad = max(basePad, pingPad);
   vec2 extent = i_halfSize + vec2(pad);
   vec2 localPos = a_quad * extent;
 
@@ -258,6 +271,7 @@ void main() {
   v_alpha = i_alpha;
   v_color = i_color;
   v_selected = i_selected;
+  v_ping = i_ping;
 }
 `
 
@@ -269,6 +283,7 @@ in vec2 v_halfSize;
 in float v_alpha;
 in vec3 v_color;
 in float v_selected;
+in float v_ping;
 
 out vec4 outColor;
 
@@ -295,6 +310,18 @@ void main() {
     // Composite halo under the darker contact shadow inside the footprint.
     float outA = a + haloAlpha * (1.0 - a);
     rgb = rgb + haloColor * haloAlpha * (1.0 - a);
+    a = outA;
+  }
+
+  if (v_ping > 0.001 && v_ping < 1.0) {
+    // Expanding ground-level ring drawn on GPS updates, composited under the shadow.
+    float ringDist = mix(0.1, 3.2, v_ping);
+    float ringWidth = mix(0.45, 0.85, v_ping);
+    float pulse = 1.0 - smoothstep(0.0, ringWidth, abs(d - ringDist));
+    float pingAlpha = pulse * (1.0 - v_ping) * 0.72;
+    vec3 pingColor = mix(v_color, vec3(1.0), 0.18);
+    float outA = a + pingAlpha * (1.0 - a);
+    rgb = rgb + pingColor * pingAlpha * (1.0 - a);
     a = outA;
   }
 
@@ -375,6 +402,8 @@ void main() {
 const STRING_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 
+uniform float u_dark;
+
 in float v_distPx;
 in float v_t;
 flat in float v_coreHalfPx;
@@ -391,8 +420,10 @@ void main() {
   float haloCov = 1.0 - smoothstep(v_haloHalfPx - aa, v_haloHalfPx + aa, d);
   float coreCov = 1.0 - smoothstep(v_coreHalfPx - aa, v_coreHalfPx + aa, d);
   float roofCap = smoothstep(0.0, 0.035, v_t);
-  vec3 haloColor = vec3(1.0);
-  vec3 coreColor = mix(vec3(0.22, 0.28, 0.36), vec3(0.14, 0.2, 0.3), v_selected);
+  vec3 haloColor = mix(vec3(1.0), vec3(0.08, 0.11, 0.16), u_dark);
+  vec3 dayCore = mix(vec3(0.22, 0.28, 0.36), vec3(0.14, 0.2, 0.3), v_selected);
+  vec3 nightCore = mix(vec3(0.82, 0.88, 0.96), vec3(1.0), v_selected);
+  vec3 coreColor = mix(dayCore, nightCore, u_dark);
   vec3 rgb = mix(haloColor, coreColor, coreCov);
   float baseAlpha = mix(0.65, 0.9, coreCov) * haloCov * roofCap;
   float finalAlpha = baseAlpha * v_alpha;
@@ -476,6 +507,7 @@ type SelectedVehicle = {
   oy: number
   oz: number
   roofZ: number
+  pingProgress: number
 }
 
 type BalloonTexture = {
@@ -533,6 +565,7 @@ type GlResources = {
   bodyMatrixLoc: WebGLUniformLocation | null
   bodyCameraPosLoc: WebGLUniformLocation | null
   bodySunDirLoc: WebGLUniformLocation | null
+  bodyDarkLoc: WebGLUniformLocation | null
   shadowProgram: WebGLProgram
   shadowMatrixLoc: WebGLUniformLocation | null
   shadowVao: WebGLVertexArrayObject
@@ -542,6 +575,7 @@ type GlResources = {
   stringMatrixLoc: WebGLUniformLocation | null
   stringViewportLoc: WebGLUniformLocation | null
   stringScaleLoc: WebGLUniformLocation | null
+  stringDarkLoc: WebGLUniformLocation | null
   stringVao: WebGLVertexArrayObject
   stringSegBuffer: WebGLBuffer
   stringVertexCount: number
@@ -760,7 +794,7 @@ function pushBodyInstance(
   buf.count += 1
 }
 
-/** Appends one ground contact shadow instance into the given growable buffer. */
+/** Appends one ground contact shadow and optional ping pulse into the buffer. */
 function pushShadowInstance(
   buf: InstanceBuffer,
   offsetX: number,
@@ -774,6 +808,7 @@ function pushShadowInstance(
   g: number,
   b: number,
   selected: number,
+  pingProgress: number,
 ): void {
   ensureInstanceCapacity(buf, buf.count + 1)
   const i = buf.count * SHADOW_INSTANCE_FLOATS
@@ -789,6 +824,7 @@ function pushShadowInstance(
   d[i + 8] = g
   d[i + 9] = b
   d[i + 10] = selected
+  d[i + 11] = pingProgress
   buf.count += 1
 }
 
@@ -923,6 +959,10 @@ function createShadowResources(gl: WebGL2RenderingContext): {
   gl.enableVertexAttribArray(6)
   gl.vertexAttribPointer(6, 1, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 40)
   gl.vertexAttribDivisor(6, 1)
+
+  gl.enableVertexAttribArray(7)
+  gl.vertexAttribPointer(7, 1, gl.FLOAT, false, SHADOW_INSTANCE_BYTES, 44)
+  gl.vertexAttribDivisor(7, 1)
 
   gl.bindVertexArray(null)
   gl.bindBuffer(gl.ARRAY_BUFFER, null)
@@ -1325,6 +1365,7 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
     bodyMatrixLoc: gl.getUniformLocation(bodyProgram, 'u_matrix'),
     bodyCameraPosLoc: gl.getUniformLocation(bodyProgram, 'u_cameraPos'),
     bodySunDirLoc: gl.getUniformLocation(bodyProgram, 'u_sunDir'),
+    bodyDarkLoc: gl.getUniformLocation(bodyProgram, 'u_dark'),
     shadowProgram,
     shadowMatrixLoc: gl.getUniformLocation(shadowProgram, 'u_matrix'),
     shadowVao: shadow.vao,
@@ -1334,6 +1375,7 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
     stringMatrixLoc: gl.getUniformLocation(stringProgram, 'u_matrix'),
     stringViewportLoc: gl.getUniformLocation(stringProgram, 'u_viewport'),
     stringScaleLoc: gl.getUniformLocation(stringProgram, 'u_stringScale'),
+    stringDarkLoc: gl.getUniformLocation(stringProgram, 'u_dark'),
     stringVao: stringRes.vao,
     stringSegBuffer: stringRes.segBuffer,
     stringVertexCount: stringRes.vertexCount,
@@ -1479,6 +1521,7 @@ export function createBus3DLayer(
 
   let map: MlMap | null = null
   let selectedId: string | null = null
+  let darkMode = false
   let resources: GlResources | null = null
   let initFailed = false
   let lastFrameMs = 0
@@ -1511,6 +1554,7 @@ export function createBus3DLayer(
     oy: 0,
     oz: 0,
     roofZ: 3.25,
+    pingProgress: 0,
   }
 
   let reducedMotion =
@@ -1535,6 +1579,13 @@ export function createBus3DLayer(
   function setSelected(busNo: string | null): void {
     if (selectedId === busNo) return
     selectedId = busNo
+    repaint()
+  }
+
+  /** Switches 3D vehicle lighting and tether string colors between light and dark palettes. */
+  function setDarkMode(dark: boolean): void {
+    if (darkMode === dark) return
+    darkMode = dark
     repaint()
   }
 
@@ -1772,7 +1823,17 @@ export function createBus3DLayer(
 
       const { meshes, shadowInstances } = resources
       source.forEachVehicle(
-        (busId, lng, lat, bearing, color, textColor, label, kind) => {
+        (
+          busId,
+          lng,
+          lat,
+          bearing,
+          color,
+          textColor,
+          label,
+          kind,
+          pingProgress,
+        ) => {
           if (lng < minLng || lng > maxLng || lat < minLat || lat > maxLat) {
             return
           }
@@ -1809,6 +1870,7 @@ export function createBus3DLayer(
             selectedScratch.oy = pose.oy
             selectedScratch.oz = pose.oz
             selectedScratch.roofZ = pose.roofZ
+            selectedScratch.pingProgress = pingProgress
             return
           }
 
@@ -1827,6 +1889,7 @@ export function createBus3DLayer(
             rgb[1],
             rgb[2],
             0,
+            hasSelection ? 0 : pingProgress,
           )
           pushBodyInstance(
             mesh.instances,
@@ -1879,6 +1942,7 @@ export function createBus3DLayer(
           selectedScratch.g,
           selectedScratch.b,
           1,
+          selectedScratch.pingProgress,
         )
         selectedInstanceData[0] = offsetX
         selectedInstanceData[1] = offsetY
@@ -1956,6 +2020,9 @@ export function createBus3DLayer(
           SUN_DIR[1],
           SUN_DIR[2],
         )
+      }
+      if (resources.bodyDarkLoc) {
+        gl.uniform1f(resources.bodyDarkLoc, darkMode ? 1 : 0)
       }
 
       const isFading = fadeOpacity < 0.999
@@ -2081,6 +2148,9 @@ export function createBus3DLayer(
         if (resources.stringScaleLoc) {
           gl.uniform1f(resources.stringScaleLoc, stringScale)
         }
+        if (resources.stringDarkLoc) {
+          gl.uniform1f(resources.stringDarkLoc, darkMode ? 1 : 0)
+        }
         gl.bindVertexArray(resources.stringVao)
 
         if (resources.stringInstances.count > 0) {
@@ -2182,5 +2252,5 @@ export function createBus3DLayer(
     },
   }
 
-  return { layer, setSelected, repaint, hitTestBalloon }
+  return { layer, setSelected, setDarkMode, repaint, hitTestBalloon }
 }
