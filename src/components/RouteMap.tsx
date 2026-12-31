@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import type {
   ExpressionSpecification,
@@ -18,6 +18,17 @@ import { DiscussionEmbed } from 'disqus-react'
 import { BusInfo } from './BusInfo'
 import { ChristmasSnow } from './ChristmasSnow'
 import { CompassControl } from './CompassControl'
+import { FullscreenControl } from './FullscreenControl'
+import {
+  SIDEBAR_DEFAULT,
+  SIDEBAR_MAX,
+  SidebarResizeHandle,
+  SidebarToggleButton,
+  clampSidebarWidth,
+  loadSidebarPrefs,
+  maxSidebarWidth,
+  saveSidebarPrefs,
+} from './SidebarControls'
 
 type Route = {
   route_code: string
@@ -766,6 +777,105 @@ export function RouteMap({
   useEffect(() => {
     setChristmas(isChristmasSeason())
   }, [])
+  const rootRef = useRef<HTMLDivElement>(null)
+  const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_DEFAULT)
+  const [sidebarHidden, setSidebarHidden] = useState(false)
+  const [sidebarResizing, setSidebarResizing] = useState(false)
+  const [sidebarReady, setSidebarReady] = useState(false)
+  const [maxWidth, setMaxWidth] = useState(SIDEBAR_MAX)
+  const [fullscreen, setFullscreen] = useState(false)
+  const autoHidSidebarRef = useRef(false)
+  const resizeRafRef = useRef(0)
+
+  useEffect(() => {
+    const prefs = loadSidebarPrefs(window.innerWidth)
+    setSidebarWidth(prefs.width)
+    setMaxWidth(maxSidebarWidth(window.innerWidth))
+    setSidebarHidden(prefs.hidden)
+    // Wait one painted frame before enabling width transitions so restoring
+    // saved preferences does not animate from the initial default width.
+    let innerRaf = 0
+    const outerRaf = requestAnimationFrame(() => {
+      innerRaf = requestAnimationFrame(() => setSidebarReady(true))
+    })
+
+    /** Keeps the sidebar width within viewport limits when the window resizes. */
+    const onResize = () => {
+      setMaxWidth(maxSidebarWidth(window.innerWidth))
+      setSidebarWidth((prev) => clampSidebarWidth(prev, window.innerWidth))
+    }
+    window.addEventListener('resize', onResize)
+    return () => {
+      cancelAnimationFrame(outerRaf)
+      cancelAnimationFrame(innerRaf)
+      window.removeEventListener('resize', onResize)
+    }
+  }, [])
+
+  /** Queues a single MapLibre resize call on the next animation frame. */
+  const scheduleMapResize = useCallback(() => {
+    if (resizeRafRef.current !== 0) cancelAnimationFrame(resizeRafRef.current)
+    resizeRafRef.current = requestAnimationFrame(() => {
+      resizeRafRef.current = 0
+      map.current?.resize()
+    })
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (resizeRafRef.current !== 0) {
+        cancelAnimationFrame(resizeRafRef.current)
+        resizeRafRef.current = 0
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!ready) return
+    scheduleMapResize()
+  }, [ready, sidebarWidth, sidebarHidden, fullscreen, scheduleMapResize])
+
+  /** Syncs fullscreen state and temporarily hides the open desktop sidebar without saving it. */
+  const handleFullscreenChange = (next: boolean) => {
+    setFullscreen(next)
+    if (next) {
+      if (wide && !sidebarHidden) {
+        autoHidSidebarRef.current = true
+        setSidebarHidden(true)
+      }
+      return
+    }
+    if (autoHidSidebarRef.current) {
+      autoHidSidebarRef.current = false
+      setSidebarHidden(false)
+    }
+  }
+
+  /** Toggles desktop sidebar visibility and persists the preference. */
+  const handleToggleSidebar = () => {
+    autoHidSidebarRef.current = false
+    const next = !sidebarHidden
+    setSidebarHidden(next)
+    saveSidebarPrefs({ width: sidebarWidth, hidden: next })
+  }
+
+  /** Updates desktop sidebar width during drag or keyboard adjustment. */
+  const handleWidthChange = (next: number) => {
+    setSidebarWidth(next)
+  }
+
+  /** Persists a committed desktop sidebar width to localStorage. */
+  const handleWidthCommit = (next: number) => {
+    saveSidebarPrefs({ width: next, hidden: sidebarHidden })
+  }
+
+  /** Resets desktop sidebar width to the default clamped to the viewport. */
+  const handleResetSidebar = () => {
+    const next = clampSidebarWidth(SIDEBAR_DEFAULT, window.innerWidth)
+    setSidebarWidth(next)
+    saveSidebarPrefs({ width: next, hidden: sidebarHidden })
+  }
+
   const sheetRef = useRef<HTMLElement>(null)
   const sheetBodyRef = useRef<HTMLDivElement>(null)
   const sheetDrag = useRef<{
@@ -2397,12 +2507,30 @@ export function RouteMap({
   )
 
   return (
-    <div className="relative h-full md:flex">
+    <div
+      ref={rootRef}
+      className={`h-full bg-[var(--ground)] md:flex ${fullscreen ? 'fixed inset-0 z-40' : 'relative'}`}
+    >
       {/* On phones the panel is a bottom sheet over a full-screen map that
           opens from the tab bar, one section per tab. */}
       <aside
+        id="desktop-sidebar"
         ref={sheetRef}
-        className={`absolute inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom))] z-10 flex max-h-[70dvh] flex-col overflow-clip rounded-t-[28px] bg-[var(--surface)] shadow-[0_-2px_12px_rgb(60_64_67/0.18)] md:static md:max-h-none md:w-96 md:shrink-0 md:rounded-none md:border-r md:border-[var(--line)] md:shadow-none max-md:transition-[translate,visibility] motion-reduce:transition-none ${
+        inert={wide && sidebarHidden ? true : undefined}
+        aria-hidden={(wide && sidebarHidden) || undefined}
+        style={wide ? { width: sidebarHidden ? 0 : sidebarWidth } : undefined}
+        onTransitionEnd={(e) => {
+          if (e.target === e.currentTarget && e.propertyName === 'width') {
+            map.current?.resize()
+          }
+        }}
+        className={`absolute inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom))] z-10 flex max-h-[70dvh] flex-col overflow-clip rounded-t-[28px] bg-[var(--surface)] shadow-[0_-2px_12px_rgb(60_64_67/0.18)] md:static md:max-h-none md:shrink-0 md:rounded-none md:border-[var(--line)] md:shadow-none max-md:transition-[translate,visibility] motion-reduce:transition-none ${
+          wide ? '' : 'md:w-96'
+        } ${wide && sidebarHidden ? 'md:border-r-0' : 'md:border-r'} ${
+          wide && !sidebarResizing && sidebarReady
+            ? 'md:transition-[width] md:duration-200 md:ease-out'
+            : ''
+        } ${
           // Slides down behind the tab bar, then hides so it can't take focus.
           tab === 'map'
             ? 'max-md:invisible max-md:translate-y-full max-md:duration-200 max-md:ease-in'
@@ -2427,6 +2555,7 @@ export function RouteMap({
 
         <div
           ref={sheetBodyRef}
+          style={wide ? { width: sidebarWidth } : undefined}
           className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto overscroll-contain px-5 pb-6 md:gap-7 md:p-6"
         >
           <header className="max-md:hidden">
@@ -2644,6 +2773,16 @@ export function RouteMap({
         </div>
       </aside>
 
+      <SidebarResizeHandle
+        width={sidebarWidth}
+        maxWidth={maxWidth}
+        hidden={sidebarHidden}
+        onWidthChange={handleWidthChange}
+        onWidthCommit={handleWidthCommit}
+        onDragStateChange={setSidebarResizing}
+        onReset={handleResetSidebar}
+      />
+
       {/* The fade sits here, not on the map container: maplibre adds its own
           classes there, and a changing className would wipe them. */}
       <div
@@ -2656,6 +2795,11 @@ export function RouteMap({
           className="h-full w-full"
           role="region"
           aria-label="Peta rute Transjakarta"
+        />
+        <SidebarToggleButton
+          hidden={sidebarHidden}
+          controlsId="desktop-sidebar"
+          onToggle={handleToggleSidebar}
         />
         {christmas && <ChristmasSnow />}
         {selectedBus && (
@@ -2852,6 +2996,13 @@ export function RouteMap({
           </div>
         </div>
       )}
+
+      {/* Desktop fullscreen toggle above the compass button. */}
+      <FullscreenControl
+        targetRef={rootRef}
+        active={fullscreen}
+        onActiveChange={handleFullscreenChange}
+      />
 
       {/* Compass button resets map bearing to North. */}
       <CompassControl mapRef={map} ready={ready} />

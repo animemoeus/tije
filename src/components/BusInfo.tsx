@@ -90,7 +90,12 @@ export function BusInfo({
     // through maplibre, which tells a click from a drag.
     const onClick = (e: MouseEvent) => {
       const t = e.target as Element
-      if (!card.current?.contains(t) && !t.closest('.maplibregl-map')) onClose()
+      if (
+        !card.current?.contains(t) &&
+        !t.closest('.maplibregl-map') &&
+        !t.closest('[data-keep-bus-info]')
+      )
+        onClose()
     }
     window.addEventListener('keydown', onKey)
     document.addEventListener('click', onClick)
