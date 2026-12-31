@@ -1,4 +1,6 @@
 import type { CustomLayerInterface, Map as MlMap } from 'maplibre-gl'
+import { BalloonPhysicsWorld, paintBalloonSprite } from './balloonPhysics'
+import type { BalloonCollisionBody, BalloonSprite } from './balloonPhysics'
 import { getVehicleMeshes } from './vehicleMeshes'
 import type { VehicleKind, VehicleMeshData } from './vehicleMeshes'
 
@@ -14,6 +16,8 @@ export type Bus3DSource = {
       lat: number,
       bearing: number,
       color: string,
+      textColor: string,
+      label: string,
       kind: VehicleKind,
     ) => void,
   ) => void
@@ -24,6 +28,7 @@ export type Bus3DLayerHandle = {
   layer: CustomLayerInterface
   setSelected: (busNo: string | null) => void
   repaint: () => void
+  hitTestBalloon: (screenX: number, screenY: number) => Array<string>
 }
 
 /** Optional configuration for {@link createBus3DLayer}. */
@@ -40,15 +45,37 @@ const EARTH_CIRCUMFERENCE = 2 * Math.PI * EARTH_RADIUS
 const MAX_MERCATOR_LAT = 85.05112877980659
 const DEG_TO_RAD = Math.PI / 180
 const BOUNDS_PAD_DEG = 0.002
+const M_PER_PX_Z0 = 78271.517
 
-// Stride constants: vertex has 10 floats, body instance has 9, shadow instance has 11.
+// Stride constants: vertex has 10 floats, body 9, shadow 11, tether string 12.
 const VERTEX_STRIDE_BYTES = 10 * 4
 const BODY_INSTANCE_FLOATS = 9
 const BODY_INSTANCE_BYTES = BODY_INSTANCE_FLOATS * 4
 const SHADOW_INSTANCE_FLOATS = 11
 const SHADOW_INSTANCE_BYTES = SHADOW_INSTANCE_FLOATS * 4
+const STRING_INSTANCE_FLOATS = 12
+const STRING_INSTANCE_BYTES = STRING_INSTANCE_FLOATS * 4
+const STRING_SEGMENTS = 10
 const INITIAL_INSTANCE_CAPACITY = 128
 const MAX_COLOR_CACHE = 256
+const MAX_BALLOON_TEXTURES = 160
+const BALLOON_HIT_PAD_PX = 4
+
+// Pre-zoom to full-3D balloon scale and minimum vertical screen rise (CSS px).
+const BALLOON_SCALE_KNOTS: Array<[number, number]> = [
+  [15.3, 0.62],
+  [16.5, 0.72],
+  [17.5, 0.84],
+  [18.5, 0.98],
+  [19.0, 1.04],
+]
+const MIN_RISE_PX_KNOTS: Array<[number, number]> = [
+  [15.3, 13],
+  [16.5, 15],
+  [17.5, 18],
+  [18.5, 20],
+  [19.0, 20],
+]
 
 const DEFAULT_COLOR: [number, number, number] = [0, 0.337, 0.651]
 const VEHICLE_KINDS: Array<VehicleKind> = ['brt', 'bus', 'mikrotrans']
@@ -276,6 +303,133 @@ void main() {
 }
 `
 
+const STRING_VERTEX_SHADER = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 a_seg; // (t, side, tOther)
+
+layout(location = 1) in vec3 i_p0;
+layout(location = 2) in vec3 i_p1;
+layout(location = 3) in vec3 i_p2;
+layout(location = 4) in float i_alpha;
+layout(location = 5) in float i_selected;
+layout(location = 6) in float i_liftPx;
+
+uniform mat4 u_matrix;
+uniform vec2 u_viewport;
+uniform float u_stringScale;
+
+out float v_side;
+out float v_alpha;
+out float v_selected;
+
+vec3 evalBezier(vec3 p0, vec3 p1, vec3 p2, float t) {
+  float inv = 1.0 - t;
+  return inv * inv * p0 + 2.0 * inv * t * p1 + t * t * p2;
+}
+
+vec4 projectLifted(vec3 worldPos, float t, float liftPx) {
+  vec4 clip = u_matrix * vec4(worldPos, 1.0);
+  // Lift smoothly from 0 at roof anchor (t=0) to liftPx at balloon knot (t=1).
+  clip.y += (liftPx * t) * (2.0 / u_viewport.y) * clip.w;
+  return clip;
+}
+
+void main() {
+  float t = a_seg.x;
+  float side = a_seg.y;
+  float tOther = a_seg.z;
+
+  vec3 curWorld = evalBezier(i_p0, i_p1, i_p2, t);
+  vec3 otherWorld = evalBezier(i_p0, i_p1, i_p2, tOther);
+
+  vec4 clipCur = projectLifted(curWorld, t, i_liftPx);
+  vec4 clipOther = projectLifted(otherWorld, tOther, i_liftPx);
+
+  vec2 ndcCur = clipCur.xy / max(clipCur.w, 0.0001);
+  vec2 ndcOther = clipOther.xy / max(clipOther.w, 0.0001);
+
+  vec2 screenCur = ndcCur * u_viewport * 0.5;
+  vec2 screenOther = ndcOther * u_viewport * 0.5;
+  vec2 dir = tOther > t ? (screenOther - screenCur) : (screenCur - screenOther);
+  float len = length(dir);
+  vec2 tangent = len > 0.0001 ? dir / len : vec2(0.0, 1.0);
+  vec2 normal = vec2(-tangent.y, tangent.x);
+
+  float halfWidthPx = mix(1.15, 1.45, i_selected) * u_stringScale;
+  vec2 offsetNdc = normal * side * halfWidthPx * (2.0 / u_viewport);
+
+  gl_Position = vec4(clipCur.xy + offsetNdc * clipCur.w, clipCur.z, clipCur.w);
+  v_side = side;
+  v_alpha = i_alpha;
+  v_selected = i_selected;
+}
+`
+
+const STRING_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+
+in float v_side;
+in float v_alpha;
+in float v_selected;
+
+out vec4 outColor;
+
+void main() {
+  float d = abs(v_side);
+  // Crisp dark slate core wrapped in a subtle white halo for contrast against roads and roofs.
+  float edge = 1.0 - smoothstep(0.76, 1.0, d);
+  float coreMask = 1.0 - smoothstep(0.32, 0.56, d);
+  vec3 haloColor = vec3(1.0);
+  vec3 coreColor = mix(vec3(0.2, 0.25, 0.33), vec3(0.12, 0.16, 0.24), v_selected);
+  vec3 rgb = mix(haloColor, coreColor, coreMask);
+  float baseAlpha = mix(0.72, 0.96, coreMask) * edge;
+  float finalAlpha = baseAlpha * v_alpha;
+  outColor = vec4(rgb * finalAlpha, finalAlpha);
+}
+`
+
+const BALLOON_VERTEX_SHADER = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 a_uv;
+
+uniform vec2 u_anchorNdc;
+uniform vec2 u_viewport;
+uniform vec2 u_sizePx;
+uniform float u_knotV;
+uniform float u_tilt;
+
+out vec2 v_uv;
+
+void main() {
+  float lx = (a_uv.x - 0.5) * u_sizePx.x;
+  float ly = (a_uv.y - u_knotV) * u_sizePx.y;
+  float c = cos(u_tilt);
+  float s = sin(u_tilt);
+  vec2 rot = vec2(lx * c - ly * s, lx * s + ly * c);
+  vec2 ndcOffset = vec2(rot.x * (2.0 / u_viewport.x), -rot.y * (2.0 / u_viewport.y));
+  gl_Position = vec4(u_anchorNdc + ndcOffset, 0.0, 1.0);
+  v_uv = a_uv;
+}
+`
+
+const BALLOON_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+
+uniform sampler2D u_tex;
+uniform float u_alpha;
+
+in vec2 v_uv;
+
+out vec4 outColor;
+
+void main() {
+  vec4 texel = texture(u_tex, v_uv);
+  outColor = texel * u_alpha;
+}
+`
+
 type InstanceBuffer = {
   data: Float32Array
   count: number
@@ -295,6 +449,7 @@ type MeshGpuState = {
 }
 
 type SelectedVehicle = {
+  id: string
   kind: VehicleKind
   mercX: number
   mercY: number
@@ -303,6 +458,62 @@ type SelectedVehicle = {
   r: number
   g: number
   b: number
+  color: string
+  textColor: string
+  label: string
+  ox: number
+  oy: number
+  oz: number
+  roofZ: number
+}
+
+type BalloonTexture = {
+  tex: WebGLTexture
+  widthCss: number
+  heightCss: number
+  knotYCss: number
+  bellyYCss: number
+  bellyRxCss: number
+  bellyRyCss: number
+}
+
+type BalloonDrawItem = {
+  id: string
+  label: string
+  color: string
+  textColor: string
+  anchorNdcX: number
+  anchorNdcY: number
+  anchorCssX: number
+  anchorCssY: number
+  ndcZ: number
+  tilt: number
+  squash: number
+  alpha: number
+  selected: number
+}
+
+type FrameVehicle = {
+  id: string
+  kind: VehicleKind
+  offsetX: number
+  offsetY: number
+  scale: number
+  roofZ: number
+  alpha: number
+  selected: number
+  color: string
+  textColor: string
+  label: string
+}
+
+type ScreenBalloonHit = {
+  id: string
+  cssX: number
+  cssY: number
+  rx: number
+  ry: number
+  tilt: number
 }
 
 type GlResources = {
@@ -316,6 +527,26 @@ type GlResources = {
   shadowVao: WebGLVertexArrayObject
   shadowQuadBuffer: WebGLBuffer
   shadowInstances: InstanceBuffer
+  stringProgram: WebGLProgram
+  stringMatrixLoc: WebGLUniformLocation | null
+  stringViewportLoc: WebGLUniformLocation | null
+  stringScaleLoc: WebGLUniformLocation | null
+  stringVao: WebGLVertexArrayObject
+  stringSegBuffer: WebGLBuffer
+  stringVertexCount: number
+  stringInstances: InstanceBuffer
+  stringSelectedInstances: InstanceBuffer
+  balloonProgram: WebGLProgram
+  balloonAnchorLoc: WebGLUniformLocation | null
+  balloonViewportLoc: WebGLUniformLocation | null
+  balloonSizeLoc: WebGLUniformLocation | null
+  balloonKnotVLoc: WebGLUniformLocation | null
+  balloonTiltLoc: WebGLUniformLocation | null
+  balloonTexLoc: WebGLUniformLocation | null
+  balloonAlphaLoc: WebGLUniformLocation | null
+  balloonVao: WebGLVertexArrayObject
+  balloonQuadBuffer: WebGLBuffer
+  balloonTextures: Map<string, BalloonTexture>
   meshes: Record<VehicleKind, MeshGpuState>
 }
 
@@ -698,7 +929,286 @@ function createShadowResources(gl: WebGL2RenderingContext): {
   }
 }
 
-/** Releases all WebGL2 programs, VAOs, and buffers owned by this layer. */
+/** Appends one quadratic Bezier tether string instance into the buffer. */
+function pushStringInstance(
+  buf: InstanceBuffer,
+  p0x: number,
+  p0y: number,
+  p0z: number,
+  p1x: number,
+  p1y: number,
+  p1z: number,
+  p2x: number,
+  p2y: number,
+  p2z: number,
+  alpha: number,
+  selected: number,
+  liftPx: number,
+): void {
+  ensureInstanceCapacity(buf, buf.count + 1)
+  const i = buf.count * STRING_INSTANCE_FLOATS
+  const d = buf.data
+  d[i] = p0x
+  d[i + 1] = p0y
+  d[i + 2] = p0z
+  d[i + 3] = p1x
+  d[i + 4] = p1y
+  d[i + 5] = p1z
+  d[i + 6] = p2x
+  d[i + 7] = p2y
+  d[i + 8] = p2z
+  d[i + 9] = alpha
+  d[i + 10] = selected
+  d[i + 11] = liftPx
+  buf.count += 1
+}
+
+/** Evaluates a piecewise linear curve defined by ascending [zoom, value] knots. */
+function evalKnots(zoom: number, knots: Array<[number, number]>): number {
+  const first = knots[0]
+  if (zoom <= first[0]) return first[1]
+  for (let i = 1; i < knots.length; i++) {
+    const prev = knots[i - 1]
+    const next = knots[i]
+    if (zoom <= next[0]) {
+      const t = (zoom - prev[0]) / (next[0] - prev[0])
+      return prev[1] + (next[1] - prev[1]) * t
+    }
+  }
+  return knots[knots.length - 1][1]
+}
+
+/** Projects a Relative-to-Center 3D point through a column-major 4x4 matrix. */
+function projectPoint(
+  m: Float64Array,
+  x: number,
+  y: number,
+  z: number,
+): { ndcX: number; ndcY: number; ndcZ: number; clipW: number } | null {
+  const clipX = m[0] * x + m[4] * y + m[8] * z + m[12]
+  const clipY = m[1] * x + m[5] * y + m[9] * z + m[13]
+  const clipZ = m[2] * x + m[6] * y + m[10] * z + m[14]
+  const clipW = m[3] * x + m[7] * y + m[11] * z + m[15]
+  if (clipW <= 0.0001) return null
+  return {
+    ndcX: clipX / clipW,
+    ndcY: clipY / clipW,
+    ndcZ: clipZ / clipW,
+    clipW,
+  }
+}
+
+/** Uploads a painted balloon sprite into a WebGL2 texture with bounded LRU-style eviction. */
+function getOrCreateBalloonTexture(
+  res: GlResources,
+  label: string,
+  color: string,
+  textColor: string,
+): BalloonTexture | null {
+  const key = `${label}|${color}|${textColor}`
+  const existing = res.balloonTextures.get(key)
+  if (existing) return existing
+
+  const { gl } = res
+  if (res.balloonTextures.size >= MAX_BALLOON_TEXTURES) {
+    const oldestKey = res.balloonTextures.keys().next().value
+    if (oldestKey !== undefined) {
+      const oldest = res.balloonTextures.get(oldestKey)
+      if (oldest) gl.deleteTexture(oldest.tex)
+      res.balloonTextures.delete(oldestKey)
+    }
+  }
+
+  const sprite: BalloonSprite = paintBalloonSprite(label, color, textColor)
+  const tex = gl.createTexture() as WebGLTexture | null
+  if (!tex) return null
+
+  gl.bindTexture(gl.TEXTURE_2D, tex)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(
+    gl.TEXTURE_2D,
+    gl.TEXTURE_MIN_FILTER,
+    gl.LINEAR_MIPMAP_LINEAR,
+  )
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
+  gl.texImage2D(
+    gl.TEXTURE_2D,
+    0,
+    gl.RGBA,
+    gl.RGBA,
+    gl.UNSIGNED_BYTE,
+    sprite.canvas,
+  )
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
+  // WebGL2 generates mipmaps on NPOT textures so pre-zoom downscaling stays sharp.
+  gl.generateMipmap(gl.TEXTURE_2D)
+  gl.bindTexture(gl.TEXTURE_2D, null)
+
+  const entry: BalloonTexture = {
+    tex,
+    widthCss: sprite.widthCss,
+    heightCss: sprite.heightCss,
+    knotYCss: sprite.knotYCss,
+    bellyYCss: sprite.bellyYCss,
+    bellyRxCss: sprite.bellyRxCss,
+    bellyRyCss: sprite.bellyRyCss,
+  }
+  res.balloonTextures.set(key, entry)
+  return entry
+}
+
+/** Creates the WebGL2 VAO and buffers for instanced quadratic Bezier tether strings. */
+function createStringResources(gl: WebGL2RenderingContext): {
+  vao: WebGLVertexArrayObject
+  segBuffer: WebGLBuffer
+  vertexCount: number
+  instances: InstanceBuffer
+  selectedInstances: InstanceBuffer
+} | null {
+  const vao = gl.createVertexArray() as WebGLVertexArrayObject | null
+  const segBuffer = gl.createBuffer() as WebGLBuffer | null
+  const instanceGlBuffer = gl.createBuffer() as WebGLBuffer | null
+  const selectedGlBuffer = gl.createBuffer() as WebGLBuffer | null
+  if (!vao || !segBuffer || !instanceGlBuffer || !selectedGlBuffer) {
+    if (vao) gl.deleteVertexArray(vao)
+    if (segBuffer) gl.deleteBuffer(segBuffer)
+    if (instanceGlBuffer) gl.deleteBuffer(instanceGlBuffer)
+    if (selectedGlBuffer) gl.deleteBuffer(selectedGlBuffer)
+    return null
+  }
+
+  gl.bindVertexArray(vao)
+
+  const verts: Array<number> = []
+  for (let i = 0; i < STRING_SEGMENTS; i++) {
+    const t0 = i / STRING_SEGMENTS
+    const t1 = (i + 1) / STRING_SEGMENTS
+    verts.push(
+      t0,
+      -1,
+      t1,
+      t0,
+      1,
+      t1,
+      t1,
+      -1,
+      t0,
+      t1,
+      -1,
+      t0,
+      t0,
+      1,
+      t1,
+      t1,
+      1,
+      t0,
+    )
+  }
+  const segData = new Float32Array(verts)
+  gl.bindBuffer(gl.ARRAY_BUFFER, segBuffer)
+  gl.bufferData(gl.ARRAY_BUFFER, segData, gl.STATIC_DRAW)
+  gl.enableVertexAttribArray(0)
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0)
+
+  const initialData = new Float32Array(
+    INITIAL_INSTANCE_CAPACITY * STRING_INSTANCE_FLOATS,
+  )
+  gl.bindBuffer(gl.ARRAY_BUFFER, instanceGlBuffer)
+  gl.bufferData(gl.ARRAY_BUFFER, initialData, gl.DYNAMIC_DRAW)
+
+  gl.enableVertexAttribArray(1)
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, STRING_INSTANCE_BYTES, 0)
+  gl.vertexAttribDivisor(1, 1)
+
+  gl.enableVertexAttribArray(2)
+  gl.vertexAttribPointer(2, 3, gl.FLOAT, false, STRING_INSTANCE_BYTES, 12)
+  gl.vertexAttribDivisor(2, 1)
+
+  gl.enableVertexAttribArray(3)
+  gl.vertexAttribPointer(3, 3, gl.FLOAT, false, STRING_INSTANCE_BYTES, 24)
+  gl.vertexAttribDivisor(3, 1)
+
+  gl.enableVertexAttribArray(4)
+  gl.vertexAttribPointer(4, 1, gl.FLOAT, false, STRING_INSTANCE_BYTES, 36)
+  gl.vertexAttribDivisor(4, 1)
+
+  gl.enableVertexAttribArray(5)
+  gl.vertexAttribPointer(5, 1, gl.FLOAT, false, STRING_INSTANCE_BYTES, 40)
+  gl.vertexAttribDivisor(5, 1)
+
+  gl.enableVertexAttribArray(6)
+  gl.vertexAttribPointer(6, 1, gl.FLOAT, false, STRING_INSTANCE_BYTES, 44)
+  gl.vertexAttribDivisor(6, 1)
+
+  gl.bindVertexArray(null)
+  gl.bindBuffer(gl.ARRAY_BUFFER, null)
+
+  const selectedData = new Float32Array(STRING_INSTANCE_FLOATS)
+  gl.bindBuffer(gl.ARRAY_BUFFER, selectedGlBuffer)
+  gl.bufferData(gl.ARRAY_BUFFER, selectedData, gl.DYNAMIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, null)
+
+  return {
+    vao,
+    segBuffer,
+    vertexCount: STRING_SEGMENTS * 6,
+    instances: {
+      data: initialData,
+      count: 0,
+      strideFloats: STRING_INSTANCE_FLOATS,
+      buffer: instanceGlBuffer,
+      gpuCapacityFloats: initialData.length,
+    },
+    selectedInstances: {
+      data: selectedData,
+      count: 0,
+      strideFloats: STRING_INSTANCE_FLOATS,
+      buffer: selectedGlBuffer,
+      gpuCapacityFloats: selectedData.length,
+    },
+  }
+}
+
+/** Creates the WebGL2 VAO and quad buffer for screen-space balloon sprites. */
+function createBalloonResources(gl: WebGL2RenderingContext): {
+  vao: WebGLVertexArrayObject
+  quadBuffer: WebGLBuffer
+} | null {
+  const vao = gl.createVertexArray() as WebGLVertexArrayObject | null
+  const quadBuffer = gl.createBuffer() as WebGLBuffer | null
+  if (!vao || !quadBuffer) {
+    if (vao) gl.deleteVertexArray(vao)
+    if (quadBuffer) gl.deleteBuffer(quadBuffer)
+    return null
+  }
+  gl.bindVertexArray(vao)
+  const uv = new Float32Array([0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1])
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer)
+  gl.bufferData(gl.ARRAY_BUFFER, uv, gl.STATIC_DRAW)
+  gl.enableVertexAttribArray(0)
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0)
+  gl.bindVertexArray(null)
+  gl.bindBuffer(gl.ARRAY_BUFFER, null)
+  return { vao, quadBuffer }
+}
+
+/** Binds the string instance attribute pointers to the given GPU buffer. */
+function bindStringInstanceBuffer(
+  gl: WebGL2RenderingContext,
+  buffer: WebGLBuffer,
+): void {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, STRING_INSTANCE_BYTES, 0)
+  gl.vertexAttribPointer(2, 3, gl.FLOAT, false, STRING_INSTANCE_BYTES, 12)
+  gl.vertexAttribPointer(3, 3, gl.FLOAT, false, STRING_INSTANCE_BYTES, 24)
+  gl.vertexAttribPointer(4, 1, gl.FLOAT, false, STRING_INSTANCE_BYTES, 36)
+  gl.vertexAttribPointer(5, 1, gl.FLOAT, false, STRING_INSTANCE_BYTES, 40)
+  gl.vertexAttribPointer(6, 1, gl.FLOAT, false, STRING_INSTANCE_BYTES, 44)
+}
+
+/** Releases all WebGL2 programs, VAOs, textures, and buffers owned by this layer. */
 function disposeGlResources(res: GlResources): void {
   const { gl } = res
   if (gl.isContextLost()) return
@@ -712,8 +1222,20 @@ function disposeGlResources(res: GlResources): void {
   gl.deleteVertexArray(res.shadowVao)
   gl.deleteBuffer(res.shadowQuadBuffer)
   gl.deleteBuffer(res.shadowInstances.buffer)
+  gl.deleteVertexArray(res.stringVao)
+  gl.deleteBuffer(res.stringSegBuffer)
+  gl.deleteBuffer(res.stringInstances.buffer)
+  gl.deleteBuffer(res.stringSelectedInstances.buffer)
+  gl.deleteVertexArray(res.balloonVao)
+  gl.deleteBuffer(res.balloonQuadBuffer)
+  for (const entry of res.balloonTextures.values()) {
+    gl.deleteTexture(entry.tex)
+  }
+  res.balloonTextures.clear()
   gl.deleteProgram(res.bodyProgram)
   gl.deleteProgram(res.shadowProgram)
+  gl.deleteProgram(res.stringProgram)
+  gl.deleteProgram(res.balloonProgram)
 }
 
 /** Initializes shaders, VAOs, and mesh buffers for the layer. Returns null on failure. */
@@ -731,16 +1253,49 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
     SHADOW_FRAGMENT_SHADER,
     'shadow',
   )
-  if (!bodyProgram || !shadowProgram) {
+  const stringProgram = createProgram(
+    gl,
+    STRING_VERTEX_SHADER,
+    STRING_FRAGMENT_SHADER,
+    'string',
+  )
+  const balloonProgram = createProgram(
+    gl,
+    BALLOON_VERTEX_SHADER,
+    BALLOON_FRAGMENT_SHADER,
+    'balloon',
+  )
+  const cleanupPrograms = () => {
     if (bodyProgram) gl.deleteProgram(bodyProgram)
     if (shadowProgram) gl.deleteProgram(shadowProgram)
+    if (stringProgram) gl.deleteProgram(stringProgram)
+    if (balloonProgram) gl.deleteProgram(balloonProgram)
+  }
+  if (!bodyProgram || !shadowProgram || !stringProgram || !balloonProgram) {
+    cleanupPrograms()
     return null
   }
 
   const shadow = createShadowResources(gl)
-  if (!shadow) {
-    gl.deleteProgram(bodyProgram)
-    gl.deleteProgram(shadowProgram)
+  const stringRes = createStringResources(gl)
+  const balloonRes = createBalloonResources(gl)
+  if (!shadow || !stringRes || !balloonRes) {
+    if (shadow) {
+      gl.deleteVertexArray(shadow.vao)
+      gl.deleteBuffer(shadow.quadBuffer)
+      gl.deleteBuffer(shadow.instances.buffer)
+    }
+    if (stringRes) {
+      gl.deleteVertexArray(stringRes.vao)
+      gl.deleteBuffer(stringRes.segBuffer)
+      gl.deleteBuffer(stringRes.instances.buffer)
+      gl.deleteBuffer(stringRes.selectedInstances.buffer)
+    }
+    if (balloonRes) {
+      gl.deleteVertexArray(balloonRes.vao)
+      gl.deleteBuffer(balloonRes.quadBuffer)
+    }
+    cleanupPrograms()
     return null
   }
 
@@ -759,8 +1314,13 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
       gl.deleteVertexArray(shadow.vao)
       gl.deleteBuffer(shadow.quadBuffer)
       gl.deleteBuffer(shadow.instances.buffer)
-      gl.deleteProgram(bodyProgram)
-      gl.deleteProgram(shadowProgram)
+      gl.deleteVertexArray(stringRes.vao)
+      gl.deleteBuffer(stringRes.segBuffer)
+      gl.deleteBuffer(stringRes.instances.buffer)
+      gl.deleteBuffer(stringRes.selectedInstances.buffer)
+      gl.deleteVertexArray(balloonRes.vao)
+      gl.deleteBuffer(balloonRes.quadBuffer)
+      cleanupPrograms()
       return null
     }
     meshes[kind] = state
@@ -778,6 +1338,26 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
     shadowVao: shadow.vao,
     shadowQuadBuffer: shadow.quadBuffer,
     shadowInstances: shadow.instances,
+    stringProgram,
+    stringMatrixLoc: gl.getUniformLocation(stringProgram, 'u_matrix'),
+    stringViewportLoc: gl.getUniformLocation(stringProgram, 'u_viewport'),
+    stringScaleLoc: gl.getUniformLocation(stringProgram, 'u_stringScale'),
+    stringVao: stringRes.vao,
+    stringSegBuffer: stringRes.segBuffer,
+    stringVertexCount: stringRes.vertexCount,
+    stringInstances: stringRes.instances,
+    stringSelectedInstances: stringRes.selectedInstances,
+    balloonProgram,
+    balloonAnchorLoc: gl.getUniformLocation(balloonProgram, 'u_anchorNdc'),
+    balloonViewportLoc: gl.getUniformLocation(balloonProgram, 'u_viewport'),
+    balloonSizeLoc: gl.getUniformLocation(balloonProgram, 'u_sizePx'),
+    balloonKnotVLoc: gl.getUniformLocation(balloonProgram, 'u_knotV'),
+    balloonTiltLoc: gl.getUniformLocation(balloonProgram, 'u_tilt'),
+    balloonTexLoc: gl.getUniformLocation(balloonProgram, 'u_tex'),
+    balloonAlphaLoc: gl.getUniformLocation(balloonProgram, 'u_alpha'),
+    balloonVao: balloonRes.vao,
+    balloonQuadBuffer: balloonRes.quadBuffer,
+    balloonTextures: new Map(),
     meshes,
   }
 }
@@ -864,10 +1444,13 @@ function buildRteMatrix(
 
 /** Restores the default WebGL2 state expected by MapLibre after a custom layer draws. */
 function restoreGlState(gl: WebGL2RenderingContext): void {
+  gl.activeTexture(gl.TEXTURE0)
+  gl.bindTexture(gl.TEXTURE_2D, null)
   gl.bindVertexArray(null)
   gl.bindBuffer(gl.ARRAY_BUFFER, null)
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null)
   gl.colorMask(true, true, true, true)
+  gl.enable(gl.DEPTH_TEST)
   gl.depthMask(true)
   gl.depthFunc(gl.LEQUAL)
   gl.enable(gl.BLEND)
@@ -883,12 +1466,15 @@ function resetFrameBuffers(
     res.meshes[kind].instances.count = 0
   }
   res.shadowInstances.count = 0
+  res.stringInstances.count = 0
+  res.stringSelectedInstances.count = 0
   selected.visible = false
 }
 
 /**
  * Creates a MapLibre v6 WebGL2 3D custom layer that renders instanced live vehicles
- * with Relative-to-Center coordinates, contact shadows, and selection dimming.
+ * with Relative-to-Center coordinates, contact shadows, selection dimming, and
+ * physics-driven tethered route balloons.
  */
 export function createBus3DLayer(
   source: Bus3DSource,
@@ -903,14 +1489,21 @@ export function createBus3DLayer(
   let selectedId: string | null = null
   let resources: GlResources | null = null
   let initFailed = false
+  let lastFrameMs = 0
 
+  const physics = new BalloonPhysicsWorld()
   const colorCache = new Map<string, [number, number, number]>()
   const rteMatrix64 = new Float64Array(16)
   const rteMatrix32 = new Float32Array(16)
   const cameraPos32 = new Float32Array(3)
   const selectedInstanceData = new Float32Array(BODY_INSTANCE_FLOATS)
+  const balloonItems: Array<BalloonDrawItem> = []
+  const screenBalloons: Array<ScreenBalloonHit> = []
+  const frameVehicles: Array<FrameVehicle> = []
+  const collisionBodies: Array<BalloonCollisionBody> = []
   const selectedScratch: SelectedVehicle & { visible: boolean } = {
     visible: false,
+    id: '',
     kind: 'bus',
     mercX: 0,
     mercY: 0,
@@ -919,6 +1512,23 @@ export function createBus3DLayer(
     r: 0,
     g: 0,
     b: 0,
+    color: '#0056a6',
+    textColor: '#ffffff',
+    label: '',
+    ox: 0,
+    oy: 0,
+    oz: 0,
+    roofZ: 3.25,
+  }
+
+  let reducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  let reducedMotionMq: MediaQueryList | null = null
+  /** Tracks changes to the user's reduced-motion preference. */
+  const onReducedMotionChange = (e: MediaQueryListEvent) => {
+    reducedMotion = e.matches
   }
 
   /** Requests a map repaint only when the camera is zoomed in enough to render 3D vehicles. */
@@ -936,6 +1546,27 @@ export function createBus3DLayer(
     repaint()
   }
 
+  /** Returns ids of 3D balloons whose rotated ellipse contains the CSS pixel point. */
+  function hitTestBalloon(screenX: number, screenY: number): Array<string> {
+    const hits: Array<string> = []
+    // Traverse in reverse draw order so the topmost visible balloon wins.
+    for (let i = screenBalloons.length - 1; i >= 0; i--) {
+      const b = screenBalloons[i]
+      const dx = screenX - b.cssX
+      const dy = screenY - b.cssY
+      const c = Math.cos(-b.tilt)
+      const s = Math.sin(-b.tilt)
+      const ux = dx * c - dy * s
+      const uy = dx * s + dy * c
+      const rx = b.rx + BALLOON_HIT_PAD_PX
+      const ry = b.ry + BALLOON_HIT_PAD_PX
+      if ((ux * ux) / (rx * rx) + (uy * uy) / (ry * ry) <= 1) {
+        hits.push(b.id)
+      }
+    }
+    return hits
+  }
+
   const layer: CustomLayerInterface = {
     id,
     type: 'custom',
@@ -945,31 +1576,51 @@ export function createBus3DLayer(
     onAdd(addedMap: MlMap, gl: WebGL2RenderingContext): void {
       map = addedMap
       initFailed = false
+      lastFrameMs = 0
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function'
+      ) {
+        reducedMotionMq = window.matchMedia('(prefers-reduced-motion: reduce)')
+        reducedMotion = reducedMotionMq.matches
+        reducedMotionMq.addEventListener('change', onReducedMotionChange)
+      }
       resources = initGlResources(gl)
       if (!resources) initFailed = true
     },
 
     /** Releases all WebGL2 resources and drops the map reference. */
     onRemove(_removedMap: MlMap, gl: WebGL2RenderingContext): void {
+      if (reducedMotionMq) {
+        reducedMotionMq.removeEventListener('change', onReducedMotionChange)
+        reducedMotionMq = null
+      }
       if (resources) {
         if (resources.gl === gl) disposeGlResources(resources)
         resources = null
       }
+      physics.clear()
+      screenBalloons.length = 0
+      balloonItems.length = 0
       initFailed = false
       map = null
     },
 
-    /** Draws ground contact shadows and instanced 3D vehicle bodies for the current frame. */
+    /** Draws contact shadows, 3D vehicle bodies, tether strings, and route balloons. */
     render(gl: WebGL2RenderingContext, renderOptions): void {
       if (!map) return
       if (gl.isContextLost()) {
         resources = null
         initFailed = false
+        screenBalloons.length = 0
         return
       }
 
       const zoom = map.getZoom()
-      if (zoom < minZoom) return
+      if (zoom < minZoom) {
+        screenBalloons.length = 0
+        return
+      }
 
       if (resources && resources.gl !== gl) {
         resources = null
@@ -979,16 +1630,40 @@ export function createBus3DLayer(
         resources = initGlResources(gl)
         if (!resources) {
           initFailed = true
+          screenBalloons.length = 0
           return
         }
       }
-      if (!resources) return
+      if (!resources) {
+        screenBalloons.length = 0
+        return
+      }
 
       const rawMatrix = renderOptions.defaultProjectionData.mainMatrix
       const fadeOpacity = smoothstep(minZoom, fadeEndZoom, zoom)
-      if (fadeOpacity <= 0.001) return
+      if (fadeOpacity <= 0.001) {
+        screenBalloons.length = 0
+        return
+      }
+
+      const nowMs = performance.now()
+      const frameDt =
+        lastFrameMs > 0
+          ? Math.max(0.001, Math.min(0.05, (nowMs - lastFrameMs) / 1000))
+          : 1 / 60
+      lastFrameMs = nowMs
+
+      const canvas = map.getCanvas()
+      const viewW = Math.max(1, canvas.clientWidth)
+      const viewH = Math.max(1, canvas.clientHeight)
 
       const visualScale = getVisualScale(zoom)
+      const preT = smoothstep(minZoom, 18.5, zoom)
+      const balloonScale = evalKnots(zoom, BALLOON_SCALE_KNOTS)
+      const minRisePx = evalKnots(zoom, MIN_RISE_PX_KNOTS)
+      const stringScale = 0.78 + 0.22 * preT
+      const swayScale = 0.55 + 0.45 * preT
+      const maxTilt = 0.28 + (0.58 - 0.28) * preT
       const hasSelection = selectedId !== null
       const unselectedAlpha = hasSelection
         ? fadeOpacity * dimOpacity
@@ -997,6 +1672,12 @@ export function createBus3DLayer(
       const center = map.getCenter()
       const originX = mercatorXFromLng(center.lng)
       const originY = mercatorYFromLat(center.lat)
+      const meterPerPx =
+        (M_PER_PX_Z0 * Math.cos(center.lat * DEG_TO_RAD)) / Math.pow(2, zoom)
+      const collisionRadiusM = Math.max(
+        1.6,
+        Math.min(4.2, ((14 * balloonScale * meterPerPx) / visualScale) * 0.95),
+      )
 
       const bounds = map.getBounds()
       const minLng = bounds.getWest() - BOUNDS_PAD_DEG
@@ -1005,59 +1686,189 @@ export function createBus3DLayer(
       const maxLat = bounds.getNorth() + BOUNDS_PAD_DEG
 
       resetFrameBuffers(resources, selectedScratch)
+      balloonItems.length = 0
+      screenBalloons.length = 0
+      frameVehicles.length = 0
+      collisionBodies.length = 0
+
+      buildRteMatrix(rawMatrix, originX, originY, rteMatrix64, rteMatrix32)
+      extractCameraPosFromMatrix(rteMatrix64, cameraPos32)
+
+      /** Computes string Bezier endpoints and projects the lifted balloon anchor to screen space. */
+      const collectTetherAndBalloon = (
+        v: FrameVehicle,
+        ox: number,
+        oy: number,
+        oz: number,
+        squash: number,
+      ) => {
+        const sx = ox * swayScale
+        const sy = oy * swayScale
+        const p0z = v.roofZ * v.scale
+        const p1x = v.offsetX + sx * 0.38 * v.scale
+        const p1y = v.offsetY + sy * 0.38 * v.scale
+        const p1z = (v.roofZ + oz * 0.58) * v.scale
+        const p2x = v.offsetX + sx * v.scale
+        const p2y = v.offsetY + sy * v.scale
+        const p2z = (v.roofZ + oz) * v.scale
+
+        const s0 = projectPoint(rteMatrix64, v.offsetX, v.offsetY, p0z)
+        const s2 = projectPoint(rteMatrix64, p2x, p2y, p2z)
+        if (!s0 || !s2) return
+
+        const a0x = (s0.ndcX * 0.5 + 0.5) * viewW
+        const a0y = (1 - (s0.ndcY * 0.5 + 0.5)) * viewH
+        const a2x = (s2.ndcX * 0.5 + 0.5) * viewW
+        const a2y = (1 - (s2.ndcY * 0.5 + 0.5)) * viewH
+
+        // Softplus lift preserves visible string height in top-down pre-zoom without snapping.
+        const risePx = a0y - a2y
+        const deficit = minRisePx - risePx
+        const extraLiftPx =
+          deficit > -8 ? 0.5 * (deficit + Math.hypot(deficit, 3)) : 0
+        const liftedNdcY = s2.ndcY + extraLiftPx * (2 / viewH)
+        const liftedCssY = a2y - extraLiftPx
+
+        const targetBuf =
+          v.selected > 0.5
+            ? resources!.stringSelectedInstances
+            : resources!.stringInstances
+        pushStringInstance(
+          targetBuf,
+          v.offsetX,
+          v.offsetY,
+          p0z,
+          p1x,
+          p1y,
+          p1z,
+          p2x,
+          p2y,
+          p2z,
+          v.alpha,
+          v.selected,
+          extraLiftPx,
+        )
+
+        const dsx = a2x - a0x
+        const dsy = liftedCssY - a0y
+        const targetTilt =
+          Math.hypot(dsx, dsy) > 0.5 ? Math.atan2(dsx, -dsy) * 0.72 : 0
+        const tilt = physics.updateTilt(
+          v.id,
+          targetTilt,
+          frameDt,
+          reducedMotion,
+          maxTilt,
+        )
+
+        balloonItems.push({
+          id: v.id,
+          label: v.label,
+          color: v.color,
+          textColor: v.textColor,
+          anchorNdcX: s2.ndcX,
+          anchorNdcY: liftedNdcY,
+          anchorCssX: a2x,
+          anchorCssY: liftedCssY,
+          ndcZ: s2.ndcZ,
+          tilt,
+          squash,
+          alpha: v.alpha,
+          selected: v.selected,
+        })
+      }
 
       const { meshes, shadowInstances } = resources
-      source.forEachVehicle((busId, lng, lat, bearing, color, kind) => {
-        if (lng < minLng || lng > maxLng || lat < minLat || lat > maxLat) return
-        const mesh = meshes[kind]
-        const mercX = mercatorXFromLng(lng)
-        const mercY = mercatorYFromLat(lat)
-        const scale = meterInMercator(lat) * visualScale
-        const bearingRad = bearing * DEG_TO_RAD
-        const rgb = parseHexColor(color, colorCache)
+      source.forEachVehicle(
+        (busId, lng, lat, bearing, color, textColor, label, kind) => {
+          if (lng < minLng || lng > maxLng || lat < minLat || lat > maxLat) {
+            return
+          }
+          const mesh = meshes[kind]
+          const mercX = mercatorXFromLng(lng)
+          const mercY = mercatorYFromLat(lat)
+          const scale = meterInMercator(lat) * visualScale
+          const bearingRad = bearing * DEG_TO_RAD
+          const rgb = parseHexColor(color, colorCache)
+          const pose = physics.stepVehicle(
+            busId,
+            lng,
+            lat,
+            kind,
+            nowMs,
+            reducedMotion,
+          )
 
-        if (hasSelection && busId === selectedId) {
-          selectedScratch.visible = true
-          selectedScratch.kind = kind
-          selectedScratch.mercX = mercX
-          selectedScratch.mercY = mercY
-          selectedScratch.scale = scale
-          selectedScratch.bearingRad = bearingRad
-          selectedScratch.r = rgb[0]
-          selectedScratch.g = rgb[1]
-          selectedScratch.b = rgb[2]
-          return
-        }
+          if (hasSelection && busId === selectedId) {
+            selectedScratch.visible = true
+            selectedScratch.id = busId
+            selectedScratch.kind = kind
+            selectedScratch.mercX = mercX
+            selectedScratch.mercY = mercY
+            selectedScratch.scale = scale
+            selectedScratch.bearingRad = bearingRad
+            selectedScratch.r = rgb[0]
+            selectedScratch.g = rgb[1]
+            selectedScratch.b = rgb[2]
+            selectedScratch.color = color
+            selectedScratch.textColor = textColor
+            selectedScratch.label = label
+            selectedScratch.ox = pose.ox
+            selectedScratch.oy = pose.oy
+            selectedScratch.oz = pose.oz
+            selectedScratch.roofZ = pose.roofZ
+            return
+          }
 
-        const offsetX = mercX - originX
-        const offsetY = mercY - originY
-        pushShadowInstance(
-          shadowInstances,
-          offsetX,
-          offsetY,
-          scale,
-          bearingRad,
-          mesh.width * 0.5,
-          mesh.length * 0.5,
-          unselectedAlpha,
-          rgb[0],
-          rgb[1],
-          rgb[2],
-          0,
-        )
-        pushBodyInstance(
-          mesh.instances,
-          offsetX,
-          offsetY,
-          scale,
-          bearingRad,
-          rgb[0],
-          rgb[1],
-          rgb[2],
-          unselectedAlpha,
-          0,
-        )
-      })
+          const offsetX = mercX - originX
+          const offsetY = mercY - originY
+          pushShadowInstance(
+            shadowInstances,
+            offsetX,
+            offsetY,
+            scale,
+            bearingRad,
+            mesh.width * 0.5,
+            mesh.length * 0.5,
+            unselectedAlpha,
+            rgb[0],
+            rgb[1],
+            rgb[2],
+            0,
+          )
+          pushBodyInstance(
+            mesh.instances,
+            offsetX,
+            offsetY,
+            scale,
+            bearingRad,
+            rgb[0],
+            rgb[1],
+            rgb[2],
+            unselectedAlpha,
+            0,
+          )
+          frameVehicles.push({
+            id: busId,
+            kind,
+            offsetX,
+            offsetY,
+            scale,
+            roofZ: pose.roofZ,
+            alpha: unselectedAlpha,
+            selected: 0,
+            color,
+            textColor,
+            label,
+          })
+          collisionBodies.push({
+            id: busId,
+            anchorX: offsetX / scale,
+            anchorY: offsetY / scale,
+            roofZ: pose.roofZ,
+          })
+        },
+      )
 
       if (selectedScratch.visible) {
         const mesh = meshes[selectedScratch.kind]
@@ -1086,12 +1897,41 @@ export function createBus3DLayer(
         selectedInstanceData[6] = selectedScratch.b
         selectedInstanceData[7] = fadeOpacity
         selectedInstanceData[8] = 1
+        frameVehicles.push({
+          id: selectedScratch.id,
+          kind: selectedScratch.kind,
+          offsetX,
+          offsetY,
+          scale: selectedScratch.scale,
+          roofZ: selectedScratch.roofZ,
+          alpha: fadeOpacity,
+          selected: 1,
+          color: selectedScratch.color,
+          textColor: selectedScratch.textColor,
+          label: selectedScratch.label,
+        })
+        collisionBodies.push({
+          id: selectedScratch.id,
+          anchorX: offsetX / selectedScratch.scale,
+          anchorY: offsetY / selectedScratch.scale,
+          roofZ: selectedScratch.roofZ,
+        })
       }
 
-      if (shadowInstances.count === 0) return
+      physics.resolveCollisions(
+        collisionBodies,
+        collisionRadiusM,
+        reducedMotion,
+      )
+      for (const v of frameVehicles) {
+        const pose = physics.getPose(v.id, v.kind)
+        if (!pose) continue
+        collectTetherAndBalloon(v, pose.ox, pose.oy, pose.oz, pose.squash)
+      }
 
-      buildRteMatrix(rawMatrix, originX, originY, rteMatrix64, rteMatrix32)
-      extractCameraPosFromMatrix(rteMatrix64, cameraPos32)
+      physics.prune(nowMs)
+
+      if (shadowInstances.count === 0) return
 
       // MapLibre Mercator (+Y South) flips handedness, so disable culling and rely on depth test.
       gl.disable(gl.CULL_FACE)
@@ -1230,9 +2070,125 @@ export function createBus3DLayer(
         }
       }
 
+      // Curved tether strings drawn with depth testing so distant strings stay behind closer buses.
+      if (
+        resources.stringInstances.count > 0 ||
+        resources.stringSelectedInstances.count > 0
+      ) {
+        gl.colorMask(true, true, true, true)
+        gl.enable(gl.DEPTH_TEST)
+        gl.depthMask(false)
+        gl.depthFunc(gl.LEQUAL)
+        gl.useProgram(resources.stringProgram)
+        if (resources.stringMatrixLoc) {
+          gl.uniformMatrix4fv(resources.stringMatrixLoc, false, rteMatrix32)
+        }
+        if (resources.stringViewportLoc) {
+          gl.uniform2f(resources.stringViewportLoc, viewW, viewH)
+        }
+        if (resources.stringScaleLoc) {
+          gl.uniform1f(resources.stringScaleLoc, stringScale)
+        }
+        gl.bindVertexArray(resources.stringVao)
+
+        if (resources.stringInstances.count > 0) {
+          uploadInstanceBuffer(gl, resources.stringInstances)
+          bindStringInstanceBuffer(gl, resources.stringInstances.buffer)
+          gl.drawArraysInstanced(
+            gl.TRIANGLES,
+            0,
+            resources.stringVertexCount,
+            resources.stringInstances.count,
+          )
+        }
+        if (resources.stringSelectedInstances.count > 0) {
+          uploadInstanceBuffer(gl, resources.stringSelectedInstances)
+          bindStringInstanceBuffer(gl, resources.stringSelectedInstances.buffer)
+          gl.drawArraysInstanced(
+            gl.TRIANGLES,
+            0,
+            resources.stringVertexCount,
+            resources.stringSelectedInstances.count,
+          )
+        }
+      }
+
+      // Sort balloons back-to-front with the selected bus drawn last on top.
+      if (balloonItems.length > 0) {
+        balloonItems.sort((a, b) => {
+          if (a.selected !== b.selected) return a.selected - b.selected
+          return b.ndcZ - a.ndcZ
+        })
+
+        gl.disable(gl.DEPTH_TEST)
+        gl.depthMask(false)
+        gl.useProgram(resources.balloonProgram)
+        if (resources.balloonViewportLoc) {
+          gl.uniform2f(resources.balloonViewportLoc, viewW, viewH)
+        }
+        if (resources.balloonTexLoc) {
+          gl.uniform1i(resources.balloonTexLoc, 0)
+        }
+        gl.activeTexture(gl.TEXTURE0)
+        gl.bindVertexArray(resources.balloonVao)
+
+        for (const item of balloonItems) {
+          const entry = getOrCreateBalloonTexture(
+            resources,
+            item.label,
+            item.color,
+            item.textColor,
+          )
+          if (!entry) continue
+          const sizeW = entry.widthCss * balloonScale * (1 + item.squash)
+          const sizeH =
+            entry.heightCss * balloonScale * (1 - item.squash * 0.72)
+          const knotV = entry.knotYCss / entry.heightCss
+
+          gl.bindTexture(gl.TEXTURE_2D, entry.tex)
+          if (resources.balloonAnchorLoc) {
+            gl.uniform2f(
+              resources.balloonAnchorLoc,
+              item.anchorNdcX,
+              item.anchorNdcY,
+            )
+          }
+          if (resources.balloonSizeLoc) {
+            gl.uniform2f(resources.balloonSizeLoc, sizeW, sizeH)
+          }
+          if (resources.balloonKnotVLoc) {
+            gl.uniform1f(resources.balloonKnotVLoc, knotV)
+          }
+          if (resources.balloonTiltLoc) {
+            gl.uniform1f(resources.balloonTiltLoc, item.tilt)
+          }
+          if (resources.balloonAlphaLoc) {
+            gl.uniform1f(resources.balloonAlphaLoc, item.alpha)
+          }
+          gl.drawArrays(gl.TRIANGLES, 0, 6)
+
+          const by = (entry.bellyYCss - entry.knotYCss) * balloonScale
+          const c = Math.cos(item.tilt)
+          const s = Math.sin(item.tilt)
+          screenBalloons.push({
+            id: item.id,
+            cssX: item.anchorCssX - by * s,
+            cssY: item.anchorCssY + by * c,
+            rx: entry.bellyRxCss * balloonScale,
+            ry: entry.bellyRyCss * balloonScale,
+            tilt: item.tilt,
+          })
+        }
+      }
+
       restoreGlState(gl)
+
+      // Keep physics swinging smoothly while 3D vehicles are visible.
+      if (!reducedMotion) {
+        map.triggerRepaint()
+      }
     },
   }
 
-  return { layer, setSelected, repaint }
+  return { layer, setSelected, repaint, hitTestBalloon }
 }
