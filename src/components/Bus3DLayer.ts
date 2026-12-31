@@ -31,7 +31,6 @@ export type Bus3DLayerHandle = {
   layer: CustomLayerInterface
   setSelected: (busNo: string | null) => void
   setLighting: (lighting: Bus3DLighting) => void
-  setHidden: (busNo: string | null) => void
   repaint: () => void
   hitTestBalloon: (screenX: number, screenY: number) => Array<string>
 }
@@ -1542,7 +1541,6 @@ export function createBus3DLayer(
   let map: MlMap | null = null
   let selectedId: string | null = null
   let lighting: Bus3DLighting = evaluateMapTimePalette(DAY_MINUTES, false).bus3d
-  let hiddenId: string | null = null
   let resources: GlResources | null = null
   let initFailed = false
   let lastFrameMs = 0
@@ -1606,13 +1604,6 @@ export function createBus3DLayer(
   /** Updates time-of-day lighting uniforms and triggers a repaint when 3D vehicles are visible. */
   function setLighting(next: Bus3DLighting): void {
     lighting = next
-    repaint()
-  }
-
-  /** Hides one vehicle (mesh, shadow, string, and balloon) in first-person driver view. */
-  function setHidden(busNo: string | null): void {
-    if (hiddenId === busNo) return
-    hiddenId = busNo
     repaint()
   }
 
@@ -1736,7 +1727,7 @@ export function createBus3DLayer(
       const maxTilt = 0.28 + (0.58 - 0.28) * preT
       const hasSelection = selectedId !== null
       const unselectedAlpha = hasSelection
-        ? fadeOpacity * (hiddenId !== null ? 0.85 : dimOpacity)
+        ? fadeOpacity * dimOpacity
         : fadeOpacity
 
       const center = map.getCenter()
@@ -1861,7 +1852,6 @@ export function createBus3DLayer(
           kind,
           pingProgress,
         ) => {
-          if (hiddenId !== null && busId === hiddenId) return
           if (lng < minLng || lng > maxLng || lat < minLat || lat > maxLat) {
             return
           }
@@ -2360,5 +2350,5 @@ export function createBus3DLayer(
     },
   }
 
-  return { layer, setSelected, setLighting, setHidden, repaint, hitTestBalloon }
+  return { layer, setSelected, setLighting, repaint, hitTestBalloon }
 }
