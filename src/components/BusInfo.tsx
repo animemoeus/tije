@@ -225,7 +225,7 @@ export function BusInfo({
                   />
                   <span
                     aria-hidden="true"
-                    className="relative h-[22px] w-[22px] shrink-0 rounded-full border-[3px] border-white shadow-[0_1px_3px_rgb(60_64_67/0.4)]"
+                    className="relative h-[22px] w-[22px] shrink-0 rounded-full border-[3px] border-[var(--surface)] shadow-[0_1px_3px_rgb(60_64_67/0.4)]"
                     style={{ background: color }}
                   />
                   <span className="text-sm font-semibold">

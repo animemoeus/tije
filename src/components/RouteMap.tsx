@@ -13,8 +13,22 @@ import 'maplibre-gl/dist/maplibre-gl.css'
 // pre-bundles it; let Vite bundle the worker and hand maplibre the URL.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
 import { API } from '#/api'
-import { applyTheme, getSavedTheme, isChristmasSeason } from '#/season'
-import type { ThemeMode } from '#/season'
+import {
+  DAY_MINUTES,
+  DEFAULT_MAP_MODE,
+  ZOOM_3D_START,
+  applyMapTimePalette,
+  busBadgeIconExpr,
+  busHeadingIconExpr,
+  evaluateMapTimePalette,
+  getDeviceMinutes,
+  getSavedMapMode,
+  getTimePhase,
+  resolveEffectiveMinutes,
+  saveMapMode,
+} from '#/mapTime'
+import type { MapMode } from '#/mapTime'
+import { applyDocumentTheme, isChristmasSeason } from '#/season'
 import { DiscussionEmbed } from 'disqus-react'
 import { BusInfo } from './BusInfo'
 import { VEHICLE_3D_ZOOM, createBus3DLayer } from './Bus3DLayer'
@@ -23,6 +37,7 @@ import { ChristmasSnow } from './ChristmasSnow'
 import { CompassControl } from './CompassControl'
 import { FullscreenControl } from './FullscreenControl'
 import { MapSearch } from './MapSearch'
+import { DevTimeSlider, MapModeControl } from './MapTimeControls'
 import { classifyVehicle } from './vehicleMeshes'
 import type { VehicleKind } from './vehicleMeshes'
 import {
@@ -89,21 +104,17 @@ const ARROW_ZOOM = [14, 14.5]
 // LABEL_ZOOM[1], where the circles separate, and the route code fades in over
 // the last half zoom level.
 const LABEL_ZOOM = [13, 14]
-// OpenFreeMap basemap style URLs for light and dark modes.
+// Single Positron basemap tinted dynamically by time of day.
 const LIGHT_STYLE_URL = 'https://tiles.openfreemap.org/styles/positron'
-const DARK_STYLE_URL = 'https://tiles.openfreemap.org/styles/dark'
 // Zoom level used when following a selected bus in 3D mode.
 const FOLLOW_BUS_ZOOM = 17.6
 // Throttle interval (ms) for 2D GeoJSON hit-target updates while 3D models are opaque.
 const GEOJSON_3D_THROTTLE_MS = 160
 // Padding in degrees around the viewport for culling 2D GeoJSON updates.
 const VIEWPORT_PAD_DEG = 0.005
-// Route lines stay faint so the buses on top stand out.
-const ROUTE_OPACITY = 0.28
 const PICKED_ROUTE_OPACITY = 0.85
 // While a bus is selected, everything except it and its route ahead fades to
 // these.
-const DIM_ROUTE_OPACITY = 0.08
 const DIM_BUS_OPACITY = 0.15
 // Bus stops show up from this zoom; there are thousands of them. BRT haltes
 // are few, so they show at every zoom.
@@ -114,12 +125,9 @@ const HALTE_LABEL_ZOOM = 13
 // Max zoom and thresholds for automatic zoom-driven 3D pitch and buildings.
 const MAX_ZOOM = 19
 const ZOOM_3D_MIN_LAYER = 16
-const ZOOM_3D_START = 16.5
 const ZOOM_3D_EXTRUDE_FULL = 17.3
 const ZOOM_3D_FULL = 18.5
 const MAX_3D_PITCH = 55
-// Transjakarta blue (--accent in light mode) for BRT haltes and the open stop.
-const HALTE_COLOR = '#0057b8'
 // The user's dot and accuracy circle, Google Maps blue.
 const USER_COLOR = '#1a73e8'
 // Metres per pixel at zoom 0 on the equator, for maplibre's 512 px tiles.
@@ -807,8 +815,8 @@ function boundsAround(
 }
 
 /**
- * Chevron pointing north in the route colour with a contrasting rim, drawn at
- * 2x; the map rotates it by bearing.
+ * Chevron pointing north in the route colour with a polarity-matched rim,
+ * drawn at 2x; the map rotates it by bearing.
  */
 function headingArrow(color: string, rimColor = '#ffffff') {
   const size = 24
@@ -983,9 +991,6 @@ export function RouteMap({
   const followTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const zoomingRef = useRef(false)
   const lastGeoJson3DRef = useRef(0)
-  const [theme, setTheme] = useState<ThemeMode>('light')
-  const themeRef = useRef<ThemeMode>('light')
-  const [styleVersion, setStyleVersion] = useState(0)
   const [searchOpen, setSearchOpen] = useState(false)
   const [stopsVersion, setStopsVersion] = useState(0)
   const [stopsLoading, setStopsLoading] = useState(false)
@@ -1021,12 +1026,113 @@ export function RouteMap({
     return () => mq.removeEventListener('change', sync)
   }, [])
   const [christmas, setChristmas] = useState(false)
+  const [mapMode, setMapMode] = useState<MapMode>(DEFAULT_MAP_MODE)
+  // Start with a deterministic midday value so SSR and initial hydration match.
+  const [liveMinutes, setLiveMinutes] = useState<number>(DAY_MINUTES)
+  const [devMinutes, setDevMinutes] = useState<number | null>(null)
+  const [timeHydrated, setTimeHydrated] = useState(false)
+  const timeApplyRafRef = useRef(0)
+
+  const effectiveMinutes = resolveEffectiveMinutes(
+    mapMode,
+    liveMinutes,
+    devMinutes,
+  )
+  const effectiveMinutesRef = useRef(effectiveMinutes)
+  effectiveMinutesRef.current = effectiveMinutes
+
+  const phase = useMemo(
+    () => getTimePhase(effectiveMinutes),
+    [effectiveMinutes],
+  )
+  const palette = useMemo(
+    () => evaluateMapTimePalette(effectiveMinutes, christmas),
+    [effectiveMinutes, christmas],
+  )
+  const paletteRef = useRef(palette)
+  paletteRef.current = palette
+
   useEffect(() => {
-    setChristmas(isChristmasSeason())
-    const initial = getSavedTheme()
-    themeRef.current = initial
-    setTheme(initial)
+    const seasonal = isChristmasSeason()
+    const savedMode = getSavedMapMode()
+    const nowMinutes = getDeviceMinutes()
+    setChristmas(seasonal)
+    setMapMode(savedMode)
+    setLiveMinutes(nowMinutes)
+    effectiveMinutesRef.current = resolveEffectiveMinutes(
+      savedMode,
+      nowMinutes,
+      null,
+    )
+    paletteRef.current = evaluateMapTimePalette(
+      effectiveMinutesRef.current,
+      seasonal,
+    )
+    setTimeHydrated(true)
   }, [])
+
+  useEffect(() => {
+    if (!timeHydrated || mapMode !== 'auto' || devMinutes !== null) return
+    /** Refreshes the device clock minute while automatic mode is active. */
+    const syncClock = () => setLiveMinutes(getDeviceMinutes())
+    syncClock()
+    const timer = window.setInterval(syncClock, 30_000)
+    document.addEventListener('visibilitychange', syncClock)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', syncClock)
+    }
+  }, [timeHydrated, mapMode, devMinutes])
+
+  useEffect(() => {
+    if (!timeHydrated) return
+    applyDocumentTheme(palette.uiTone, christmas)
+  }, [timeHydrated, palette.uiTone, christmas])
+
+  useEffect(() => {
+    if (!ready) return
+    if (timeApplyRafRef.current !== 0) {
+      cancelAnimationFrame(timeApplyRafRef.current)
+    }
+    timeApplyRafRef.current = requestAnimationFrame(() => {
+      timeApplyRafRef.current = 0
+      const m = map.current
+      if (!m) return
+      applyMapTimePalette(m, palette, {
+        hasSelectedBus: selectedBusRef.current !== null,
+        hasPickedRoutes: pickedRef.current.size > 0,
+        pickedRouteOpacity: PICKED_ROUTE_OPACITY,
+      })
+      bus3DRef.current?.setLighting(palette.bus3d)
+    })
+    return () => {
+      if (timeApplyRafRef.current !== 0) {
+        cancelAnimationFrame(timeApplyRafRef.current)
+        timeApplyRafRef.current = 0
+      }
+    }
+  }, [ready, palette])
+
+  /** Changes the map display mode and persists the rider's choice. */
+  const handleMapModeChange = (next: MapMode) => {
+    setMapMode(next)
+    saveMapMode(next)
+    if (next !== 'auto') setDevMinutes(null)
+  }
+
+  /** Overrides the active clock minute for local dev without touching localStorage. */
+  const handleDevMinutesChange = (minutes: number) => {
+    setDevMinutes(minutes)
+    if (mapMode !== 'auto') setMapMode('auto')
+  }
+
+  /** Clears the local dev override and returns automatic mode to the device clock. */
+  const handleResetDevTime = () => {
+    setDevMinutes(null)
+    setLiveMinutes(getDeviceMinutes())
+    setMapMode('auto')
+  }
+
   const rootRef = useRef<HTMLDivElement>(null)
   const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_DEFAULT)
   const [sidebarHidden, setSidebarHidden] = useState(false)
@@ -1380,11 +1486,9 @@ export function RouteMap({
     void import('maplibre-gl').then(({ Map, Popup, setWorkerUrl }) => {
       if (cancelled || !container.current) return
       setWorkerUrl(workerUrl)
-      const initialDark = getSavedTheme() === 'dark'
-      themeRef.current = initialDark ? 'dark' : 'light'
       const m = new Map({
         container: container.current,
-        style: initialDark ? DARK_STYLE_URL : LIGHT_STYLE_URL,
+        style: LIGHT_STYLE_URL,
         center: [106.8456, -6.2088],
         zoom: 11,
         maxZoom: MAX_ZOOM,
@@ -1409,10 +1513,12 @@ export function RouteMap({
           )
           return
         }
-        if (id.startsWith('arrow-')) {
-          m.addImage(id, headingArrow(id.slice('arrow-'.length), '#ffffff'), {
-            pixelRatio: 2,
-          })
+        if (id.startsWith('arrow-light-')) {
+          m.addImage(
+            id,
+            headingArrow(id.slice('arrow-light-'.length), '#ffffff'),
+            { pixelRatio: 2 },
+          )
           return
         }
         if (id === 'route-chevron-light') {
@@ -1429,105 +1535,51 @@ export function RouteMap({
         }
         if (id.startsWith('badge|')) {
           const parts = id.split('|')
-          if (parts.length !== 4 && parts.length !== 5) return
-          const [, label, color, textColor, mode] = parts
-          const rim = mode === 'd' ? '#0f141b' : '#ffffff'
+          if (parts.length !== 5) return
+          const [, tone, label, color, textColor] = parts
+          const rim = tone === 'dark' ? '#0f141b' : '#ffffff'
           m.addImage(id, busBadge(label, color, textColor, rim), {
             pixelRatio: 2,
           })
         }
       })
 
-      /** Builds or rebuilds all custom sources and layers after every style.load. */
+      /** Builds all custom sources and layers after the Positron style loads. */
       const setupMapLayers = () => {
         if (cancelled) return
-        const dark = themeRef.current === 'dark'
         const christmasMap = isChristmasSeason()
-        const halteColor = dark
-          ? christmasMap
-            ? '#4ade80'
-            : '#60a5fa'
-          : christmasMap
-            ? '#146c43'
-            : HALTE_COLOR
-        const haloColor = dark ? '#0f141b' : '#ffffff'
-        const stopTextColor = dark ? '#e2e8f0' : '#0d1b2a'
-        const minorStopTextColor = dark ? '#94a3b8' : '#4a5866'
-        const routeCasingColor = dark ? '#0f141b' : '#ffffff'
+        const initialPalette = evaluateMapTimePalette(
+          effectiveMinutesRef.current,
+          christmasMap,
+        )
+        const dark = initialPalette.uiTone === 'dark'
+        const halteColor = initialPalette.halteColor
+        const haloColor = initialPalette.labelHalo
+        const stopTextColor = initialPalette.stopText
+        const minorStopTextColor = initialPalette.stopMinorText
+        const routeCasingColor = initialPalette.markerRim
         const styleLayers = m.getStyle().layers
         const styleSources = m.getStyle().sources
         const hasOpenMapTiles = 'openmaptiles' in styleSources
         const labels = styleLayers.find((l) => l.type === 'symbol')?.id
 
-        // Adjust Positron water and greenery softly; keep OpenFreeMap dark intact.
-        if (!dark) {
-          const waterColor = christmasMap ? '#bcd6e6' : '#c4dbe7'
-          const parkColor = christmasMap ? '#cfe0d3' : '#dce8d5'
-          const woodColor = christmasMap ? '#bfd4c5' : '#cde0c4'
-          const grassColor = christmasMap ? '#dce7df' : '#e2ecd8'
-          if (m.getLayer('water')) {
-            m.setPaintProperty('water', 'fill-color', waterColor)
-          }
-          if (m.getLayer('waterway')) {
-            m.setPaintProperty('waterway', 'line-color', waterColor)
-          }
-          if (m.getLayer('park')) {
-            m.setPaintProperty('park', 'fill-color', parkColor)
-          }
-          if (m.getLayer('landcover_wood')) {
-            m.setPaintProperty('landcover_wood', 'fill-color', woodColor)
-          }
-          if (hasOpenMapTiles && !m.getLayer('landcover_grass')) {
-            m.addLayer(
-              {
-                id: 'landcover_grass',
-                type: 'fill',
-                source: 'openmaptiles',
-                'source-layer': 'landcover',
-                filter: [
-                  'in',
-                  ['get', 'class'],
-                  ['literal', ['grass', 'farmland']],
-                ],
-                paint: { 'fill-color': grassColor },
-              },
-              m.getLayer('water') ? 'water' : labels,
-            )
-          }
-        }
-
-        // Subtle atmospheric horizon haze matched to 3D buildings and sky.
-        if (typeof m.setSky === 'function') {
-          m.setSky(
-            dark
-              ? {
-                  'sky-color': christmasMap ? '#101b19' : '#0f172a',
-                  'horizon-color': christmasMap ? '#1d2d29' : '#1e293b',
-                  'fog-color': christmasMap ? '#131d1a' : '#131c28',
-                  'sky-horizon-blend': 0.55,
-                  'horizon-fog-blend': 0.6,
-                  'fog-ground-blend': 0.45,
-                  'atmosphere-blend': 0.75,
-                }
-              : {
-                  'sky-color': christmasMap ? '#cfe0ee' : '#c6dcf4',
-                  'horizon-color': christmasMap ? '#eef2ef' : '#edf2f7',
-                  'fog-color': christmasMap ? '#f2f0ec' : '#eef1f5',
-                  'sky-horizon-blend': 0.55,
-                  'horizon-fog-blend': 0.65,
-                  'fog-ground-blend': 0.45,
-                  'atmosphere-blend': 0.65,
-                },
+        if (hasOpenMapTiles && !m.getLayer('landcover_grass')) {
+          m.addLayer(
+            {
+              id: 'landcover_grass',
+              type: 'fill',
+              source: 'openmaptiles',
+              'source-layer': 'landcover',
+              filter: [
+                'in',
+                ['get', 'class'],
+                ['literal', ['grass', 'farmland']],
+              ],
+              paint: { 'fill-color': initialPalette.grass },
+            },
+            m.getLayer('water') ? 'water' : labels,
           )
         }
-
-        // Anchor sunlight to map coordinates (NW, ~321 deg) so buildings match Bus3DLayer SUN_DIR.
-        m.setLight({
-          anchor: 'map',
-          color: dark ? '#b8ccf0' : '#fffaf2',
-          intensity: dark ? 0.3 : 0.38,
-          position: [1.15, 321, 42],
-        })
 
         // Subtle KRL/MRT/LRT rail overlay below 3D buildings when the basemap lacks native rail layers.
         if (hasOpenMapTiles) {
@@ -1545,7 +1597,7 @@ export function RouteMap({
                   ['literal', ['rail', 'transit']],
                 ],
                 paint: {
-                  'line-color': dark ? '#5c7696' : '#8fa3b8',
+                  'line-color': initialPalette.railway,
                   'line-width': [
                     'interpolate',
                     ['linear'],
@@ -1558,7 +1610,7 @@ export function RouteMap({
                     2.2,
                   ],
                   'line-dasharray': [4, 3],
-                  'line-opacity': dark ? 0.55 : 0.45,
+                  'line-opacity': 0.5,
                 },
               },
               labels,
@@ -1573,29 +1625,17 @@ export function RouteMap({
               minzoom: ZOOM_3D_MIN_LAYER,
               filter: ['!=', ['get', 'hide_3d'], true],
               paint: {
-                'fill-extrusion-color': dark
-                  ? [
-                      'interpolate',
-                      ['linear'],
-                      ['coalesce', ['get', 'render_height'], 0],
-                      0,
-                      '#222c3a',
-                      40,
-                      '#2b3749',
-                      120,
-                      '#37455b',
-                    ]
-                  : [
-                      'interpolate',
-                      ['linear'],
-                      ['coalesce', ['get', 'render_height'], 0],
-                      0,
-                      christmasMap ? '#ebe7df' : '#e6e6e1',
-                      40,
-                      christmasMap ? '#e0dcd4' : '#dcdde2',
-                      120,
-                      christmasMap ? '#d3d8de' : '#cdd4e0',
-                    ],
+                'fill-extrusion-color': [
+                  'interpolate',
+                  ['linear'],
+                  ['coalesce', ['get', 'render_height'], 0],
+                  0,
+                  initialPalette.building3d[0],
+                  40,
+                  initialPalette.building3d[1],
+                  120,
+                  initialPalette.building3d[2],
+                ],
                 'fill-extrusion-height': [
                   'interpolate',
                   ['linear'],
@@ -1621,7 +1661,7 @@ export function RouteMap({
                   ZOOM_3D_START,
                   0,
                   ZOOM_3D_START + 0.6,
-                  dark ? 0.88 : 0.85,
+                  initialPalette.building3dOpacity,
                 ],
                 'fill-extrusion-vertical-gradient': true,
               },
@@ -1658,7 +1698,7 @@ export function RouteMap({
             paint: {
               'line-color': ['get', 'color'],
               'line-width': routeWidthExpression(),
-              'line-opacity': ROUTE_OPACITY,
+              'line-opacity': initialPalette.routeOpacity,
               'line-opacity-transition': { duration: motionMs },
             },
           },
@@ -2049,7 +2089,7 @@ export function RouteMap({
           { dimOpacity: 0.25 },
         )
         bus3D.setSelected(selectedBusRef.current)
-        bus3D.setDarkMode(dark)
+        bus3D.setLighting(initialPalette.bus3d)
         bus3DRef.current = bus3D
         m.addLayer(bus3D.layer)
         m.addLayer({
@@ -2059,11 +2099,7 @@ export function RouteMap({
           minzoom: ARROW_ZOOM[0],
           maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
           layout: {
-            'icon-image': [
-              'concat',
-              dark ? 'arrow-dark-' : 'arrow-',
-              ['get', 'color'],
-            ],
+            'icon-image': busHeadingIconExpr(initialPalette.uiTone),
             'icon-rotate': ['get', 'bearing'],
             'icon-rotation-alignment': 'map',
             'icon-pitch-alignment': 'viewport',
@@ -2092,16 +2128,7 @@ export function RouteMap({
           minzoom: LABEL_FADE[0],
           maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
           layout: {
-            'icon-image': [
-              'concat',
-              'badge|',
-              ['get', 'label'],
-              '|',
-              ['get', 'color'],
-              '|',
-              ['get', 'textColor'],
-              dark ? '|d' : '|l',
-            ],
+            'icon-image': busBadgeIconExpr(initialPalette.uiTone),
             'icon-size': [
               'interpolate',
               ['linear'],
@@ -2151,7 +2178,11 @@ export function RouteMap({
           'place_city_large',
         ])
           if (m.getLayer(id)) m.moveLayer(id)
-        setStyleVersion((v) => v + 1)
+        applyMapTimePalette(m, initialPalette, {
+          hasSelectedBus: selectedBusRef.current !== null,
+          hasPickedRoutes: pickedRef.current.size > 0,
+          pickedRouteOpacity: PICKED_ROUTE_OPACITY,
+        })
         setReady(true)
       }
 
@@ -2894,7 +2925,7 @@ export function RouteMap({
 
   useEffect(() => {
     syncBuses.current()
-  }, [ready, styleVersion, routeCodes, pickKey, selectedBus])
+  }, [ready, routeCodes, pickKey, selectedBus])
 
   const { perRoute, shown: shownCount } = busCounts
 
@@ -2912,10 +2943,10 @@ export function RouteMap({
       'routes',
       'line-opacity',
       selectedBus
-        ? DIM_ROUTE_OPACITY
+        ? paletteRef.current.dimRouteOpacity
         : hasPick
           ? PICKED_ROUTE_OPACITY
-          : ROUTE_OPACITY,
+          : paletteRef.current.routeOpacity,
     )
     if (m.getLayer('routes-casing')) {
       m.setPaintProperty(
@@ -2968,7 +2999,7 @@ export function RouteMap({
     m.setLayoutProperty('buses-hit', 'circle-sort-key', sortKey)
     m.setLayoutProperty('bus-heading', 'symbol-sort-key', sortKey)
     m.setLayoutProperty('bus-badge', 'symbol-sort-key', sortKey)
-  }, [selectedBus, picked.size, ready, styleVersion])
+  }, [selectedBus, picked.size, ready])
 
   // Frame the newly selected bus and its route ahead once per selection change.
   useEffect(() => {
@@ -3001,18 +3032,6 @@ export function RouteMap({
       m.easeTo({ center: [bus.longitude, bus.latitude], padding, duration })
     }
   }, [selectedBus, ready])
-
-  /** Switches between light and dark styles without diffing so custom layers rebuild cleanly. */
-  const toggleTheme = () => {
-    const next: ThemeMode = themeRef.current === 'dark' ? 'light' : 'dark'
-    themeRef.current = next
-    setTheme(next)
-    applyTheme(next)
-    bus3DRef.current?.setDarkMode(next === 'dark')
-    map.current?.setStyle(next === 'dark' ? DARK_STYLE_URL : LIGHT_STYLE_URL, {
-      diff: false,
-    })
-  }
 
   /** Toggles live 3D camera follow mode on the currently selected bus. */
   const toggleFollowBus = () => {
@@ -3081,7 +3100,15 @@ export function RouteMap({
         routesRef.current = d.routes
         setRouteList(d.routes)
         const m = map.current
-        m?.setPaintProperty('routes', 'line-opacity', ROUTE_OPACITY)
+        m?.setPaintProperty(
+          'routes',
+          'line-opacity',
+          selectedBusRef.current
+            ? paletteRef.current.dimRouteOpacity
+            : pickedRef.current.size > 0
+              ? PICKED_ROUTE_OPACITY
+              : paletteRef.current.routeOpacity,
+        )
         // Keep the map within 5 km of the routes shown instead of the world.
         const b = boundsAround(d.routes, 5)
         if (m && b) {
@@ -3157,7 +3184,7 @@ export function RouteMap({
     )
     m.getSource<GeoJSONSource>('routes')?.setData(data.current)
     drawStops()
-  }, [ready, styleVersion, routeList, pickKey])
+  }, [ready, routeList, pickKey])
 
   // Frame newly picked routes on the map without re-flying on style theme swaps.
   useEffect(() => {
@@ -3202,7 +3229,7 @@ export function RouteMap({
         if (!ctrl.signal.aborted) setStopsLoading(false)
       })
     return () => ctrl.abort()
-  }, [ready, styleVersion, typeKey, showStops, searchOpen, attempt])
+  }, [ready, typeKey, showStops, searchOpen, attempt])
 
   /** Flies to a stop selected from search and opens its route popup. */
   const handleSelectSearchStop = (stop: Stop) => {
@@ -3778,6 +3805,16 @@ export function RouteMap({
             }}
           />
         )}
+        {import.meta.env.DEV && (
+          <DevTimeSlider
+            minutes={effectiveMinutes}
+            phaseLabel={phase.label}
+            isManual={devMinutes !== null}
+            mode={mapMode}
+            onMinutesChange={handleDevMinutesChange}
+            onResetLive={handleResetDevTime}
+          />
+        )}
       </div>
 
       {/* Floating top bar: what's on the map and the feed state. Across the
@@ -3820,15 +3857,22 @@ export function RouteMap({
         )}
       </div>
 
-      {/* Search and stop layer toggle, grouped under the top bar like the
-          place chips in Google Maps. */}
-      <div className="fade-in absolute left-3 top-[calc(env(safe-area-inset-top)+4.5rem)] z-10 flex items-center gap-2 md:left-auto md:right-6 md:top-[5.25rem]">
+      {/* Search, stop layer toggle, and map time mode selector under the top bar. */}
+      <div className="fade-in absolute left-3 top-[calc(env(safe-area-inset-top)+4.5rem)] z-10 flex max-w-[calc(100%-4.75rem)] flex-wrap items-center gap-2 md:left-auto md:right-6 md:top-[5.25rem] md:max-w-none md:flex-nowrap">
+        <div className="order-last md:order-first">
+          <MapModeControl
+            mode={mapMode}
+            phaseLabel={phase.label}
+            isDark={palette.uiTone === 'dark'}
+            onModeChange={handleMapModeChange}
+          />
+        </div>
         <button
           type="button"
           data-keep-bus-info=""
           aria-label="Cari halte atau rute"
           onClick={() => setSearchOpen(true)}
-          className={`flex h-11 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--surface)] px-4 text-sm font-semibold text-[var(--ink)] shadow-[var(--shadow)] transition-colors duration-150 hover:bg-[var(--field)] md:h-10 ${focus}`}
+          className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--surface)] px-4 text-sm font-semibold text-[var(--ink)] shadow-[var(--shadow)] transition-colors duration-150 hover:bg-[var(--field)] md:h-10 ${focus}`}
         >
           <svg
             aria-hidden="true"
@@ -3849,7 +3893,7 @@ export function RouteMap({
           type="button"
           aria-pressed={showStops}
           onClick={() => onShowStopsChange(!showStops)}
-          className={`flex h-11 cursor-pointer items-center gap-1.5 rounded-full px-4 text-sm font-semibold shadow-[var(--shadow)] transition-colors duration-150 md:h-10 ${showStops ? 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]' : 'bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--field)]'} ${focus}`}
+          className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-4 text-sm font-semibold shadow-[var(--shadow)] transition-colors duration-150 md:h-10 ${showStops ? 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]' : 'bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--field)]'} ${focus}`}
         >
           <svg
             aria-hidden="true"
@@ -3994,39 +4038,6 @@ export function RouteMap({
           </div>
         </div>
       )}
-
-      {/* Dark mode toggle: below compass on mobile, above fullscreen on desktop. */}
-      <button
-        type="button"
-        data-keep-bus-info=""
-        onClick={toggleTheme}
-        aria-pressed={theme === 'dark'}
-        aria-label={
-          theme === 'dark' ? 'Aktifkan mode terang' : 'Aktifkan mode gelap'
-        }
-        title={theme === 'dark' ? 'Mode terang' : 'Mode gelap'}
-        className={`fade-in absolute right-3 top-[calc(env(safe-area-inset-top)+8rem)] z-10 flex h-12 w-12 cursor-pointer items-center justify-center rounded-full bg-[var(--surface)] text-[var(--ink-soft)] shadow-[var(--shadow)] transition-[scale,background-color,color] duration-150 hover:bg-[var(--field)] hover:text-[var(--ink)] active:scale-95 md:bottom-[19.5rem] md:right-6 md:top-auto md:z-[5] ${focus}`}
-      >
-        <svg
-          aria-hidden="true"
-          viewBox="0 0 24 24"
-          className="h-5 w-5"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={2}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          {theme === 'dark' ? (
-            <>
-              <circle cx="12" cy="12" r="4" />
-              <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" />
-            </>
-          ) : (
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z" />
-          )}
-        </svg>
-      </button>
 
       {/* Desktop fullscreen toggle above the compass button. */}
       <FullscreenControl

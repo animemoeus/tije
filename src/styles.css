@@ -54,6 +54,7 @@
   --shadow: 0 1px 3px rgb(42 35 28 / 0.22), 0 4px 10px 3px rgb(42 35 28 / 0.11);
 }
 
+/* Placed after [data-season='christmas'] so dark mode stays dark during December and January. */
 :root[data-theme='dark'][data-season='christmas'] {
   --ground: #111815;
   --surface: #17201c;
@@ -382,6 +383,52 @@
   to {
     transform: translate3d(var(--flake-drift), calc(100dvh + 24px), 0);
   }
+}
+
+/* 24-hour gradient track for the local development time slider. */
+.dev-time-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    #101722 0%,
+    #1a263a 18%,
+    #d98470 23%,
+    #f6eadb 27%,
+    #cde1f5 45%,
+    #c6dcf4 58%,
+    #f4c598 70%,
+    #d9765f 75%,
+    #1c2a40 82%,
+    #101722 100%
+  );
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+
+.dev-time-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 2.5px solid var(--accent);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.35);
+  cursor: grab;
+}
+
+.dev-time-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 2.5px solid var(--accent);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.35);
+  cursor: grab;
 }
 
 @media (prefers-reduced-motion: reduce) {
