@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { API } from '#/api'
+import { resolveRouteBadgeColors } from '#/mapTime'
 
 // A `bus` event from GET /buses/{bus_body_no}, only the fields shown here.
 // The API also sends speed, timestamp and estimated_time_next_stops, but
@@ -41,6 +42,7 @@ export type FollowCameraMode = 'free' | 'chase'
  */
 export function BusInfo({
   busNo,
+  dark = false,
   onClose,
   following = false,
   onToggleFollow,
@@ -52,6 +54,7 @@ export function BusInfo({
   onExpand,
 }: {
   busNo: string
+  dark?: boolean
   onClose: () => void
   following?: boolean
   onToggleFollow?: () => void
@@ -138,7 +141,13 @@ export function BusInfo({
 
   const focus =
     'outline-none focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]'
-  const color = `#${bus?.route_color || '5f6368'}`
+  const badgeStyle = resolveRouteBadgeColors(
+    bus?.route_color,
+    bus?.route_text_color,
+    dark,
+    '5f6368',
+  )
+  const color = badgeStyle.background
   const hasStops = !!bus && !!(bus.prev_stop_name || bus.next_stop_name)
   const canMinimize = following && !!onMinimize
 
@@ -187,10 +196,7 @@ export function BusInfo({
             {bus?.route_code && (
               <span
                 className="flex h-8 min-w-9 shrink-0 items-center justify-center rounded-lg px-2 text-sm font-bold tabular-nums"
-                style={{
-                  background: color,
-                  color: `#${bus.route_text_color || 'ffffff'}`,
-                }}
+                style={badgeStyle}
               >
                 {bus.route_code}
               </span>
@@ -335,10 +341,7 @@ export function BusInfo({
         {bus?.route_code && (
           <span
             className="flex h-9 min-w-10 shrink-0 items-center justify-center rounded-lg px-2.5 text-base font-bold tabular-nums"
-            style={{
-              background: color,
-              color: `#${bus.route_text_color || 'ffffff'}`,
-            }}
+            style={badgeStyle}
           >
             {bus.route_code}
           </span>

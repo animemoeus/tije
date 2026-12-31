@@ -139,6 +139,13 @@
   border: 1px solid var(--line);
 }
 
+:root[data-theme='dark'] .stop-route-chip,
+:root[data-theme='dark'] .bus-picker-code {
+  box-shadow:
+    0 0 0 1px rgb(255 255 255 / 0.16),
+    0 0 10px rgb(255 255 255 / 0.08);
+}
+
 /* The popup's content is one div; stack what's inside it. */
 .maplibregl-popup-content > div {
   display: grid;

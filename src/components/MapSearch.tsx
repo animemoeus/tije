@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { resolveRouteBadgeColors } from '#/mapTime'
 
 export type SearchRouteItem = {
   route_code: string
@@ -107,6 +108,7 @@ function filterStops(
  */
 export function MapSearch({
   open,
+  dark = false,
   onClose,
   routes,
   perRoute,
@@ -116,6 +118,7 @@ export function MapSearch({
   onSelectStop,
 }: {
   open: boolean
+  dark?: boolean
   onClose: () => void
   routes: Array<SearchRouteItem>
   perRoute: Map<string, number>
@@ -300,10 +303,12 @@ export function MapSearch({
                   >
                     <span
                       className="min-w-10 shrink-0 rounded-md px-2 py-0.5 text-center text-xs font-bold leading-5 tabular-nums"
-                      style={{
-                        background: `#${route.route_color || '5f6368'}`,
-                        color: `#${route.route_text_color || 'ffffff'}`,
-                      }}
+                      style={resolveRouteBadgeColors(
+                        route.route_color,
+                        route.route_text_color,
+                        dark,
+                        '5f6368',
+                      )}
                     >
                       {route.route_code}
                     </span>
