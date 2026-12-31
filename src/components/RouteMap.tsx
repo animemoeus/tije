@@ -76,6 +76,13 @@ const BUS_STOP_ZOOM = 14
 // Stop names appear from this zoom; BRT halte names from HALTE_LABEL_ZOOM.
 const STOP_LABEL_ZOOM = 15
 const HALTE_LABEL_ZOOM = 13
+// Max zoom and thresholds for automatic zoom-driven 3D pitch and buildings.
+const MAX_ZOOM = 19
+const ZOOM_3D_MIN_LAYER = 16
+const ZOOM_3D_START = 16.5
+const ZOOM_3D_EXTRUDE_FULL = 17.3
+const ZOOM_3D_FULL = 18.5
+const MAX_3D_PITCH = 55
 // Transjakarta blue (--accent in light mode) for BRT haltes and the open stop.
 const HALTE_COLOR = '#0057b8'
 // The user's dot and accuracy circle, Google Maps blue.
@@ -120,6 +127,17 @@ const SHEET_DISMISS_RATIO = 0.3
 const SHEET_FLICK_MIN_Y = 24
 const SHEET_FLICK_VELOCITY = 0.5
 const SHEET_VELOCITY_STALE_MS = 100
+
+/**
+ * Target camera pitch in degrees for `zoom`, easing from 0 at ZOOM_3D_START
+ * to MAX_3D_PITCH at ZOOM_3D_FULL with a smoothstep curve.
+ */
+function autoPitchForZoom(zoom: number): number {
+  if (zoom <= ZOOM_3D_START) return 0
+  if (zoom >= ZOOM_3D_FULL) return MAX_3D_PITCH
+  const t = (zoom - ZOOM_3D_START) / (ZOOM_3D_FULL - ZOOM_3D_START)
+  return MAX_3D_PITCH * t * t * (3 - 2 * t)
+}
 
 /**
  * Whether a downward drag of `offset` px on a sheet of `height` px at
@@ -981,11 +999,17 @@ export function RouteMap({
         style: 'https://tiles.openfreemap.org/styles/positron',
         center: [106.8456, -6.2088],
         zoom: 11,
+        maxZoom: MAX_ZOOM,
+        canvasContextAttributes: { antialias: true },
         attributionControl: false,
-        // Allow 2D bearing rotation while keeping 3D pitch disabled.
+        // Allow 2D bearing rotation; pitch follows zoom automatically.
         pitchWithRotate: false,
         touchPitch: false,
       })
+      // Update pitch inside camera transform so zoom animations and inertia stay intact.
+      m.setTransformCameraUpdate(({ zoom }) => ({
+        pitch: autoPitchForZoom(zoom),
+      }))
       // Draw the arrow and composite badge the first time a bus needs them.
       // A resolver, since a styleimagemissing listener can't supply the image
       // for the request that fired it (maplibre then warns it's missing).
@@ -1031,9 +1055,67 @@ export function RouteMap({
           },
           'water',
         )
-        // Routes and stops go under the basemap's labels so place names
-        // stay readable; the buses stay on top of everything.
+        // Extruded buildings, routes, and stops go under the basemap's labels
+        // so place names stay readable; the buses stay on top of everything.
         const labels = m.getStyle().layers.find((l) => l.type === 'symbol')?.id
+        m.setLight({
+          anchor: 'viewport',
+          color: '#ffffff',
+          intensity: 0.35,
+          position: [1.15, 210, 30],
+        })
+        m.addLayer(
+          {
+            id: '3d-buildings',
+            type: 'fill-extrusion',
+            source: 'openmaptiles',
+            'source-layer': 'building',
+            minzoom: ZOOM_3D_MIN_LAYER,
+            filter: ['!=', ['get', 'hide_3d'], true],
+            paint: {
+              'fill-extrusion-color': [
+                'interpolate',
+                ['linear'],
+                ['coalesce', ['get', 'render_height'], 0],
+                0,
+                christmasMap ? '#ebe7df' : '#e6e6e1',
+                40,
+                christmasMap ? '#e0dcd4' : '#dcdde2',
+                120,
+                christmasMap ? '#d3d8de' : '#cdd4e0',
+              ],
+              'fill-extrusion-height': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                ZOOM_3D_START,
+                0,
+                ZOOM_3D_EXTRUDE_FULL,
+                ['coalesce', ['get', 'render_height'], 0],
+              ],
+              'fill-extrusion-base': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                ZOOM_3D_START,
+                0,
+                ZOOM_3D_EXTRUDE_FULL,
+                ['coalesce', ['get', 'render_min_height'], 0],
+              ],
+              'fill-extrusion-opacity': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                ZOOM_3D_START,
+                0,
+                ZOOM_3D_START + 0.6,
+                0.85,
+              ],
+              'fill-extrusion-vertical-gradient': true,
+            },
+          },
+          labels,
+        )
         m.addSource('routes', { type: 'geojson', data: data.current })
         m.addLayer(
           {
@@ -1257,6 +1339,7 @@ export function RouteMap({
             'icon-image': ['concat', 'arrow-', ['get', 'color']],
             'icon-rotate': ['get', 'bearing'],
             'icon-rotation-alignment': 'map',
+            'icon-pitch-alignment': 'viewport',
             // Just outside the circle, straight "up" from the bus; the map
             // turns it with icon-rotate. Built from a number because
             // maplibre turns array properties into JSON strings.

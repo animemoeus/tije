@@ -15,9 +15,9 @@ function normalizeBearing(deg: number): number {
 }
 
 /**
- * Floating compass button that shows the current map orientation and resets
- * bearing to North on click. Isolated from RouteMap so MapLibre rotate events
- * only re-render this control.
+ * Floating compass button that shows the current map bearing and 3D pitch tilt,
+ * and resets bearing to North on click. Isolated from RouteMap so camera
+ * updates only re-render this control.
  */
 export function CompassControl({
   mapRef,
@@ -27,18 +27,35 @@ export function CompassControl({
   ready: boolean
 }) {
   const [bearing, setBearing] = useState(0)
+  const [pitch, setPitch] = useState(0)
 
   useEffect(() => {
     const m = mapRef.current
     if (!m || !ready) return
-    /** Reads the current map bearing into local state. */
-    const sync = () => setBearing(m.getBearing())
+    /** Reads the current map bearing and pitch into local state. */
+    const sync = () => {
+      const nextBearing = m.getBearing()
+      const nextPitch = m.getPitch()
+      setBearing((prev) =>
+        Math.abs(prev - nextBearing) < 0.05 ? prev : nextBearing,
+      )
+      setPitch((prev) => (Math.abs(prev - nextPitch) < 0.05 ? prev : nextPitch))
+    }
     sync()
+    // Zoom updates pitch through setTransformCameraUpdate without always firing pitch events.
     m.on('rotate', sync)
     m.on('rotateend', sync)
+    m.on('zoom', sync)
+    m.on('zoomend', sync)
+    m.on('pitch', sync)
+    m.on('pitchend', sync)
     return () => {
       m.off('rotate', sync)
       m.off('rotateend', sync)
+      m.off('zoom', sync)
+      m.off('zoomend', sync)
+      m.off('pitch', sync)
+      m.off('pitchend', sync)
     }
   }, [mapRef, ready])
 
@@ -71,7 +88,12 @@ export function CompassControl({
         aria-hidden="true"
         viewBox="0 0 24 24"
         className="h-6 w-6"
-        style={{ transform: `rotate(${-bearing}deg)` }}
+        style={{
+          transform:
+            pitch > 0
+              ? `perspective(80px) rotateX(${pitch * 0.75}deg) rotate(${-bearing}deg)`
+              : `rotate(${-bearing}deg)`,
+        }}
       >
         <path d="M12 2.5 15.5 12h-7Z" fill="var(--festive-red, #d93025)" />
         <path d="M12 21.5 8.5 12h7Z" fill="currentColor" opacity="0.55" />
