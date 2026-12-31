@@ -3976,7 +3976,13 @@ export function RouteMap({
         >
           <header className="max-md:hidden">
             <div className="flex items-center gap-2">
-              <h1 className="m-0 text-xl font-bold leading-tight">Tije</h1>
+              <h1 className="m-0 text-xl font-bold leading-tight">
+                Tije
+                <span className="sr-only">
+                  {' '}
+                  – Peta Live Bus Transjakarta Real-Time
+                </span>
+              </h1>
               <span
                 aria-hidden="true"
                 className="christmas-only items-center"
