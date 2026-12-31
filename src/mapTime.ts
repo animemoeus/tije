@@ -1225,6 +1225,13 @@ const PRIMARY_LABELS = [
   'label_country_1',
 ]
 
+/** OpenFreeMap Positron road-number shield layers hidden to remove repeated route boxes. */
+export const ROAD_SHIELD_LAYERS = [
+  'highway-shield-non-us',
+  'highway-shield-us-interstate',
+  'road_shield_us',
+] as const
+
 /** Builds the icon-image expression for bus heading arrows matching the UI tone. */
 export function busHeadingIconExpr(tone: UiTone): ExpressionSpecification {
   return [
@@ -1562,6 +1569,11 @@ export function applyMapTimePalette(
     }
     if (map.getLayer('route-arrows')) {
       map.setLayoutProperty('route-arrows', 'icon-image', 'route-chevron-light')
+    }
+    for (const id of ROAD_SHIELD_LAYERS) {
+      if (map.getLayer(id)) {
+        map.setLayoutProperty(id, 'visibility', 'none')
+      }
     }
   }
 }
