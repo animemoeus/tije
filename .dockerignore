@@ -1,0 +1,17 @@
+node_modules
+.output
+.tanstack
+.nitro
+.netlify
+dist
+dist-ssr
+.git
+.github
+.impeccable
+.taste-skill
+.vscode
+.env*
+!.env.example
+*.tsbuildinfo
+Dockerfile
+docker-compose*.yml
