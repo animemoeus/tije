@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import {
   HeadContent,
   Link,
@@ -9,6 +10,7 @@ import { TanStackRouterDevtoolsPanel } from '@tanstack/react-router-devtools'
 import { TanStackDevtools } from '@tanstack/react-devtools'
 
 import appCss from '../styles.css?url'
+import { initClarity } from '#/clarity'
 import { SEASON_INIT_SCRIPT } from '#/season'
 import {
   DEFAULT_DESCRIPTION,
@@ -117,10 +119,6 @@ export const Route = createRootRoute({
         {
           children: SEASON_INIT_SCRIPT,
         },
-        {
-          // Microsoft Clarity analytics
-          children: `(function(c,l,a,r,i,t,y){c[a]=c[a]||function(){(c[a].q=c[a].q||[]).push(arguments)};t=l.createElement(r);t.async=1;t.src="https://www.clarity.ms/tag/"+i;y=l.getElementsByTagName(r)[0];y.parentNode.insertBefore(t,y);})(window,document,"clarity","script","yxggzxrs1j");`,
-        },
         // Google Analytics (gtag.js)
         {
           async: true,
@@ -186,6 +184,11 @@ function RouteError({ reset }: ErrorComponentProps) {
 
 /** Root HTML shell wrapping the app, devtools, and client scripts. */
 function RootDocument({ children }: { children: React.ReactNode }) {
+  useEffect(() => {
+    // Load Clarity once on the client because head().scripts re-runs on hydration and head updates.
+    initClarity()
+  }, [])
+
   return (
     <html lang="id" suppressHydrationWarning>
       <head>

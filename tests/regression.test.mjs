@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { CLARITY_TAG_URL, initClarity } from '../src/clarity.ts'
 import {
   MAP_MODE_STORAGE_KEY,
   ROAD_SHIELD_LAYERS,
@@ -414,5 +415,149 @@ test('static follow skybox layer contract and map wiring', () => {
   assert.ok(
     relativeLuminance(nightSky.skyColor) < 0.05,
     `expected dark night skyColor luminance < 0.05, got ${nightSky.skyColor}`,
+  )
+})
+
+/** Creates a minimal fake browser global pair for testing initClarity in Node. */
+function createFakeBrowser({
+  scripts = [],
+  queryMatch = null,
+  firstScript = null,
+} = {}) {
+  const appended = []
+  const created = []
+  const fakeWindow = {}
+  const fakeDocument = {
+    scripts,
+    querySelector: (selector) =>
+      selector.includes('clarity.ms/tag/') ? queryMatch : null,
+    createElement: (tag) => {
+      const attrs = new Map()
+      const el = {
+        tagName: tag.toUpperCase(),
+        async: false,
+        src: '',
+        attrs,
+        setAttribute: (name, value) => attrs.set(name, value),
+        getAttribute: (name) => attrs.get(name) ?? null,
+      }
+      created.push(el)
+      return el
+    },
+    getElementsByTagName: (tag) => ({
+      item: (index) => (tag === 'script' && index === 0 ? firstScript : null),
+    }),
+    head: {
+      appendChild: (el) => {
+        appended.push(el)
+        scripts.push(el)
+        return el
+      },
+    },
+  }
+  return { fakeWindow, fakeDocument, appended, created }
+}
+
+/** Runs a callback with temporary global window and document values. */
+function withFakeGlobals(fakeWindow, fakeDocument, fn) {
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  Object.defineProperty(globalThis, 'window', {
+    value: fakeWindow,
+    configurable: true,
+    writable: true,
+  })
+  Object.defineProperty(globalThis, 'document', {
+    value: fakeDocument,
+    configurable: true,
+    writable: true,
+  })
+  try {
+    return fn()
+  } finally {
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow)
+    else delete globalThis.window
+    if (prevDocument) {
+      Object.defineProperty(globalThis, 'document', prevDocument)
+    } else {
+      delete globalThis.document
+    }
+  }
+}
+
+test('Microsoft Clarity initializes once and stays out of route head scripts', () => {
+  assert.equal(initClarity(), false)
+
+  const anchorInserted = []
+  const existingNonClarity = {
+    src: 'https://example.com/other.js',
+    parentNode: {
+      insertBefore: (el, ref) => {
+        assert.equal(ref, existingNonClarity)
+        anchorInserted.push(el)
+        firstEnv.fakeDocument.scripts.unshift(el)
+        return el
+      },
+    },
+  }
+  const firstEnv = createFakeBrowser({
+    scripts: [existingNonClarity],
+    firstScript: existingNonClarity,
+  })
+  withFakeGlobals(firstEnv.fakeWindow, firstEnv.fakeDocument, () => {
+    assert.equal(initClarity(), true)
+    assert.equal(anchorInserted.length, 1)
+    assert.equal(firstEnv.appended.length, 0)
+    const script = anchorInserted[0]
+    assert.equal(script.src, CLARITY_TAG_URL)
+    assert.equal(script.async, true)
+    assert.equal(script.getAttribute('fetchpriority'), 'low')
+    assert.equal(typeof firstEnv.fakeWindow.clarity, 'function')
+
+    firstEnv.fakeWindow.clarity('set', 'route', '1')
+    assert.deepEqual(firstEnv.fakeWindow.clarity.q, [['set', 'route', '1']])
+
+    assert.equal(initClarity(), false)
+    assert.equal(anchorInserted.length, 1)
+    assert.equal(firstEnv.created.length, 1)
+  })
+
+  const queryMatchEnv = createFakeBrowser({
+    queryMatch: { src: 'https://www.clarity.ms/tag/existing' },
+  })
+  withFakeGlobals(queryMatchEnv.fakeWindow, queryMatchEnv.fakeDocument, () => {
+    assert.equal(initClarity(), false)
+    assert.equal(queryMatchEnv.created.length, 0)
+  })
+
+  const scriptsMatchEnv = createFakeBrowser({
+    scripts: [{ src: 'https://www.clarity.ms/tag/existing' }],
+  })
+  withFakeGlobals(
+    scriptsMatchEnv.fakeWindow,
+    scriptsMatchEnv.fakeDocument,
+    () => {
+      assert.equal(initClarity(), false)
+      assert.equal(scriptsMatchEnv.created.length, 0)
+    },
+  )
+
+  const headFallbackEnv = createFakeBrowser()
+  withFakeGlobals(
+    headFallbackEnv.fakeWindow,
+    headFallbackEnv.fakeDocument,
+    () => {
+      assert.equal(initClarity(), true)
+      assert.equal(headFallbackEnv.appended.length, 1)
+      assert.equal(headFallbackEnv.appended[0].src, CLARITY_TAG_URL)
+    },
+  )
+
+  const rootSrc = readSource('src/routes/__root.tsx')
+  assert.doesNotMatch(rootSrc, /clarity\.ms\/tag/)
+  assert.match(rootSrc, /import\s+\{\s*initClarity\s*\}\s+from\s+'#\/clarity'/)
+  assert.match(
+    rootSrc,
+    /function RootDocument[\s\S]*?useEffect\(\(\)\s*=>\s*\{[\s\S]*?\binitClarity\(\)/,
   )
 })
