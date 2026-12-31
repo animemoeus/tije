@@ -10,6 +10,7 @@ dist-ssr
 .impeccable
 .taste-skill
 .vscode
+tests
 .env*
 !.env.example
 *.tsbuildinfo
