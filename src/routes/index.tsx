@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 import { DEFAULT_TYPES } from '#/api'
+import { SITE_URL, buildMapSeo, buildStructuredData } from '#/seo'
 import { RouteMap } from '../components/RouteMap'
 
 // Types shown when the URL has no ?type.
@@ -41,6 +42,27 @@ export const Route = createFileRoute('/')({
   // 'all' is the explicit "all routes" choice. ?rute=1,9 narrows the map to
   // those routes, and ?halte=off hides the stops.
   validateSearch: toSearch,
+  loaderDeps: ({ search }) => ({ type: search.type, rute: search.rute }),
+  head: ({ match }) => {
+    const seo = buildMapSeo(match.search)
+    return {
+      meta: [
+        { title: seo.title },
+        { name: 'description', content: seo.description },
+        { property: 'og:title', content: seo.ogTitle },
+        { property: 'og:description', content: seo.ogDescription },
+        { name: 'twitter:title', content: seo.ogTitle },
+        { name: 'twitter:description', content: seo.ogDescription },
+      ],
+      links: [{ rel: 'canonical', href: `${SITE_URL}/` }],
+      scripts: [
+        {
+          type: 'application/ld+json',
+          children: buildStructuredData(),
+        },
+      ],
+    }
+  },
   component: App,
 })
 

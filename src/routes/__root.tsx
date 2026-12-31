@@ -10,60 +10,31 @@ import { TanStackDevtools } from '@tanstack/react-devtools'
 
 import appCss from '../styles.css?url'
 import { SEASON_INIT_SCRIPT } from '#/season'
+import {
+  DEFAULT_DESCRIPTION,
+  DEFAULT_OG_DESCRIPTION,
+  DEFAULT_OG_TITLE,
+  DEFAULT_TITLE,
+  OG_IMAGE_ALT,
+  OG_IMAGE_HEIGHT,
+  OG_IMAGE_URL,
+  OG_IMAGE_WIDTH,
+  SITE_NAME,
+  SITE_URL,
+} from '#/seo'
 
 export const Route = createRootRoute({
-  head: () => ({
-    meta: [
-      {
-        charSet: 'utf-8',
-      },
+  head: ({ matches }) => {
+    const isNotFound = matches.some(
+      (match) => match.status === 'notFound' || match._notFound,
+    )
+
+    const baseMeta = [
+      { charSet: 'utf-8' },
       {
         name: 'viewport',
         content: 'width=device-width, initial-scale=1, viewport-fit=cover',
       },
-      {
-        title: 'Transjakarta Live – Lacak Posisi Bus Real-Time | Tije',
-      },
-      {
-        name: 'description',
-        content:
-          'Lacak posisi bus Transjakarta secara langsung di peta. Lihat bus BRT, Mikrotrans dan rute lainnya bergerak real-time, lengkap dengan rute dan halte.',
-      },
-      {
-        name: 'keywords',
-        content:
-          'transjakarta live, lacak bus transjakarta, posisi bus real-time, tracking transjakarta, peta transjakarta, rute transjakarta, halte transjakarta',
-      },
-      { property: 'og:type', content: 'website' },
-      { property: 'og:site_name', content: 'Tije' },
-      { property: 'og:locale', content: 'id_ID' },
-      {
-        property: 'og:title',
-        content: 'Transjakarta Live – Lacak Posisi Bus Real-Time',
-      },
-      {
-        property: 'og:description',
-        content:
-          'Lihat bus Transjakarta bergerak langsung di peta, lengkap dengan rute dan halte.',
-      },
-      { property: 'og:url', content: 'https://tije.info/' },
-      // ponytail: square app icon, swap for a 1200x630 map screenshot and a
-      // summary_large_image card when one exists.
-      { property: 'og:image', content: 'https://tije.info/icon-512.png' },
-      { property: 'og:image:width', content: '512' },
-      { property: 'og:image:height', content: '512' },
-      { property: 'og:image:alt', content: 'Logo Info Tije' },
-      { name: 'twitter:card', content: 'summary' },
-      {
-        name: 'twitter:title',
-        content: 'Transjakarta Live – Lacak Posisi Bus Real-Time',
-      },
-      {
-        name: 'twitter:description',
-        content:
-          'Lihat bus Transjakarta bergerak langsung di peta, lengkap dengan rute dan halte.',
-      },
-      { name: 'twitter:image', content: 'https://tije.info/icon-512.png' },
       // Installable from the browser menu ("Add to Home Screen") and opened
       // without browser chrome; iOS reads its own meta tags for that.
       // theme-color is managed by SEASON_INIT_SCRIPT so React 19 does not add
@@ -71,39 +42,96 @@ export const Route = createRootRoute({
       { name: 'mobile-web-app-capable', content: 'yes' },
       { name: 'apple-mobile-web-app-capable', content: 'yes' },
       { name: 'apple-mobile-web-app-status-bar-style', content: 'default' },
-      { name: 'apple-mobile-web-app-title', content: 'Tije' },
-    ],
-    links: [
-      {
-        rel: 'stylesheet',
-        href: appCss,
-      },
-      {
-        rel: 'icon',
-        type: 'image/png',
-        href: '/favicon.png',
-      },
-      { rel: 'manifest', href: '/manifest.webmanifest' },
-      { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' },
-    ],
-    scripts: [
-      {
-        children: SEASON_INIT_SCRIPT,
-      },
-      {
-        // Microsoft Clarity analytics
-        children: `(function(c,l,a,r,i,t,y){c[a]=c[a]||function(){(c[a].q=c[a].q||[]).push(arguments)};t=l.createElement(r);t.async=1;t.src="https://www.clarity.ms/tag/"+i;y=l.getElementsByTagName(r)[0];y.parentNode.insertBefore(t,y);})(window,document,"clarity","script","yxggzxrs1j");`,
-      },
-      // Google Analytics (gtag.js)
-      {
-        async: true,
-        src: 'https://www.googletagmanager.com/gtag/js?id=G-DTXJCB3P5R',
-      },
-      {
-        children: `window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-DTXJCB3P5R');`,
-      },
-    ],
-  }),
+      { name: 'apple-mobile-web-app-title', content: SITE_NAME },
+      { name: 'application-name', content: SITE_NAME },
+    ]
+
+    const seoMeta = isNotFound
+      ? [
+          { title: 'Halaman Tidak Ditemukan | Tije' },
+          { name: 'robots', content: 'noindex, nofollow' },
+        ]
+      : [
+          { title: DEFAULT_TITLE },
+          { name: 'description', content: DEFAULT_DESCRIPTION },
+          {
+            name: 'keywords',
+            content:
+              'transjakarta live, lacak bus transjakarta, posisi bus real-time, tracking transjakarta, peta transjakarta, rute transjakarta, halte transjakarta, koridor transjakarta, mikrotrans, jaklingko',
+          },
+          { name: 'author', content: 'Arter Tendean' },
+          {
+            name: 'robots',
+            content: 'index, follow, max-image-preview:large, max-snippet:-1',
+          },
+          { property: 'og:type', content: 'website' },
+          { property: 'og:site_name', content: SITE_NAME },
+          { property: 'og:locale', content: 'id_ID' },
+          { property: 'og:url', content: `${SITE_URL}/` },
+          { property: 'og:title', content: DEFAULT_OG_TITLE },
+          { property: 'og:description', content: DEFAULT_OG_DESCRIPTION },
+          { property: 'og:image', content: OG_IMAGE_URL },
+          { property: 'og:image:secure_url', content: OG_IMAGE_URL },
+          { property: 'og:image:type', content: 'image/png' },
+          { property: 'og:image:width', content: OG_IMAGE_WIDTH },
+          { property: 'og:image:height', content: OG_IMAGE_HEIGHT },
+          { property: 'og:image:alt', content: OG_IMAGE_ALT },
+          { name: 'twitter:card', content: 'summary_large_image' },
+          { name: 'twitter:title', content: DEFAULT_OG_TITLE },
+          { name: 'twitter:description', content: DEFAULT_OG_DESCRIPTION },
+          { name: 'twitter:image', content: OG_IMAGE_URL },
+          { name: 'twitter:image:alt', content: OG_IMAGE_ALT },
+        ]
+
+    return {
+      meta: [...baseMeta, ...seoMeta],
+      links: [
+        { rel: 'preconnect', href: 'https://fonts.googleapis.com' },
+        {
+          rel: 'preconnect',
+          href: 'https://fonts.gstatic.com',
+          crossOrigin: 'anonymous',
+        },
+        {
+          rel: 'stylesheet',
+          href: 'https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap',
+        },
+        {
+          rel: 'stylesheet',
+          href: appCss,
+        },
+        {
+          rel: 'icon',
+          type: 'image/png',
+          sizes: '64x64',
+          href: '/favicon.png',
+        },
+        { rel: 'manifest', href: '/manifest.webmanifest' },
+        {
+          rel: 'apple-touch-icon',
+          sizes: '180x180',
+          href: '/apple-touch-icon.png',
+        },
+      ],
+      scripts: [
+        {
+          children: SEASON_INIT_SCRIPT,
+        },
+        {
+          // Microsoft Clarity analytics
+          children: `(function(c,l,a,r,i,t,y){c[a]=c[a]||function(){(c[a].q=c[a].q||[]).push(arguments)};t=l.createElement(r);t.async=1;t.src="https://www.clarity.ms/tag/"+i;y=l.getElementsByTagName(r)[0];y.parentNode.insertBefore(t,y);})(window,document,"clarity","script","yxggzxrs1j");`,
+        },
+        // Google Analytics (gtag.js)
+        {
+          async: true,
+          src: 'https://www.googletagmanager.com/gtag/js?id=G-DTXJCB3P5R',
+        },
+        {
+          children: `window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-DTXJCB3P5R');`,
+        },
+      ],
+    }
+  },
   shellComponent: RootDocument,
   notFoundComponent: NotFound,
   errorComponent: RouteError,
