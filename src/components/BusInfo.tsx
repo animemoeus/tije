@@ -38,9 +38,13 @@ function formatAge(s: number) {
 export function BusInfo({
   busNo,
   onClose,
+  following = false,
+  onToggleFollow,
 }: {
   busNo: string
   onClose: () => void
+  following?: boolean
+  onToggleFollow?: () => void
 }) {
   const titleId = useId()
   const [bus, setBus] = useState<BusDetail | null>(null)
@@ -116,7 +120,7 @@ export function BusInfo({
       role="dialog"
       aria-labelledby={titleId}
       // On phones a bottom sheet resting on the tab bar; on desktop a card top left.
-      className="sheet-up absolute inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom))] z-20 max-h-[60dvh] overflow-y-auto rounded-t-[28px] bg-[var(--surface)] px-5 pb-5 pt-5 text-[var(--ink)] shadow-[0_-2px_12px_rgb(60_64_67/0.18)] md:inset-x-auto md:bottom-auto md:left-6 md:top-6 md:w-96 md:rounded-2xl md:p-5 md:shadow-[var(--shadow)] md:[animation:rise-in_300ms_cubic-bezier(0.16,1,0.3,1)_both] motion-reduce:animate-none"
+      className="sheet-up absolute inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom))] z-20 max-h-[60dvh] overflow-y-auto rounded-t-[28px] bg-[var(--surface)] px-5 pb-5 pt-5 text-[var(--ink)] shadow-[0_-2px_12px_rgb(60_64_67/0.18)] md:inset-x-auto md:bottom-auto md:left-6 md:top-6 md:w-[clamp(17rem,calc(100%-20.5rem),24rem)] md:max-w-[calc(100%-3rem)] md:rounded-2xl md:p-5 md:shadow-[var(--shadow)] md:[animation:rise-in_300ms_cubic-bezier(0.16,1,0.3,1)_both] motion-reduce:animate-none"
     >
       <div className="flex items-start gap-3">
         {bus?.route_code && (
@@ -264,8 +268,43 @@ export function BusInfo({
                 </li>
               </ol>
             )}
+            {onToggleFollow && (
+              <div className={hasStops ? 'mt-4' : 'mt-1'}>
+                <button
+                  type="button"
+                  data-keep-bus-info=""
+                  aria-pressed={following}
+                  onClick={onToggleFollow}
+                  className={`inline-flex h-10 min-h-10 cursor-pointer items-center gap-2 rounded-full px-4 text-sm font-semibold transition-colors duration-150 ${
+                    following
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]'
+                      : 'bg-[var(--field)] text-[var(--ink)] hover:brightness-95'
+                  } ${focus}`}
+                >
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 24 24"
+                    className="h-4 w-4"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth={2.2}
+                    strokeLinecap="round"
+                  >
+                    <circle cx="12" cy="12" r="6" />
+                    <circle
+                      cx="12"
+                      cy="12"
+                      r="2.2"
+                      fill={following ? 'currentColor' : 'none'}
+                    />
+                    <path d="M12 2v3m0 14v3M2 12h3m14 0h3" />
+                  </svg>
+                  {following ? 'Mengikuti bus' : 'Ikuti bus'}
+                </button>
+              </div>
+            )}
             <p
-              className={`m-0 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-[var(--ink-soft)] ${hasStops ? 'mt-4 border-t border-[var(--line)] pt-3' : ''}`}
+              className={`m-0 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-[var(--ink-soft)] ${hasStops || onToggleFollow ? 'mt-4 border-t border-[var(--line)] pt-3' : ''}`}
             >
               <span>
                 <span className="font-semibold text-[var(--ink)]">
