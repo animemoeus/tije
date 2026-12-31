@@ -55,7 +55,7 @@ const SHADOW_INSTANCE_FLOATS = 11
 const SHADOW_INSTANCE_BYTES = SHADOW_INSTANCE_FLOATS * 4
 const STRING_INSTANCE_FLOATS = 12
 const STRING_INSTANCE_BYTES = STRING_INSTANCE_FLOATS * 4
-const STRING_SEGMENTS = 10
+const STRING_SEGMENTS = 16
 const INITIAL_INSTANCE_CAPACITY = 128
 const MAX_COLOR_CACHE = 256
 const MAX_BALLOON_TEXTURES = 160
@@ -306,7 +306,7 @@ void main() {
 const STRING_VERTEX_SHADER = `#version 300 es
 precision highp float;
 
-layout(location = 0) in vec3 a_seg; // (t, side, tOther)
+layout(location = 0) in vec2 a_seg; // (t, side)
 
 layout(location = 1) in vec3 i_p0;
 layout(location = 2) in vec3 i_p1;
@@ -319,7 +319,10 @@ uniform mat4 u_matrix;
 uniform vec2 u_viewport;
 uniform float u_stringScale;
 
-out float v_side;
+out float v_distPx;
+out float v_t;
+flat out float v_coreHalfPx;
+flat out float v_haloHalfPx;
 out float v_alpha;
 out float v_selected;
 
@@ -338,29 +341,32 @@ vec4 projectLifted(vec3 worldPos, float t, float liftPx) {
 void main() {
   float t = a_seg.x;
   float side = a_seg.y;
-  float tOther = a_seg.z;
 
-  vec3 curWorld = evalBezier(i_p0, i_p1, i_p2, t);
-  vec3 otherWorld = evalBezier(i_p0, i_p1, i_p2, tOther);
+  // Symmetric central difference depends only on t so adjacent segments share identical normals.
+  float tA = max(0.0, t - 0.002);
+  float tB = min(1.0, t + 0.002);
+  vec4 clipCur = projectLifted(evalBezier(i_p0, i_p1, i_p2, t), t, i_liftPx);
+  vec4 clipA = projectLifted(evalBezier(i_p0, i_p1, i_p2, tA), tA, i_liftPx);
+  vec4 clipB = projectLifted(evalBezier(i_p0, i_p1, i_p2, tB), tB, i_liftPx);
 
-  vec4 clipCur = projectLifted(curWorld, t, i_liftPx);
-  vec4 clipOther = projectLifted(otherWorld, tOther, i_liftPx);
-
-  vec2 ndcCur = clipCur.xy / max(clipCur.w, 0.0001);
-  vec2 ndcOther = clipOther.xy / max(clipOther.w, 0.0001);
-
-  vec2 screenCur = ndcCur * u_viewport * 0.5;
-  vec2 screenOther = ndcOther * u_viewport * 0.5;
-  vec2 dir = tOther > t ? (screenOther - screenCur) : (screenCur - screenOther);
+  vec2 screenA = (clipA.xy / max(clipA.w, 0.0001)) * u_viewport * 0.5;
+  vec2 screenB = (clipB.xy / max(clipB.w, 0.0001)) * u_viewport * 0.5;
+  vec2 dir = screenB - screenA;
   float len = length(dir);
   vec2 tangent = len > 0.0001 ? dir / len : vec2(0.0, 1.0);
   vec2 normal = vec2(-tangent.y, tangent.x);
 
-  float halfWidthPx = mix(1.15, 1.45, i_selected) * u_stringScale;
-  vec2 offsetNdc = normal * side * halfWidthPx * (2.0 / u_viewport);
+  float coreHalfPx = mix(0.5, 0.65, i_selected) * u_stringScale;
+  float haloHalfPx = mix(1.05, 1.3, i_selected) * u_stringScale;
+  // Pad the ribbon quad so the AA falloff never clips against triangle edges.
+  float quadHalfPx = haloHalfPx + 2.0;
+  vec2 offsetNdc = normal * side * quadHalfPx * (2.0 / u_viewport);
 
   gl_Position = vec4(clipCur.xy + offsetNdc * clipCur.w, clipCur.z, clipCur.w);
-  v_side = side;
+  v_distPx = side * quadHalfPx;
+  v_t = t;
+  v_coreHalfPx = coreHalfPx;
+  v_haloHalfPx = haloHalfPx;
   v_alpha = i_alpha;
   v_selected = i_selected;
 }
@@ -369,21 +375,26 @@ void main() {
 const STRING_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 
-in float v_side;
+in float v_distPx;
+in float v_t;
+flat in float v_coreHalfPx;
+flat in float v_haloHalfPx;
 in float v_alpha;
 in float v_selected;
 
 out vec4 outColor;
 
 void main() {
-  float d = abs(v_side);
-  // Crisp dark slate core wrapped in a subtle white halo for contrast against roads and roofs.
-  float edge = 1.0 - smoothstep(0.76, 1.0, d);
-  float coreMask = 1.0 - smoothstep(0.32, 0.56, d);
+  float d = abs(v_distPx);
+  // Analytic derivative gives a consistent sub-pixel AA band at 1x and HiDPI screens.
+  float aa = max(fwidth(v_distPx) * 0.75, 0.35);
+  float haloCov = 1.0 - smoothstep(v_haloHalfPx - aa, v_haloHalfPx + aa, d);
+  float coreCov = 1.0 - smoothstep(v_coreHalfPx - aa, v_coreHalfPx + aa, d);
+  float roofCap = smoothstep(0.0, 0.035, v_t);
   vec3 haloColor = vec3(1.0);
-  vec3 coreColor = mix(vec3(0.2, 0.25, 0.33), vec3(0.12, 0.16, 0.24), v_selected);
-  vec3 rgb = mix(haloColor, coreColor, coreMask);
-  float baseAlpha = mix(0.72, 0.96, coreMask) * edge;
+  vec3 coreColor = mix(vec3(0.22, 0.28, 0.36), vec3(0.14, 0.2, 0.3), v_selected);
+  vec3 rgb = mix(haloColor, coreColor, coreCov);
+  float baseAlpha = mix(0.65, 0.9, coreCov) * haloCov * roofCap;
   float finalAlpha = baseAlpha * v_alpha;
   outColor = vec4(rgb * finalAlpha, finalAlpha);
 }
@@ -1085,32 +1096,13 @@ function createStringResources(gl: WebGL2RenderingContext): {
   for (let i = 0; i < STRING_SEGMENTS; i++) {
     const t0 = i / STRING_SEGMENTS
     const t1 = (i + 1) / STRING_SEGMENTS
-    verts.push(
-      t0,
-      -1,
-      t1,
-      t0,
-      1,
-      t1,
-      t1,
-      -1,
-      t0,
-      t1,
-      -1,
-      t0,
-      t0,
-      1,
-      t1,
-      t1,
-      1,
-      t0,
-    )
+    verts.push(t0, -1, t0, 1, t1, -1, t1, -1, t0, 1, t1, 1)
   }
   const segData = new Float32Array(verts)
   gl.bindBuffer(gl.ARRAY_BUFFER, segBuffer)
   gl.bufferData(gl.ARRAY_BUFFER, segData, gl.STATIC_DRAW)
   gl.enableVertexAttribArray(0)
-  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0)
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0)
 
   const initialData = new Float32Array(
     INITIAL_INSTANCE_CAPACITY * STRING_INSTANCE_FLOATS,
