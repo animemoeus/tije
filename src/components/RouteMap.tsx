@@ -39,6 +39,8 @@ import { BusInfo } from './BusInfo'
 import type { FollowCameraMode } from './BusInfo'
 import { VEHICLE_3D_ZOOM, createBus3DLayer } from './Bus3DLayer'
 import type { Bus3DLayerHandle } from './Bus3DLayer'
+import { createSkyboxLayer, skyboxPaletteFromMapTime } from './SkyboxLayer'
+import type { SkyboxLayerHandle } from './SkyboxLayer'
 import { ChristmasSnow } from './ChristmasSnow'
 import { CompassControl } from './CompassControl'
 import { FullscreenControl } from './FullscreenControl'
@@ -1114,6 +1116,7 @@ export function RouteMap({
     new Map<string, { feature: BusFeature; bus: Bus }>(),
   )
   const bus3DRef = useRef<Bus3DLayerHandle | null>(null)
+  const skyboxRef = useRef<SkyboxLayerHandle | null>(null)
   const [busCounts, setBusCounts] = useState<{
     perRoute: Map<string, number>
     shown: number
@@ -1259,6 +1262,7 @@ export function RouteMap({
         bus3DZoom: VEHICLE_3D_ZOOM,
       })
       bus3DRef.current?.setLighting(palette.bus3d)
+      skyboxRef.current?.setPalette(skyboxPaletteFromMapTime(palette))
     })
     return () => {
       if (timeApplyRafRef.current !== 0) {
@@ -1840,6 +1844,13 @@ export function RouteMap({
         const styleSources = m.getStyle().sources
         const hasOpenMapTiles = 'openmaptiles' in styleSources
         const labels = styleLayers.find((l) => l.type === 'symbol')?.id
+        const firstLayerId = styleLayers[0]?.id
+
+        const skybox = createSkyboxLayer()
+        skybox.setPalette(skyboxPaletteFromMapTime(initialPalette))
+        skybox.setEnabled(followBusRef.current)
+        skyboxRef.current = skybox
+        m.addLayer(skybox.layer, firstLayerId)
 
         if (hasOpenMapTiles && !m.getLayer('landcover_grass')) {
           m.addLayer(
@@ -2891,10 +2902,16 @@ export function RouteMap({
       cancelAnimationFrame(frame.current)
       cleanupCanvas?.()
       bus3DRef.current = null
+      skyboxRef.current = null
       map.current?.remove()
       map.current = null
     }
   }, [])
+
+  useEffect(() => {
+    if (!ready) return
+    skyboxRef.current?.setEnabled(followBus)
+  }, [followBus, ready])
 
   useEffect(() => {
     if (!feedUrl) return
