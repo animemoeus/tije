@@ -22,9 +22,11 @@ function normalizeBearing(deg: number): number {
 export function CompassControl({
   mapRef,
   ready,
+  onResetNorth,
 }: {
   mapRef: RefObject<MlMap | null>
   ready: boolean
+  onResetNorth?: () => boolean | void
 }) {
   const [bearing, setBearing] = useState(0)
   const [pitch, setPitch] = useState(0)
@@ -61,6 +63,7 @@ export function CompassControl({
 
   /** Rotates the map back to North, skipping animation for reduced motion. */
   const resetNorth = () => {
+    if (onResetNorth?.() === true) return
     const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
       ? 0
       : 350
@@ -79,6 +82,7 @@ export function CompassControl({
           : `Reset arah peta ke Utara (${deg}°)`
       }
       title="Reset arah ke Utara"
+      data-keep-bus-info=""
       className={`fade-in absolute right-3 top-[calc(env(safe-area-inset-top)+4.5rem)] z-10 flex h-12 w-12 cursor-pointer items-center justify-center rounded-full bg-[var(--surface)] text-[var(--ink)] shadow-[var(--shadow)] transition-[scale,background-color,box-shadow] duration-150 hover:bg-[var(--field)] active:scale-95 md:bottom-[12rem] md:right-6 md:top-auto md:z-[5] ${
         deg !== 0 ? 'ring-2 ring-[var(--accent)]' : ''
       } ${FOCUS_RING}`}
@@ -91,7 +95,7 @@ export function CompassControl({
         style={{
           transform:
             pitch > 0
-              ? `perspective(80px) rotateX(${pitch * 0.75}deg) rotate(${-bearing}deg)`
+              ? `perspective(80px) rotateX(${Math.min(pitch * 0.75, 60)}deg) rotate(${-bearing}deg)`
               : `rotate(${-bearing}deg)`,
         }}
       >

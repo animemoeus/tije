@@ -1,0 +1,350 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import {
+  MAP_MODE_STORAGE_KEY,
+  ROAD_SHIELD_LAYERS,
+  applyMapTimePalette,
+  evaluateMapTimePalette,
+  resolveRouteBadgeColors,
+} from '../src/mapTime.ts'
+import { buildLrtSeo, buildLrtStructuredData } from '../src/seo.ts'
+import {
+  LRT_CAR_LENGTH_M,
+  LRT_CAR_PITCH_M,
+  classifyVehicle,
+  getLrtCarMeshes,
+  getVehicleMeshes,
+} from '../src/components/vehicleMeshes.ts'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+/** Reads a workspace source file as UTF-8 text. */
+function readSource(relPath) {
+  return fs.readFileSync(path.join(ROOT, relPath), 'utf8')
+}
+
+/** Parses a #rrggbb hex string into relative WCAG luminance. */
+function relativeLuminance(hex) {
+  const clean = hex.replace('#', '')
+  const channels = [0, 2, 4].map((i) => {
+    const v = parseInt(clean.slice(i, i + 2), 16) / 255
+    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4
+  })
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+}
+
+/** Computes WCAG contrast ratio between two hex colors. */
+function contrastRatio(a, b) {
+  const l1 = relativeLuminance(a)
+  const l2 = relativeLuminance(b)
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+}
+
+test('dark, light, and neon glow palette contracts', () => {
+  assert.equal(MAP_MODE_STORAGE_KEY, 'tije.mapMode')
+
+  const night = evaluateMapTimePalette(22 * 60)
+  assert.equal(night.uiTone, 'dark')
+  assert.ok(night.bus3d.neonGlow > 0, 'night neonGlow should be positive')
+
+  const day = evaluateMapTimePalette(12 * 60)
+  assert.equal(day.uiTone, 'light')
+  assert.equal(day.bus3d.neonGlow, 0)
+
+  for (const hex of ['006838', '21409A', 'F26324']) {
+    const badge = resolveRouteBadgeColors(hex, 'FFFFFF', true)
+    assert.ok(badge.background.startsWith('#'))
+    assert.ok(badge.color.startsWith('#'))
+    assert.ok(
+      contrastRatio(badge.background, badge.color) >= 3.0,
+      `expected >= 3.0 badge contrast for LRT color ${hex} in dark mode, got ${badge.background} / ${badge.color}`,
+    )
+    assert.ok(
+      relativeLuminance(badge.background) >= 0.12,
+      `expected lifted dark-mode background for LRT color ${hex}, got ${badge.background}`,
+    )
+  }
+
+  for (const file of [
+    'src/components/RouteMap.tsx',
+    'src/components/LrtMap.tsx',
+  ]) {
+    const src = readSource(file)
+    assert.match(src, /<MapModeControl\b/)
+    assert.match(src, /\bapplyMapTimePalette\(/)
+    assert.match(src, /\bapplyDocumentTheme\(/)
+    assert.match(src, /\.setLighting\(/)
+  }
+
+  const layoutCalls = []
+  const existingLayers = new Set([...ROAD_SHIELD_LAYERS, 'highway-name-major'])
+  const mockMap = {
+    getLayer: (id) => (existingLayers.has(id) ? { id } : undefined),
+    setPaintProperty: () => {},
+    setLayoutProperty: (id, prop, value) => {
+      layoutCalls.push([id, prop, value])
+    },
+    setSky: () => {},
+    setLight: () => {},
+  }
+  applyMapTimePalette(mockMap, day, {
+    hasSelectedBus: false,
+    hasPickedRoutes: false,
+  })
+  for (const id of ROAD_SHIELD_LAYERS) {
+    assert.ok(
+      layoutCalls.some(
+        ([layerId, prop, value]) =>
+          layerId === id && prop === 'visibility' && value === 'none',
+      ),
+      `expected ${id} visibility to be set to 'none'`,
+    )
+  }
+  assert.ok(
+    !layoutCalls.some(
+      ([layerId, prop, value]) =>
+        layerId === 'highway-name-major' &&
+        prop === 'visibility' &&
+        value === 'none',
+    ),
+    'expected highway-name-major to remain visible',
+  )
+})
+
+test('3D vehicle meshes, classification, and balloon anchors cover lrt', () => {
+  const meshes = getVehicleMeshes()
+  for (const kind of ['brt', 'bus', 'mikrotrans', 'lrt', 'lrt_jabodebek']) {
+    const mesh = meshes[kind]
+    assert.ok(mesh, `missing mesh for ${kind}`)
+    assert.ok(mesh.width > 0, `${kind} width must be positive`)
+    assert.ok(mesh.length > 0, `${kind} length must be positive`)
+    assert.ok(mesh.vertices.length > 0)
+    assert.equal(mesh.vertices.length % 10, 0)
+    assert.ok(mesh.indices instanceof Uint16Array)
+    assert.ok(mesh.indices.length > 0)
+    assert.equal(mesh.indices.length % 3, 0)
+
+    const vertexCount = mesh.vertices.length / 10
+    for (let i = 0; i < mesh.vertices.length; i++) {
+      assert.ok(
+        Number.isFinite(mesh.vertices[i]),
+        `${kind} vertex float ${i} is not finite`,
+      )
+    }
+    for (let v = 0; v < vertexCount; v++) {
+      const nx = mesh.vertices[v * 10 + 3]
+      const ny = mesh.vertices[v * 10 + 4]
+      const nz = mesh.vertices[v * 10 + 5]
+      const len = Math.hypot(nx, ny, nz)
+      assert.ok(
+        Math.abs(len - 1) < 1e-3,
+        `${kind} normal at vertex ${v} is not unit length (${len})`,
+      )
+    }
+    for (let i = 0; i < mesh.indices.length; i++) {
+      assert.ok(
+        mesh.indices[i] < vertexCount,
+        `${kind} index ${mesh.indices[i]} out of bounds (${vertexCount})`,
+      )
+    }
+  }
+  assert.ok(
+    meshes.lrt_jabodebek.length > meshes.lrt.length * 2,
+    `expected 6-car Jabodebek (${meshes.lrt_jabodebek.length}m) > 2x 2-car LRTJ (${meshes.lrt.length}m)`,
+  )
+
+  assert.equal(classifyVehicle('LRT', 'LRTJ'), 'lrt')
+  assert.equal(classifyVehicle('LRT', '1'), 'lrt')
+  assert.equal(classifyVehicle('LRT', 'BK'), 'lrt_jabodebek')
+  assert.equal(classifyVehicle('LRT', 'CB'), 'lrt_jabodebek')
+  assert.equal(classifyVehicle('BRT', '1'), 'brt')
+  assert.equal(classifyVehicle('Mikrotrans', 'JAK.10'), 'mikrotrans')
+  assert.equal(classifyVehicle('Angkutan Umum Integrasi', '1A'), 'bus')
+
+  const balloonSrc = readSource('src/components/balloonPhysics.ts')
+  assert.match(balloonSrc, /VEHICLE_ROOF_Z[\s\S]*\blrt\s*:/)
+  assert.match(balloonSrc, /VEHICLE_ROOF_Z[\s\S]*\blrt_jabodebek\s*:/)
+
+  assert.ok(
+    LRT_CAR_PITCH_M > LRT_CAR_LENGTH_M,
+    `expected LRT_CAR_PITCH_M (${LRT_CAR_PITCH_M}) > LRT_CAR_LENGTH_M (${LRT_CAR_LENGTH_M})`,
+  )
+  const carMeshes = getLrtCarMeshes()
+  for (const role of ['lrt_car_front', 'lrt_car_mid', 'lrt_car_rear']) {
+    const mesh = carMeshes[role]
+    assert.ok(mesh, `missing articulated car mesh for ${role}`)
+    assert.ok(mesh.width > 0 && mesh.length > 0)
+    assert.equal(mesh.vertices.length % 10, 0)
+    assert.ok(mesh.indices instanceof Uint16Array)
+    assert.equal(mesh.indices.length % 3, 0)
+    const vertexCount = mesh.vertices.length / 10
+    for (let i = 0; i < mesh.vertices.length; i++) {
+      assert.ok(
+        Number.isFinite(mesh.vertices[i]),
+        `${role} vertex float ${i} is not finite`,
+      )
+    }
+    for (let v = 0; v < vertexCount; v++) {
+      const len = Math.hypot(
+        mesh.vertices[v * 10 + 3],
+        mesh.vertices[v * 10 + 4],
+        mesh.vertices[v * 10 + 5],
+      )
+      assert.ok(
+        Math.abs(len - 1) < 1e-3,
+        `${role} normal at vertex ${v} is not unit length (${len})`,
+      )
+    }
+    for (let i = 0; i < mesh.indices.length; i++) {
+      assert.ok(
+        mesh.indices[i] < vertexCount,
+        `${role} index ${mesh.indices[i]} out of bounds (${vertexCount})`,
+      )
+    }
+  }
+
+  const layerSrc = readSource('src/components/Bus3DLayer.ts')
+  assert.match(layerSrc, /VEHICLE_KINDS[\s\S]*'lrt_jabodebek'/)
+  assert.match(layerSrc, /\bLRT_VIADUCT_DECK_HEIGHT_M\b/)
+  assert.match(layerSrc, /\bVehicleCarPose\b/)
+  assert.match(layerSrc, /\bi_carRole\b/)
+
+  const lrtMapSrc = readSource('src/components/LrtMap.tsx')
+  assert.match(lrtMapSrc, /'lrt-viaduct-piers'/)
+  assert.match(lrtMapSrc, /'lrt-viaduct-deck'/)
+  assert.match(lrtMapSrc, /'train-trails'/)
+  assert.match(lrtMapSrc, /'train-trails-glow'/)
+  assert.match(lrtMapSrc, /\bsuppressMapClickRef\b/)
+  assert.match(lrtMapSrc, /whitespace-nowrap[^>]*>\s*Eksperimental/)
+  assert.match(lrtMapSrc, /\bfunction sampleArticulatedCars\(/)
+  assert.match(lrtMapSrc, /visit\([\s\S]*?,\s*cars,\s*trail,?\s*\)/)
+})
+
+test('TransJakarta and LRT endpoints remain isolated and popups avoid innerHTML', () => {
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  assert.doesNotMatch(routeMapSrc, /\/lrt\//)
+  assert.match(routeMapSrc, /to="\/lrt"/)
+
+  const lrtMapSrc = readSource('src/components/LrtMap.tsx')
+  const lrtInfoSrc = readSource('src/components/LrtTrainInfo.tsx')
+  for (const [name, src] of [
+    ['LrtMap.tsx', lrtMapSrc],
+    ['LrtTrainInfo.tsx', lrtInfoSrc],
+  ]) {
+    assert.doesNotMatch(src, /\/buses\b/, `${name} must not call /buses`)
+    assert.doesNotMatch(
+      src,
+      /\/route-types\b/,
+      `${name} must not call /route-types`,
+    )
+    assert.doesNotMatch(src, /\/routes\?/, `${name} must not call /routes?`)
+    assert.doesNotMatch(src, /\/stops\?/, `${name} must not call /stops?`)
+    assert.match(src, /\/lrt\//, `${name} should use /lrt/* endpoints`)
+  }
+  assert.doesNotMatch(lrtMapSrc, /\binnerHTML\b/)
+})
+
+test('follow camera, drag safety, and dark-mode polish contracts', () => {
+  const compassSrc = readSource('src/components/CompassControl.tsx')
+  assert.match(compassSrc, /\bonResetNorth\b/)
+  assert.match(compassSrc, /data-keep-bus-info/)
+
+  const lrtMapSrc = readSource('src/components/LrtMap.tsx')
+  assert.match(lrtMapSrc, /\bmaxPitch\s*:/)
+  assert.match(lrtMapSrc, /\bCHASE_PITCH\b/)
+  assert.match(lrtMapSrc, /\bpointerDownRef\b/)
+  assert.match(lrtMapSrc, /\bhasSnapshotRef\b/)
+  assert.match(
+    lrtMapSrc,
+    /const locate = \(\) => \{[\s\S]*?stopFollowTrain\(\)[\s\S]*?else if \(lastFix\.current\) \{[\s\S]*?stopFollowTrain\(\)/,
+  )
+
+  const lrtInfoSrc = readSource('src/components/LrtTrainInfo.tsx')
+  assert.match(lrtInfoSrc, /export type FollowCameraMode\b/)
+  assert.match(lrtInfoSrc, /\bminimized\b/)
+  assert.match(lrtInfoSrc, /\bdark\s*=\s*false\b/)
+  assert.match(lrtInfoSrc, /\bmapDragRef\b/)
+  assert.match(lrtInfoSrc, /\bdraggedFromMap\b/)
+  assert.match(
+    lrtInfoSrc,
+    /window\.removeEventListener\('pointercancel', onPointerUp, true\)\s*\}\s*\}, \[\]\)/,
+  )
+  assert.match(lrtMapSrc, /DRAG_CLICK_SUPPRESS_MS = 400/)
+})
+
+test('LRT Open Graph, SEO metadata, and sitemap contracts', () => {
+  const def = buildLrtSeo()
+  assert.match(def.title, /LRT Live \(Beta\)/)
+  assert.match(def.description, /GTFS/)
+  assert.match(def.description, /PID Kemenhub/)
+
+  const op = buildLrtSeo({ operator: 'LRT Jakarta' })
+  assert.match(op.title, /LRT Jakarta/)
+
+  const kor = buildLrtSeo({ rute: 'BK,CB' })
+  assert.match(kor.title, /BK, CB/)
+
+  const ld = JSON.parse(buildLrtStructuredData())
+  assert.equal(ld['@context'], 'https://schema.org')
+  assert.ok(Array.isArray(ld['@graph']) && ld['@graph'].length >= 2)
+  const ldText = JSON.stringify(ld)
+  assert.match(ldText, /https:\/\/tije\.info\/lrt/)
+  assert.match(ldText, /og-image-lrt\.png/)
+
+  const lrtRouteSrc = readSource('src/routes/lrt.tsx')
+  for (const tag of [
+    'og:type',
+    'og:site_name',
+    'og:locale',
+    'og:url',
+    'og:title',
+    'og:description',
+    'og:image',
+    'og:image:secure_url',
+    'og:image:type',
+    'og:image:width',
+    'og:image:height',
+    'og:image:alt',
+    'twitter:card',
+    'twitter:title',
+    'twitter:description',
+    'twitter:image',
+    'twitter:image:alt',
+    'canonical',
+    'application/ld+json',
+  ]) {
+    assert.ok(lrtRouteSrc.includes(tag), `lrt.tsx missing meta tag ${tag}`)
+  }
+
+  const sitemap = readSource('public/sitemap.xml')
+  assert.match(sitemap, /https:\/\/tije\.info\//)
+  assert.match(sitemap, /https:\/\/tije\.info\/lrt/)
+
+  const apiSrc = readSource('src/api.ts')
+  const seoSrc = readSource('src/seo.ts')
+  const defaultTypesMatch = apiSrc.match(/DEFAULT_TYPES\s*=\s*(\[[^\]]+\])/)
+  assert.ok(defaultTypesMatch, 'missing DEFAULT_TYPES in src/api.ts')
+  const expectedTypes = defaultTypesMatch[1]
+    .match(/'([^']+)'/g)
+    ?.map((s) => s.slice(1, -1))
+    .join(',')
+  assert.ok(
+    seoSrc.includes(`DEFAULT_TYPE_PARAM = '${expectedTypes}'`),
+    `src/seo.ts DEFAULT_TYPE_PARAM out of sync with src/api.ts (${expectedTypes})`,
+  )
+  const defaultOpsMatch = apiSrc.match(
+    /DEFAULT_LRT_OPERATORS\s*=\s*(\[[^\]]+\])/,
+  )
+  assert.ok(defaultOpsMatch, 'missing DEFAULT_LRT_OPERATORS in src/api.ts')
+  const expectedOps = defaultOpsMatch[1]
+    .match(/'([^']+)'/g)
+    ?.map((s) => s.slice(1, -1))
+    .join(',')
+  assert.ok(
+    seoSrc.includes(`DEFAULT_LRT_OPERATOR_PARAM = '${expectedOps}'`),
+    `src/seo.ts DEFAULT_LRT_OPERATOR_PARAM out of sync with src/api.ts (${expectedOps})`,
+  )
+})

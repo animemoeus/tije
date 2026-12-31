@@ -1,0 +1,14 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "overused-font",
+        "value": "plus jakarta sans",
+        "createdAt": "2026-12-31T09:31:39.125Z",
+        "reason": "Existing project font specified in AGENTS.md and .impeccable/surfaces/src-routes-index-tsx.md; moved from CSS @import to link preconnect for performance"
+      }
+    ]
+  }
+}

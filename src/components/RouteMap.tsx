@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
+import { Link } from '@tanstack/react-router'
 import type {
   ExpressionSpecification,
   GeoJSONFeatureDiff,
@@ -13,14 +14,36 @@ import 'maplibre-gl/dist/maplibre-gl.css'
 // pre-bundles it; let Vite bundle the worker and hand maplibre the URL.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
 import { API } from '#/api'
-import { isChristmasSeason } from '#/season'
+import {
+  DAY_MINUTES,
+  DEFAULT_MAP_MODE,
+  ZOOM_3D_START,
+  applyMapTimePalette,
+  applyRouteAndBusGlow,
+  busBadgeIconExpr,
+  busHeadingIconExpr,
+  contrastTextForHex,
+  evaluateMapTimePalette,
+  getDeviceMinutes,
+  getSavedMapMode,
+  getTimePhase,
+  liftColorForDark,
+  resolveEffectiveMinutes,
+  resolveRouteBadgeColors,
+  saveMapMode,
+} from '#/mapTime'
+import type { MapMode } from '#/mapTime'
+import { applyDocumentTheme, isChristmasSeason } from '#/season'
 import { DiscussionEmbed } from 'disqus-react'
 import { BusInfo } from './BusInfo'
+import type { FollowCameraMode } from './BusInfo'
 import { VEHICLE_3D_ZOOM, createBus3DLayer } from './Bus3DLayer'
 import type { Bus3DLayerHandle } from './Bus3DLayer'
 import { ChristmasSnow } from './ChristmasSnow'
 import { CompassControl } from './CompassControl'
 import { FullscreenControl } from './FullscreenControl'
+import { MapSearch } from './MapSearch'
+import { DevTimeSlider, MapModeControl } from './MapTimeControls'
 import { classifyVehicle } from './vehicleMeshes'
 import type { VehicleKind } from './vehicleMeshes'
 import {
@@ -34,6 +57,13 @@ import {
   saveSidebarPrefs,
 } from './SidebarControls'
 
+type RouteStop = {
+  stop_id: string | null
+  name: string
+  lat: number
+  lon: number
+  type: string
+}
 type Route = {
   route_code: string
   route_name: string
@@ -43,6 +73,7 @@ type Route = {
     trip_id: string | null
     headsign: string | null
     path: Array<[number, number]>
+    stops?: Array<RouteStop>
   }>
 }
 type RouteType = { type: string; routes: number }
@@ -79,11 +110,17 @@ const ARROW_ZOOM = [14, 14.5]
 // LABEL_ZOOM[1], where the circles separate, and the route code fades in over
 // the last half zoom level.
 const LABEL_ZOOM = [13, 14]
-// Route lines stay faint so the buses on top stand out.
-const ROUTE_OPACITY = 0.25
+// Single Positron basemap tinted dynamically by time of day.
+const LIGHT_STYLE_URL = 'https://tiles.openfreemap.org/styles/positron'
+// Zoom level used when following a selected bus in 3D mode.
+const FOLLOW_BUS_ZOOM = 17.6
+// Throttle interval (ms) for 2D GeoJSON hit-target updates while 3D models are opaque.
+const GEOJSON_3D_THROTTLE_MS = 160
+// Padding in degrees around the viewport for culling 2D GeoJSON updates.
+const VIEWPORT_PAD_DEG = 0.005
+const PICKED_ROUTE_OPACITY = 0.85
 // While a bus is selected, everything except it and its route ahead fades to
 // these.
-const DIM_ROUTE_OPACITY = 0.08
 const DIM_BUS_OPACITY = 0.15
 // Bus stops show up from this zoom; there are thousands of them. BRT haltes
 // are few, so they show at every zoom.
@@ -93,13 +130,16 @@ const STOP_LABEL_ZOOM = 15
 const HALTE_LABEL_ZOOM = 13
 // Max zoom and thresholds for automatic zoom-driven 3D pitch and buildings.
 const MAX_ZOOM = 19
+const MAX_PITCH = 85
 const ZOOM_3D_MIN_LAYER = 16
-const ZOOM_3D_START = 16.5
 const ZOOM_3D_EXTRUDE_FULL = 17.3
 const ZOOM_3D_FULL = 18.5
 const MAX_3D_PITCH = 55
-// Transjakarta blue (--accent in light mode) for BRT haltes and the open stop.
-const HALTE_COLOR = '#0057b8'
+// Low behind-the-bus third-person camera settings while following with heading on.
+const CHASE_BUS_ZOOM = 18.5
+const CHASE_PITCH = 72
+const CHASE_PITCH_FULL_ZOOM = 18.0
+const ZERO_PADDING = { top: 0, right: 0, bottom: 0, left: 0 }
 // The user's dot and accuracy circle, Google Maps blue.
 const USER_COLOR = '#1a73e8'
 // Metres per pixel at zoom 0 on the equator, for maplibre's 512 px tiles.
@@ -127,6 +167,10 @@ const SNAP_M = 40
 // The heading arrow turns towards where the bus is going with this time
 // constant (ms), so it swings round instead of snapping.
 const TURN_MS = 150
+// Time constant (ms) for smoothing camera bearing rotation while following.
+const CAMERA_TURN_MS = 300
+// Degree tolerance for stopping the animation loop once camera heading aligns.
+const FOLLOW_HEADING_STOP_EPS = 0.2
 // Opacity of the glow when it starts; it fades to 0 from there.
 const PING_OPACITY = 1
 // Outer share of the glow's radius that fades out; inside it the colour is solid.
@@ -143,6 +187,11 @@ const SHEET_FLICK_MIN_Y = 24
 const SHEET_FLICK_VELOCITY = 0.5
 const SHEET_VELOCITY_STALE_MS = 100
 
+/** Shortest signed angle delta from `from` to `to` in degrees, in [-180, 180). */
+function shortestAngleDelta(from: number, to: number): number {
+  return ((((to - from) % 360) + 540) % 360) - 180
+}
+
 /**
  * Target camera pitch in degrees for `zoom`, easing from 0 at ZOOM_3D_START
  * to MAX_3D_PITCH at ZOOM_3D_FULL with a smoothstep curve.
@@ -152,6 +201,63 @@ function autoPitchForZoom(zoom: number): number {
   if (zoom >= ZOOM_3D_FULL) return MAX_3D_PITCH
   const t = (zoom - ZOOM_3D_START) / (ZOOM_3D_FULL - ZOOM_3D_START)
   return MAX_3D_PITCH * t * t * (3 - 2 * t)
+}
+
+/**
+ * Target pitch in degrees for the third-person chase camera, tapering down
+ * smoothly to flat 2D if the user zooms far out while following a bus.
+ */
+function chasePitchForZoom(zoom: number): number {
+  if (zoom <= ZOOM_3D_START) return 0
+  if (zoom >= CHASE_PITCH_FULL_ZOOM) return CHASE_PITCH
+  const t = (zoom - ZOOM_3D_START) / (CHASE_PITCH_FULL_ZOOM - ZOOM_3D_START)
+  return CHASE_PITCH * t * t * (3 - 2 * t)
+}
+
+/**
+ * Computes camera padding while following a bus. Chase mode biases the bus to
+ * the lower third so more of the route ahead stays visible.
+ */
+function followPadding(m: MlMap, mode: FollowCameraMode, sheetExpanded = true) {
+  const canvas = m.getCanvas()
+  const canvasW = Math.max(1, canvas.clientWidth)
+  const canvasH = Math.max(1, canvas.clientHeight)
+  const desktop = matchMedia('(min-width: 768px)').matches
+  const chase = mode === 'chase'
+  if (desktop) {
+    return {
+      top: chase
+        ? Math.round(Math.max(60, Math.min(canvasH * 0.44, canvasH - 220)))
+        : 60,
+      right: 60,
+      bottom: 60,
+      left: Math.min(380, Math.round(canvasW * 0.42)),
+    }
+  }
+  if (!sheetExpanded) {
+    const bottom = Math.min(Math.round(canvasH * 0.28), 196)
+    return {
+      top: chase
+        ? Math.round(
+            Math.max(80, Math.min(canvasH * 0.36, canvasH - bottom - 160)),
+          )
+        : 80,
+      right: 24,
+      bottom,
+      left: 24,
+    }
+  }
+  const bottom = Math.round(canvasH * 0.45 + 32)
+  return {
+    top: chase
+      ? Math.round(
+          Math.max(80, Math.min(canvasH * 0.3, canvasH - bottom - 140)),
+        )
+      : 80,
+    right: 40,
+    bottom,
+    left: 40,
+  }
 }
 
 /**
@@ -166,8 +272,9 @@ function shouldDismissSheet(offset: number, height: number, velocity: number) {
 }
 
 /**
- * Paint for the ping glows at time `now` (performance.now()): each glow grows
- * out of its bus and fades over PING_MS from the moment in its `t0`.
+ * Paint for the 2D ping glows at time `now` (performance.now()): each glow grows
+ * out of its bus, fades over PING_MS, and fades out across VEHICLE_3D_ZOOM so
+ * Bus3DLayer renders the 3D ground ring cleanly instead.
  */
 function pingPaint(now: number) {
   const p: ExpressionSpecification = [
@@ -185,8 +292,50 @@ function pingPaint(now: number) {
       LABEL_ZOOM[1],
       ['+', ['get', 'radius'], ['*', p, 16]],
     ] as ExpressionSpecification,
-    opacity: ['*', PING_OPACITY, ['-', 1, p]] as ExpressionSpecification,
+    opacity: [
+      'interpolate',
+      ['linear'],
+      ['zoom'],
+      VEHICLE_3D_ZOOM[0],
+      ['*', PING_OPACITY, ['-', 1, p]],
+      VEHICLE_3D_ZOOM[1],
+      0,
+    ] as ExpressionSpecification,
   }
+}
+
+/** Zoom-responsive line width expression for Transjakarta route corridors. */
+function routeWidthExpression(extra = 0): ExpressionSpecification {
+  return [
+    'interpolate',
+    ['linear'],
+    ['zoom'],
+    10,
+    1.8 + extra,
+    13,
+    3 + extra,
+    16,
+    4.5 + extra,
+    18.5,
+    7 + extra,
+  ]
+}
+
+/** Zoom-responsive line width expression for the focused route ahead of a bus. */
+function focusWidthExpression(extra = 0): ExpressionSpecification {
+  return [
+    'interpolate',
+    ['linear'],
+    ['zoom'],
+    10,
+    3 + extra,
+    13,
+    5 + extra,
+    16,
+    6.5 + extra,
+    18.5,
+    9.5 + extra,
+  ]
 }
 
 type Vec = [number, number]
@@ -295,14 +444,6 @@ function makeGlide(
   return { path, len, k, ...rest }
 }
 
-/** Opacity going from 0 at zoom `from` to `full` at zoom `to`. */
-function fadeIn(
-  [from, to]: Array<number>,
-  full: number | ExpressionSpecification = 1,
-): ExpressionSpecification {
-  return ['interpolate', ['linear'], ['zoom'], from, 0, to, full]
-}
-
 /** Opacity fading in over `[inFrom, inTo]` and back out over `[outFrom, outTo]`. */
 function fadeInOut(
   [inFrom, inTo]: Array<number>,
@@ -361,7 +502,9 @@ type BusProperties = {
   no: string
   next: string
   color: string
+  darkColor: string
   textColor: string
+  darkTextColor: string
   bearing: number
   sortKey: number
   label: string
@@ -374,6 +517,8 @@ type BusFeature = Feature<Point, BusProperties>
 
 /** Builds a GeoJSON point feature for one bus. */
 function busFeature(b: Bus): BusFeature {
+  const color = `#${b.route_color || '555555'}`
+  const darkColor = liftColorForDark(color)
   return {
     type: 'Feature',
     properties: {
@@ -381,8 +526,10 @@ function busFeature(b: Bus): BusFeature {
       headsign: b.trip_headsign,
       no: b.bus_body_no,
       next: b.next_stop_name,
-      color: `#${b.route_color || '555555'}`,
+      color,
+      darkColor,
       textColor: `#${b.route_text_color || 'ffffff'}`,
+      darkTextColor: contrastTextForHex(darkColor),
       bearing: Number.isFinite(b.bearing) ? b.bearing : 0,
       sortKey: busSortKey(b.bus_body_no),
       ...markerSize(b.route_code),
@@ -416,20 +563,23 @@ function sameCounts(a: Map<string, number>, b: Map<string, number>) {
 function toGeoJSON(routes: Array<Route>): FeatureCollection {
   return {
     type: 'FeatureCollection',
-    features: routes.flatMap((r) =>
-      r.directions.map((d) => ({
+    features: routes.flatMap((r) => {
+      const color = `#${r.route_color || '555555'}`
+      const darkColor = liftColorForDark(color)
+      return r.directions.map((d) => ({
         type: 'Feature' as const,
         properties: {
           code: r.route_code,
           name: r.route_name,
-          color: `#${r.route_color || '555555'}`,
+          color,
+          darkColor,
         },
         geometry: {
           type: 'LineString' as const,
           coordinates: d.path.map(([lat, lon]) => [lon, lat]),
         },
-      })),
-    ),
+      }))
+    }),
   }
 }
 
@@ -458,9 +608,14 @@ function textCard(title: string, body: string) {
   return el
 }
 
+/** Normalizes a stop name for case-insensitive matching against bus feeds. */
+function normalizeStopName(name: string | null | undefined): string {
+  return (name ?? '').trim().toLowerCase()
+}
+
 /**
- * Popup content for a stop: what kind it is and how many routes stop there,
- * its name, and one chip per route code in that route's colours. Built with
+ * Popup content for a stop: what kind it is, how many routes stop there, active
+ * buses heading to it, and clickable chips that filter each route. Built with
  * textContent so API values never become markup.
  */
 function stopCard(
@@ -468,6 +623,9 @@ function stopCard(
   halte: boolean,
   codes: Array<string>,
   routes: Array<Route>,
+  incomingBuses: number,
+  dark: boolean,
+  onPickRoute: (code: string) => void,
 ) {
   const el = document.createElement('div')
   const kind = document.createElement('small')
@@ -475,6 +633,13 @@ function stopCard(
   kind.textContent = `${halte ? 'Halte BRT' : 'Halte bus'} · ${codes.length} rute`
   const title = document.createElement('strong')
   title.textContent = name
+  el.append(kind, title)
+  if (incomingBuses > 0) {
+    const meta = document.createElement('span')
+    meta.className = 'stop-meta'
+    meta.textContent = `${incomingBuses} bus sedang menuju halte ini`
+    el.append(meta)
+  }
   const chips = document.createElement('ul')
   chips.className = 'stop-routes'
   chips.setAttribute('aria-label', 'Rute yang berhenti di sini')
@@ -484,14 +649,32 @@ function stopCard(
   )
   for (const code of sorted) {
     const r = routes.find((x) => x.route_code === code)
-    const chip = document.createElement('li')
-    chip.textContent = code
-    if (r) chip.title = r.route_name
-    chip.style.background = `#${r?.route_color || '555555'}`
-    chip.style.color = `#${r?.route_text_color || 'ffffff'}`
-    chips.append(chip)
+    const item = document.createElement('li')
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'stop-route-chip'
+    btn.textContent = code
+    btn.setAttribute(
+      'aria-label',
+      `Tampilkan rute ${code}${r ? `, ${r.route_name}` : ''}`,
+    )
+    if (r) btn.title = r.route_name
+    const badge = resolveRouteBadgeColors(
+      r?.route_color,
+      r?.route_text_color,
+      dark,
+      '555555',
+    )
+    btn.style.background = badge.background
+    btn.style.color = badge.color
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      onPickRoute(code)
+    })
+    item.append(btn)
+    chips.append(item)
   }
-  el.append(kind, title, chips)
+  el.append(chips)
   return el
 }
 
@@ -544,34 +727,126 @@ function busPickerCard(
 
 const KM_PER_DEG = 111.32
 
-/**
- * The part of a bus's route still ahead of it, as [lon, lat] from the bus to
- * the end of its direction (see busDirection).
- */
-function pathAhead(bus: Bus, routes: Array<Route>): Array<[number, number]> {
-  const dir = busDirection(bus, routes)
-  if (!dir) return []
-  const { i } = nearestPoint(dir.path, bus)
-  return [
-    [bus.longitude, bus.latitude],
-    ...dir.path.slice(i + 1).map(([lat, lon]): [number, number] => [lon, lat]),
-  ]
+type FocusTrip = {
+  tail: Array<[number, number]>
+  upcomingStops: Array<RouteStop>
+  nextStop: RouteStop | null
 }
 
 /**
- * The index of the point of `path` ([lat, lon]) nearest to the bus, and its
- * squared distance in degrees.
+ * Returns the remaining route polyline tail, upcoming stops, and matched next
+ * stop for the selected bus so the map keeps its corridor stops clear.
  */
-function nearestPoint(path: Array<[number, number]>, bus: Bus) {
-  // ponytail: plain degree distance to the nearest path point; fine at
-  // Jakarta's latitude. A loop that runs the same road twice can be cut at
-  // the wrong pass; next_stops would pick the right one.
-  let best = { i: -1, d: Infinity }
-  path.forEach(([lat, lon], i) => {
-    const d = (lat - bus.latitude) ** 2 + (lon - bus.longitude) ** 2
-    if (d < best.d) best = { i, d }
-  })
-  return best
+function focusTrip(bus: Bus, routes: Array<Route>): FocusTrip {
+  const dir = busDirection(bus, routes)
+  if (!dir) return { tail: [], upcomingStops: [], nextStop: null }
+  const dirStops = dir.stops ?? []
+  const nextName = normalizeStopName(bus.next_stop_name)
+  const nextStopIdx = nextName
+    ? dirStops.findIndex((s) => normalizeStopName(s.name) === nextName)
+    : -1
+  const nextStop = nextStopIdx >= 0 ? dirStops[nextStopIdx] : null
+  const upcomingStops =
+    nextStopIdx >= 0 ? dirStops.slice(nextStopIdx) : dirStops
+  const stopAnchorIndex = nextStop
+    ? nearestPoint(dir.path, {
+        latitude: nextStop.lat,
+        longitude: nextStop.lon,
+      }).i
+    : -1
+  const bearing = Number.isFinite(bus.bearing) ? bus.bearing : undefined
+  const { i } = nearestPoint(dir.path, bus, bearing, stopAnchorIndex)
+  const tail = dir.path
+    .slice(i + 1)
+    .map(([lat, lon]): [number, number] => [lon, lat])
+  return { tail, upcomingStops, nextStop }
+}
+
+/** Converts upcoming route stops into GeoJSON point features. */
+function focusStopsToGeoJSON(
+  stops: Array<RouteStop>,
+  color: string,
+  darkColor: string,
+  excludeName: string,
+): FeatureCollection {
+  const skip = normalizeStopName(excludeName)
+  return {
+    type: 'FeatureCollection',
+    features: stops
+      .filter((s) => !skip || normalizeStopName(s.name) !== skip)
+      .map((s) => ({
+        type: 'Feature' as const,
+        properties: {
+          name: s.name,
+          color,
+          darkColor,
+          halte: s.type === 'halte',
+        },
+        geometry: { type: 'Point' as const, coordinates: [s.lon, s.lat] },
+      })),
+  }
+}
+
+/** Converts the selected bus's next stop into a single-point GeoJSON collection. */
+function nextStopToGeoJSON(
+  stop: RouteStop | null,
+  color: string,
+  darkColor: string,
+): FeatureCollection {
+  if (!stop) return { type: 'FeatureCollection', features: [] }
+  return {
+    type: 'FeatureCollection',
+    features: [
+      {
+        type: 'Feature' as const,
+        properties: { name: stop.name, color, darkColor },
+        geometry: { type: 'Point' as const, coordinates: [stop.lon, stop.lat] },
+      },
+    ],
+  }
+}
+
+/**
+ * The index of the point of `path` ([lat, lon]) nearest to `pos`, preferring
+ * segments aligned with `bearing` and close before `stopAnchorIndex` so loops
+ * do not snap onto the return pass.
+ */
+function nearestPoint(
+  path: Array<[number, number]>,
+  pos: { latitude: number; longitude: number },
+  bearing?: number,
+  stopAnchorIndex = -1,
+) {
+  const cos = Math.cos((pos.latitude * Math.PI) / 180)
+  const hasBearing = typeof bearing === 'number' && Number.isFinite(bearing)
+  const bx = hasBearing ? Math.sin((bearing * Math.PI) / 180) : 0
+  const by = hasBearing ? Math.cos((bearing * Math.PI) / 180) : 0
+  let best = { i: 0, d: Infinity, score: Infinity }
+  for (let i = 0; i < path.length; i++) {
+    const [lat, lon] = path[i]
+    const dLat = lat - pos.latitude
+    const dLon = lon - pos.longitude
+    const d = dLat * dLat + dLon * dLon
+    const distM = Math.hypot(dLon * cos, dLat) * M_PER_DEG
+    let score = distM
+    // Penalize opposite-direction passes on overlapping corridors when close to the line.
+    if (hasBearing && distM < 60 && i + 1 < path.length) {
+      const [nLat, nLon] = path[i + 1]
+      const vx = (nLon - lon) * cos
+      const vy = nLat - lat
+      const vl = Math.hypot(vx, vy)
+      if (vl > 1e-6) {
+        const align = (vx / vl) * bx + (vy / vl) * by
+        if (align < -0.2) score += 80
+        else if (align > 0.3) score -= 12 * align
+      }
+    }
+    if (stopAnchorIndex >= 0 && i > stopAnchorIndex + 4 && distM < 60) {
+      score += 50
+    }
+    if (score < best.score) best = { i, d, score }
+  }
+  return { i: best.i, d: best.d }
 }
 
 /**
@@ -641,48 +916,115 @@ function boundsAround(
 }
 
 /**
- * Chevron pointing north in the route colour with a white rim, drawn at 2x;
- * the map rotates it by bearing.
+ * Chevron pointing north in the route colour with a polarity-matched rim,
+ * drawn at 2x; the map rotates it by bearing.
  */
-function headingArrow(color: string) {
+function headingArrow(color: string, rimColor = '#ffffff', glow = false) {
+  const size = glow ? 28 : 24
+  const pad = glow ? 2 : 0
+  const c = document.createElement('canvas')
+  c.width = c.height = size
+  const ctx = c.getContext('2d')!
+  ctx.beginPath()
+  ctx.moveTo(6 + pad, 15 + pad)
+  ctx.lineTo(12 + pad, 8 + pad)
+  ctx.lineTo(18 + pad, 15 + pad)
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+  if (glow) {
+    ctx.save()
+    ctx.shadowColor = color
+    ctx.shadowBlur = 6
+    ctx.lineWidth = 4.5
+    ctx.strokeStyle = color
+    ctx.stroke()
+    ctx.restore()
+    ctx.lineWidth = 5.5
+    ctx.strokeStyle = 'rgba(11, 17, 26, 0.72)'
+    ctx.stroke()
+    ctx.lineWidth = 3.2
+    ctx.strokeStyle = color
+    ctx.stroke()
+    ctx.lineWidth = 1.4
+    ctx.strokeStyle = rimColor
+    ctx.stroke()
+  } else {
+    ctx.lineWidth = 7
+    ctx.strokeStyle = rimColor
+    ctx.stroke()
+    ctx.lineWidth = 3.5
+    ctx.strokeStyle = color
+    ctx.stroke()
+  }
+  return ctx.getImageData(0, 0, size, size)
+}
+
+/**
+ * East-pointing chevron drawn at 2x for symbol-placement line layers so arrows
+ * follow the route direction.
+ */
+function routeChevron(color: string, rimColor: string) {
   const size = 24
   const c = document.createElement('canvas')
   c.width = c.height = size
   const ctx = c.getContext('2d')!
   ctx.beginPath()
-  ctx.moveTo(6, 15)
-  ctx.lineTo(12, 8)
-  ctx.lineTo(18, 15)
+  ctx.moveTo(9, 6)
+  ctx.lineTo(15, 12)
+  ctx.lineTo(9, 18)
   ctx.lineCap = 'round'
   ctx.lineJoin = 'round'
-  ctx.lineWidth = 7
-  ctx.strokeStyle = '#ffffff'
+  ctx.lineWidth = 5.5
+  ctx.strokeStyle = rimColor
   ctx.stroke()
-  ctx.lineWidth = 3.5
+  ctx.lineWidth = 2.75
   ctx.strokeStyle = color
   ctx.stroke()
   return ctx.getImageData(0, 0, size, size)
 }
 
 /**
- * Composite bus badge (filled route circle, 2px white rim, and centred route
- * code) drawn at 2x so an overlapping front bus hides the label behind it.
+ * Composite bus badge (filled route circle, rim, and centred route code)
+ * drawn at 2x so an overlapping front bus hides the label behind it.
  */
-function busBadge(label: string, color: string, textColor: string) {
+function busBadge(
+  label: string,
+  color: string,
+  textColor: string,
+  rimColor = '#ffffff',
+  glow = false,
+) {
   const { textSize, radius } = badgeMetrics(label)
   const scale = 2
-  const size = Math.ceil((radius + 2) * 2) + 2
+  const pad = glow ? 7 : 1
+  const size = Math.ceil((radius + 2 + pad) * 2)
   const c = document.createElement('canvas')
   c.width = c.height = size * scale
   const ctx = c.getContext('2d')!
   ctx.scale(scale, scale)
   const cx = size / 2
-  // Stroke centered at radius + 1 so the 2px white rim sits outside the fill.
-  ctx.beginPath()
-  ctx.arc(cx, cx, radius + 1, 0, Math.PI * 2)
-  ctx.lineWidth = 2
-  ctx.strokeStyle = '#ffffff'
-  ctx.stroke()
+  if (glow) {
+    ctx.save()
+    ctx.beginPath()
+    ctx.arc(cx, cx, radius + 0.5, 0, Math.PI * 2)
+    ctx.shadowColor = color
+    ctx.shadowBlur = 9
+    ctx.fillStyle = color
+    ctx.fill()
+    ctx.restore()
+    ctx.beginPath()
+    ctx.arc(cx, cx, radius + 0.8, 0, Math.PI * 2)
+    ctx.lineWidth = 1.6
+    ctx.strokeStyle = rimColor
+    ctx.stroke()
+  } else {
+    // Stroke centered at radius + 1 so the 2px rim sits outside the fill.
+    ctx.beginPath()
+    ctx.arc(cx, cx, radius + 1, 0, Math.PI * 2)
+    ctx.lineWidth = 2
+    ctx.strokeStyle = rimColor
+    ctx.stroke()
+  }
   ctx.beginPath()
   ctx.arc(cx, cx, radius, 0, Math.PI * 2)
   ctx.fillStyle = color
@@ -692,58 +1034,6 @@ function busBadge(label: string, color: string, textColor: string) {
   ctx.textAlign = 'center'
   ctx.textBaseline = 'middle'
   ctx.fillText(label, cx, cx + 0.5)
-  return ctx.getImageData(0, 0, c.width, c.height)
-}
-
-/**
- * Compact rounded route pill drawn at 2x to float above 3D vehicles without
- * covering the vehicle body.
- */
-function busPill(label: string, color: string, textColor: string) {
-  const scale = 2
-  const font =
-    '700 10px "Plus Jakarta Sans", "Noto Sans", system-ui, sans-serif'
-  const height = 18
-  const border = 1.5
-  const padX = 6
-  const shadowPad = 4
-  const measure = document.createElement('canvas').getContext('2d')!
-  measure.font = font
-  const textW = Math.ceil(measure.measureText(label).width)
-  const pillW = Math.max(24, textW + padX * 2)
-  const totalW = pillW + shadowPad * 2 + 2
-  const totalH = height + shadowPad * 2 + 2
-  const c = document.createElement('canvas')
-  c.width = totalW * scale
-  c.height = totalH * scale
-  const ctx = c.getContext('2d')!
-  ctx.scale(scale, scale)
-
-  const x = (totalW - pillW) / 2
-  const y = (totalH - height) / 2
-  const r = height / 2
-
-  ctx.save()
-  ctx.shadowColor = 'rgba(15, 23, 42, 0.24)'
-  ctx.shadowBlur = 4
-  ctx.shadowOffsetY = 1
-  ctx.beginPath()
-  ctx.roundRect(x, y, pillW, height, r)
-  ctx.fillStyle = color
-  ctx.fill()
-  ctx.restore()
-
-  ctx.beginPath()
-  ctx.roundRect(x, y, pillW, height, r)
-  ctx.lineWidth = border
-  ctx.strokeStyle = '#ffffff'
-  ctx.stroke()
-
-  ctx.font = font
-  ctx.fillStyle = textColor
-  ctx.textAlign = 'center'
-  ctx.textBaseline = 'middle'
-  ctx.fillText(label, totalW / 2, totalH / 2 + 0.5)
   return ctx.getImageData(0, 0, c.width, c.height)
 }
 
@@ -833,6 +1123,38 @@ export function RouteMap({
     'connecting',
   )
   const [selectedBus, setSelectedBus] = useState<string | null>(null)
+  const [busSheetOpen, setBusSheetOpen] = useState(true)
+  const busSheetOpenRef = useRef(true)
+  busSheetOpenRef.current = busSheetOpen
+  const [followBus, setFollowBus] = useState(false)
+  const followBusRef = useRef(false)
+  followBusRef.current = followBus
+  const [followCamera, setFollowCamera] = useState<FollowCameraMode>('chase')
+  const followCameraRef = useRef<FollowCameraMode>('chase')
+  followCameraRef.current = followCamera
+  const activeCameraModeRef = useRef<FollowCameraMode>('free')
+  const followSettledRef = useRef(false)
+  const followTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const zoomingRef = useRef(false)
+  const rotatingRef = useRef(false)
+  const pitchAnimatingRef = useRef(false)
+  const pendingPitchResetRef = useRef(false)
+  const pitchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastGeoJson3DRef = useRef(0)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [stopsVersion, setStopsVersion] = useState(0)
+  const [stopsLoading, setStopsLoading] = useState(false)
+  const openStopPopupRef = useRef<((stop: Stop) => void) | null>(null)
+  const onRoutesChangeRef = useRef(onRoutesChange)
+  onRoutesChangeRef.current = onRoutesChange
+  const showStopsRef = useRef(showStops)
+  showStopsRef.current = showStops
+  const onShowStopsChangeRef = useRef(onShowStopsChange)
+  onShowStopsChangeRef.current = onShowStopsChange
+  const lastAccuracyRef = useRef<{
+    at: [number, number]
+    accuracy: number
+  } | null>(null)
   // Every route of the chosen types, and every stop of them, before the
   // route pick narrows what's drawn.
   const [routeList, setRouteList] = useState<Array<Route>>([])
@@ -846,6 +1168,8 @@ export function RouteMap({
   // Disqus allows one thread per page, so it mounts in one place: a floating
   // card from md up, the bottom sheet below.
   const [wide, setWide] = useState(false)
+  const wideRef = useRef(false)
+  wideRef.current = wide
   useEffect(() => {
     const mq = window.matchMedia('(min-width: 48rem)')
     const sync = () => setWide(mq.matches)
@@ -854,9 +1178,116 @@ export function RouteMap({
     return () => mq.removeEventListener('change', sync)
   }, [])
   const [christmas, setChristmas] = useState(false)
+  const [mapMode, setMapMode] = useState<MapMode>(DEFAULT_MAP_MODE)
+  // Start with a deterministic midday value so SSR and initial hydration match.
+  const [liveMinutes, setLiveMinutes] = useState<number>(DAY_MINUTES)
+  const [devMinutes, setDevMinutes] = useState<number | null>(null)
+  const [timeHydrated, setTimeHydrated] = useState(false)
+  const timeApplyRafRef = useRef(0)
+
+  const effectiveMinutes = resolveEffectiveMinutes(
+    mapMode,
+    liveMinutes,
+    devMinutes,
+  )
+  const effectiveMinutesRef = useRef(effectiveMinutes)
+  effectiveMinutesRef.current = effectiveMinutes
+
+  const phase = useMemo(
+    () => getTimePhase(effectiveMinutes),
+    [effectiveMinutes],
+  )
+  const palette = useMemo(
+    () => evaluateMapTimePalette(effectiveMinutes, christmas),
+    [effectiveMinutes, christmas],
+  )
+  const paletteRef = useRef(palette)
+  paletteRef.current = palette
+
   useEffect(() => {
-    setChristmas(isChristmasSeason())
+    const seasonal = isChristmasSeason()
+    const savedMode = getSavedMapMode()
+    const nowMinutes = getDeviceMinutes()
+    setChristmas(seasonal)
+    setMapMode(savedMode)
+    setLiveMinutes(nowMinutes)
+    effectiveMinutesRef.current = resolveEffectiveMinutes(
+      savedMode,
+      nowMinutes,
+      null,
+    )
+    paletteRef.current = evaluateMapTimePalette(
+      effectiveMinutesRef.current,
+      seasonal,
+    )
+    setTimeHydrated(true)
   }, [])
+
+  useEffect(() => {
+    if (!timeHydrated || mapMode !== 'auto' || devMinutes !== null) return
+    /** Refreshes the device clock minute while automatic mode is active. */
+    const syncClock = () => setLiveMinutes(getDeviceMinutes())
+    syncClock()
+    const timer = window.setInterval(syncClock, 30_000)
+    document.addEventListener('visibilitychange', syncClock)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', syncClock)
+    }
+  }, [timeHydrated, mapMode, devMinutes])
+
+  useEffect(() => {
+    if (!timeHydrated) return
+    applyDocumentTheme(palette.uiTone, christmas)
+  }, [timeHydrated, palette.uiTone, christmas])
+
+  useEffect(() => {
+    if (!ready) return
+    if (timeApplyRafRef.current !== 0) {
+      cancelAnimationFrame(timeApplyRafRef.current)
+    }
+    timeApplyRafRef.current = requestAnimationFrame(() => {
+      timeApplyRafRef.current = 0
+      const m = map.current
+      if (!m) return
+      applyMapTimePalette(m, palette, {
+        hasSelectedBus: selectedBusRef.current !== null,
+        selectedBusId: selectedBusRef.current,
+        hasPickedRoutes: pickedRef.current.size > 0,
+        pickedRouteOpacity: PICKED_ROUTE_OPACITY,
+        dimBusOpacity: DIM_BUS_OPACITY,
+        bus3DZoom: VEHICLE_3D_ZOOM,
+      })
+      bus3DRef.current?.setLighting(palette.bus3d)
+    })
+    return () => {
+      if (timeApplyRafRef.current !== 0) {
+        cancelAnimationFrame(timeApplyRafRef.current)
+        timeApplyRafRef.current = 0
+      }
+    }
+  }, [ready, palette])
+
+  /** Changes the map display mode and persists the rider's choice. */
+  const handleMapModeChange = (next: MapMode) => {
+    setMapMode(next)
+    saveMapMode(next)
+    if (next !== 'auto') setDevMinutes(null)
+  }
+
+  /** Overrides the active clock minute for local dev without touching localStorage. */
+  const handleDevMinutesChange = (minutes: number) => {
+    setDevMinutes(minutes)
+    if (mapMode !== 'auto') setMapMode('auto')
+  }
+
+  /** Clears the local dev override and returns automatic mode to the device clock. */
+  const handleResetDevTime = () => {
+    setDevMinutes(null)
+    setLiveMinutes(getDeviceMinutes())
+    setMapMode('auto')
+  }
+
   const rootRef = useRef<HTMLDivElement>(null)
   const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_DEFAULT)
   const [sidebarHidden, setSidebarHidden] = useState(false)
@@ -1175,8 +1606,147 @@ export function RouteMap({
     return `${API}/buses?routes=${encodeURIComponent(codes)}`
   }, [routeCodes, allTypes])
 
+  /** Eases camera pitch, zoom, and padding back from chase mode. */
+  const releaseFollowCamera = useCallback(
+    (
+      m: MlMap,
+      padding: { top: number; right: number; bottom: number; left: number },
+      durationMs: number,
+    ) => {
+      if (pitchTimerRef.current) {
+        clearTimeout(pitchTimerRef.current)
+        pitchTimerRef.current = null
+      }
+      activeCameraModeRef.current = 'free'
+      const targetZoom = Math.min(m.getZoom(), MAX_ZOOM)
+      const targetPitch = autoPitchForZoom(targetZoom)
+      const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? 0
+        : durationMs
+      if (duration === 0) {
+        pitchAnimatingRef.current = false
+        m.easeTo({ zoom: targetZoom, pitch: targetPitch, padding, duration: 0 })
+        return
+      }
+      pitchAnimatingRef.current = true
+      m.easeTo({ zoom: targetZoom, pitch: targetPitch, padding, duration })
+      pitchTimerRef.current = setTimeout(() => {
+        pitchTimerRef.current = null
+        pitchAnimatingRef.current = false
+      }, duration + 50)
+    },
+    [],
+  )
+
+  /** Stops following the selected bus while keeping the chosen camera mode preference. */
+  const stopFollowBus = useCallback(
+    (options?: { easeOut?: boolean; deferReset?: boolean }) => {
+      followBusRef.current = false
+      followSettledRef.current = false
+      if (followTimerRef.current) {
+        clearTimeout(followTimerRef.current)
+        followTimerRef.current = null
+      }
+      setFollowBus(false)
+      if (activeCameraModeRef.current === 'free') return
+      if (options?.deferReset) {
+        // Wait until dragend finishes before restoring pitch/zoom so panning does not jolt.
+        activeCameraModeRef.current = 'free'
+        pitchAnimatingRef.current = true
+        pendingPitchResetRef.current = true
+        return
+      }
+      if (options?.easeOut && map.current) {
+        releaseFollowCamera(map.current, ZERO_PADDING, 400)
+        return
+      }
+      activeCameraModeRef.current = 'free'
+      pitchAnimatingRef.current = false
+      pendingPitchResetRef.current = false
+    },
+    [releaseFollowCamera],
+  )
+
+  /** Sets the follow camera preference to free (manual bearing and normal pitch). */
+  const setFreeCamera = useCallback(() => {
+    if (followCameraRef.current === 'free') return
+    followCameraRef.current = 'free'
+    setFollowCamera('free')
+  }, [])
+
+  /** Animates follow camera padding when the mobile bus sheet collapses or expands. */
+  const updateFollowPadding = useCallback((expanded: boolean) => {
+    const m = map.current
+    if (!m || !followBusRef.current) return
+    if (followTimerRef.current) {
+      clearTimeout(followTimerRef.current)
+      followTimerRef.current = null
+    }
+    const padding = followPadding(m, followCameraRef.current, expanded)
+    const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
+      ? 0
+      : 280
+    followSettledRef.current = false
+    if (duration === 0) {
+      m.setPadding(padding)
+      followSettledRef.current = true
+      syncBuses.current()
+      return
+    }
+    // Pause follow loop updates while MapLibre interpolates padding.
+    m.easeTo({ padding, duration })
+    followTimerRef.current = setTimeout(() => {
+      followTimerRef.current = null
+      if (followBusRef.current) {
+        followSettledRef.current = true
+        syncBuses.current()
+      }
+    }, duration + 50)
+  }, [])
+
+  /** Minimizes the mobile bus sheet to the compact follow bar without stopping follow. */
+  const minimizeBusSheet = useCallback(() => {
+    busSheetOpenRef.current = false
+    setBusSheetOpen(false)
+    if (followBusRef.current) updateFollowPadding(false)
+  }, [updateFollowPadding])
+
+  /** Expands the mobile bus sheet back to full bus details. */
+  const expandBusSheet = useCallback(() => {
+    busSheetOpenRef.current = true
+    setBusSheetOpen(true)
+    if (followBusRef.current) updateFollowPadding(true)
+  }, [updateFollowPadding])
+
   // A new route filter may hide the selected bus, so close its card.
-  useEffect(() => setSelectedBus(null), [typeKey])
+  useEffect(() => {
+    stopFollowBus()
+    busSheetOpenRef.current = true
+    setBusSheetOpen(true)
+    setSelectedBus(null)
+  }, [typeKey, stopFollowBus])
+
+  /** Opens MapSearch with / or Cmd/Ctrl+K shortcuts outside text inputs. */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      const inField =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.isContentEditable
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setSearchOpen(true)
+        return
+      }
+      if (e.key === '/' && !inField && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault()
+        setSearchOpen(true)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -1186,134 +1756,294 @@ export function RouteMap({
       setWorkerUrl(workerUrl)
       const m = new Map({
         container: container.current,
-        style: 'https://tiles.openfreemap.org/styles/positron',
+        style: LIGHT_STYLE_URL,
         center: [106.8456, -6.2088],
         zoom: 11,
         maxZoom: MAX_ZOOM,
+        maxPitch: MAX_PITCH,
         canvasContextAttributes: { antialias: true },
         attributionControl: false,
-        // Allow 2D bearing rotation; pitch follows zoom automatically.
+        // Allow 2D bearing rotation; pitch follows zoom or chase mode automatically.
         pitchWithRotate: false,
         touchPitch: false,
       })
-      // Update pitch inside camera transform so zoom animations and inertia stay intact.
-      m.setTransformCameraUpdate(({ zoom }) => ({
-        pitch: autoPitchForZoom(zoom),
-      }))
-      // Draw the arrow and composite badge the first time a bus needs them.
-      // A resolver, since a styleimagemissing listener can't supply the image
-      // for the request that fired it (maplibre then warns it's missing).
+      // Skip override while easing pitch so camera angles stay exact.
+      m.setTransformCameraUpdate(({ zoom }) => {
+        if (pitchAnimatingRef.current) {
+          return {}
+        }
+        return {
+          pitch:
+            activeCameraModeRef.current === 'chase'
+              ? chasePitchForZoom(zoom)
+              : autoPitchForZoom(zoom),
+        }
+      })
+      // Draw arrows, route chevrons, and composite badges the first time a layer requests them.
       m.setMissingStyleImageResolver((id) => {
         if (m.hasImage(id)) return
-        if (id.startsWith('arrow-')) {
-          m.addImage(id, headingArrow(id.slice('arrow-'.length)), {
+        if (id.startsWith('arrow-dark-')) {
+          m.addImage(
+            id,
+            headingArrow(id.slice('arrow-dark-'.length), '#e2e8f0', true),
+            { pixelRatio: 2 },
+          )
+          return
+        }
+        if (id.startsWith('arrow-light-')) {
+          m.addImage(
+            id,
+            headingArrow(id.slice('arrow-light-'.length), '#ffffff'),
+            { pixelRatio: 2 },
+          )
+          return
+        }
+        if (id === 'route-chevron-light') {
+          m.addImage(id, routeChevron('#ffffff', 'rgb(15 23 42 / 0.45)'), {
+            pixelRatio: 2,
+          })
+          return
+        }
+        if (id === 'route-chevron-dark') {
+          m.addImage(id, routeChevron('#e2e8f0', 'rgb(15 20 27 / 0.72)'), {
             pixelRatio: 2,
           })
           return
         }
         if (id.startsWith('badge|')) {
           const parts = id.split('|')
-          if (parts.length !== 4) return
-          const [, label, color, textColor] = parts
-          m.addImage(id, busBadge(label, color, textColor), { pixelRatio: 2 })
-          return
-        }
-        if (id.startsWith('pill|')) {
-          const parts = id.split('|')
-          if (parts.length !== 4) return
-          const [, label, color, textColor] = parts
-          m.addImage(id, busPill(label, color, textColor), { pixelRatio: 2 })
+          if (parts.length !== 5) return
+          const [, tone, label, color, textColor] = parts
+          const isDarkBadge = tone === 'dark'
+          const rim = isDarkBadge ? 'rgba(255, 255, 255, 0.88)' : '#ffffff'
+          m.addImage(id, busBadge(label, color, textColor, rim, isDarkBadge), {
+            pixelRatio: 2,
+          })
         }
       })
-      m.on('load', () => {
+
+      /** Builds all custom sources and layers after the Positron style loads. */
+      const setupMapLayers = () => {
+        if (cancelled) return
         const christmasMap = isChristmasSeason()
-        const halteColor = christmasMap ? '#146c43' : HALTE_COLOR
-        // Positron is grey; give water and greenery natural or winter tints.
-        const waterColor = christmasMap ? '#bcd6e6' : '#c4dbe7'
-        const parkColor = christmasMap ? '#cfe0d3' : '#dce8d5'
-        const woodColor = christmasMap ? '#bfd4c5' : '#cde0c4'
-        const grassColor = christmasMap ? '#dce7df' : '#e2ecd8'
-        m.setPaintProperty('water', 'fill-color', waterColor)
-        m.setPaintProperty('waterway', 'line-color', waterColor)
-        m.setPaintProperty('park', 'fill-color', parkColor)
-        m.setPaintProperty('landcover_wood', 'fill-color', woodColor)
-        m.addLayer(
-          {
-            id: 'landcover_grass',
-            type: 'fill',
-            source: 'openmaptiles',
-            'source-layer': 'landcover',
-            filter: [
-              'in',
-              ['get', 'class'],
-              ['literal', ['grass', 'farmland']],
-            ],
-            paint: { 'fill-color': grassColor },
-          },
-          'water',
+        const initialPalette = evaluateMapTimePalette(
+          effectiveMinutesRef.current,
+          christmasMap,
         )
-        // Extruded buildings, routes, and stops go under the basemap's labels
-        // so place names stay readable; the buses stay on top of everything.
-        const labels = m.getStyle().layers.find((l) => l.type === 'symbol')?.id
-        m.setLight({
-          anchor: 'viewport',
-          color: '#ffffff',
-          intensity: 0.35,
-          position: [1.15, 210, 30],
-        })
+        const dark = initialPalette.uiTone === 'dark'
+        const halteColor = initialPalette.halteColor
+        const haloColor = initialPalette.labelHalo
+        const stopTextColor = initialPalette.stopText
+        const minorStopTextColor = initialPalette.stopMinorText
+        const routeCasingColor = initialPalette.markerRim
+        const styleLayers = m.getStyle().layers
+        const styleSources = m.getStyle().sources
+        const hasOpenMapTiles = 'openmaptiles' in styleSources
+        const labels = styleLayers.find((l) => l.type === 'symbol')?.id
+
+        if (hasOpenMapTiles && !m.getLayer('landcover_grass')) {
+          m.addLayer(
+            {
+              id: 'landcover_grass',
+              type: 'fill',
+              source: 'openmaptiles',
+              'source-layer': 'landcover',
+              filter: [
+                'in',
+                ['get', 'class'],
+                ['literal', ['grass', 'farmland']],
+              ],
+              paint: { 'fill-color': initialPalette.grass },
+            },
+            m.getLayer('water') ? 'water' : labels,
+          )
+        }
+
+        // Subtle KRL/MRT/LRT rail overlay below 3D buildings when the basemap lacks native rail layers.
+        if (hasOpenMapTiles) {
+          if (!m.getLayer('railway')) {
+            m.addLayer(
+              {
+                id: 'transit-rail',
+                type: 'line',
+                source: 'openmaptiles',
+                'source-layer': 'transportation',
+                minzoom: 11,
+                filter: [
+                  'in',
+                  ['get', 'class'],
+                  ['literal', ['rail', 'transit']],
+                ],
+                paint: {
+                  'line-color': initialPalette.railway,
+                  'line-width': [
+                    'interpolate',
+                    ['linear'],
+                    ['zoom'],
+                    11,
+                    1,
+                    15,
+                    1.6,
+                    18,
+                    2.2,
+                  ],
+                  'line-dasharray': [4, 3],
+                  'line-opacity': 0.5,
+                },
+              },
+              labels,
+            )
+          }
+          m.addLayer(
+            {
+              id: '3d-buildings',
+              type: 'fill-extrusion',
+              source: 'openmaptiles',
+              'source-layer': 'building',
+              minzoom: ZOOM_3D_MIN_LAYER,
+              filter: ['!=', ['get', 'hide_3d'], true],
+              paint: {
+                'fill-extrusion-color': [
+                  'interpolate',
+                  ['linear'],
+                  ['coalesce', ['get', 'render_height'], 0],
+                  0,
+                  initialPalette.building3d[0],
+                  40,
+                  initialPalette.building3d[1],
+                  120,
+                  initialPalette.building3d[2],
+                ],
+                'fill-extrusion-height': [
+                  'interpolate',
+                  ['linear'],
+                  ['zoom'],
+                  ZOOM_3D_START,
+                  0,
+                  ZOOM_3D_EXTRUDE_FULL,
+                  ['coalesce', ['get', 'render_height'], 0],
+                ],
+                'fill-extrusion-base': [
+                  'interpolate',
+                  ['linear'],
+                  ['zoom'],
+                  ZOOM_3D_START,
+                  0,
+                  ZOOM_3D_EXTRUDE_FULL,
+                  ['coalesce', ['get', 'render_min_height'], 0],
+                ],
+                'fill-extrusion-opacity': [
+                  'interpolate',
+                  ['linear'],
+                  ['zoom'],
+                  ZOOM_3D_START,
+                  0,
+                  ZOOM_3D_START + 0.6,
+                  initialPalette.building3dOpacity,
+                ],
+                'fill-extrusion-vertical-gradient': true,
+              },
+            },
+            labels,
+          )
+        }
+
+        const motionMs = matchMedia('(prefers-reduced-motion: reduce)').matches
+          ? 0
+          : 400
+        if (hasOpenMapTiles && !m.getLayer('roads-night-glow')) {
+          const roadGlowAnchor = m.getLayer('highway_major_casing')
+            ? 'highway_major_casing'
+            : m.getLayer('highway_major_inner')
+              ? 'highway_major_inner'
+              : labels
+          m.addLayer(
+            {
+              id: 'roads-night-glow',
+              type: 'line',
+              source: 'openmaptiles',
+              'source-layer': 'transportation',
+              minzoom: 10,
+              filter: [
+                'in',
+                ['get', 'class'],
+                ['literal', ['motorway', 'trunk', 'primary', 'secondary']],
+              ],
+              layout: { 'line-cap': 'round', 'line-join': 'round' },
+              paint: {
+                'line-color': initialPalette.roadGlowColor,
+                'line-width': [
+                  'interpolate',
+                  ['linear'],
+                  ['zoom'],
+                  10,
+                  4,
+                  13,
+                  7,
+                  16,
+                  12,
+                  18.5,
+                  18,
+                ],
+                'line-blur': [
+                  'interpolate',
+                  ['linear'],
+                  ['zoom'],
+                  10,
+                  4,
+                  14,
+                  6,
+                  18,
+                  9,
+                ],
+                'line-opacity': initialPalette.roadGlowOpacity,
+              },
+            },
+            roadGlowAnchor,
+          )
+        }
+        m.addSource('routes', { type: 'geojson', data: data.current })
         m.addLayer(
           {
-            id: '3d-buildings',
-            type: 'fill-extrusion',
-            source: 'openmaptiles',
-            'source-layer': 'building',
-            minzoom: ZOOM_3D_MIN_LAYER,
-            filter: ['!=', ['get', 'hide_3d'], true],
+            id: 'routes-glow',
+            type: 'line',
+            source: 'routes',
+            layout: { 'line-cap': 'round', 'line-join': 'round' },
             paint: {
-              'fill-extrusion-color': [
-                'interpolate',
-                ['linear'],
-                ['coalesce', ['get', 'render_height'], 0],
-                0,
-                christmasMap ? '#ebe7df' : '#e6e6e1',
-                40,
-                christmasMap ? '#e0dcd4' : '#dcdde2',
-                120,
-                christmasMap ? '#d3d8de' : '#cdd4e0',
-              ],
-              'fill-extrusion-height': [
+              'line-color': ['get', 'darkColor'],
+              'line-width': routeWidthExpression(7.5),
+              'line-blur': [
                 'interpolate',
                 ['linear'],
                 ['zoom'],
-                ZOOM_3D_START,
-                0,
-                ZOOM_3D_EXTRUDE_FULL,
-                ['coalesce', ['get', 'render_height'], 0],
+                10,
+                4.5,
+                14,
+                6.5,
+                18,
+                9.5,
               ],
-              'fill-extrusion-base': [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                ZOOM_3D_START,
-                0,
-                ZOOM_3D_EXTRUDE_FULL,
-                ['coalesce', ['get', 'render_min_height'], 0],
-              ],
-              'fill-extrusion-opacity': [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                ZOOM_3D_START,
-                0,
-                ZOOM_3D_START + 0.6,
-                0.85,
-              ],
-              'fill-extrusion-vertical-gradient': true,
+              'line-opacity': initialPalette.routeGlowOpacity,
+              'line-opacity-transition': { duration: motionMs },
             },
           },
           labels,
         )
-        m.addSource('routes', { type: 'geojson', data: data.current })
+        m.addLayer(
+          {
+            id: 'routes-casing',
+            type: 'line',
+            source: 'routes',
+            layout: { 'line-cap': 'round', 'line-join': 'round' },
+            paint: {
+              'line-color': routeCasingColor,
+              'line-width': routeWidthExpression(3),
+              'line-opacity': 0,
+              'line-opacity-transition': { duration: motionMs },
+            },
+          },
+          labels,
+        )
         m.addLayer(
           {
             id: 'routes',
@@ -1321,44 +2051,154 @@ export function RouteMap({
             source: 'routes',
             layout: { 'line-cap': 'round', 'line-join': 'round' },
             paint: {
-              'line-color': ['get', 'color'],
-              'line-width': 3,
-              'line-opacity': ROUTE_OPACITY,
-              // Lines cross-fade when the route filter changes.
-              'line-opacity-transition': {
-                duration: matchMedia('(prefers-reduced-motion: reduce)').matches
-                  ? 0
-                  : 400,
-              },
+              'line-color': ['get', dark ? 'darkColor' : 'color'],
+              'line-width': routeWidthExpression(),
+              'line-opacity': initialPalette.routeOpacity,
+              'line-opacity-transition': { duration: motionMs },
             },
           },
           labels,
         )
-        // The selected bus's route from where it is to where it's going.
+        m.addLayer(
+          {
+            id: 'picked-route-arrows',
+            type: 'symbol',
+            source: 'routes',
+            layout: {
+              visibility: 'none',
+              'symbol-placement': 'line',
+              'symbol-spacing': 110,
+              'icon-image': dark ? 'route-chevron-dark' : 'route-chevron-light',
+              'icon-size': 0.72,
+              'icon-keep-upright': false,
+              'icon-rotation-alignment': 'map',
+              'icon-pitch-alignment': 'map',
+              'icon-allow-overlap': true,
+              'icon-ignore-placement': true,
+            },
+            paint: {
+              'icon-opacity': 0.9,
+            },
+          },
+          labels,
+        )
+
+        // The selected bus's route ahead of it, with glow, casing, and direction chevrons.
         m.addSource('focus', { type: 'geojson', data: toGeoJSON([]) })
+        m.addLayer(
+          {
+            id: 'route-ahead-glow',
+            type: 'line',
+            source: 'focus',
+            layout: { 'line-cap': 'round', 'line-join': 'round' },
+            paint: {
+              'line-color': ['get', 'darkColor'],
+              'line-width': focusWidthExpression(11),
+              'line-blur': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                10,
+                5.5,
+                15,
+                8.5,
+                18.5,
+                12,
+              ],
+              'line-opacity': initialPalette.focusGlowOpacity,
+            },
+          },
+          labels,
+        )
+        m.addLayer(
+          {
+            id: 'route-ahead-casing',
+            type: 'line',
+            source: 'focus',
+            layout: { 'line-cap': 'round', 'line-join': 'round' },
+            paint: {
+              'line-color': routeCasingColor,
+              'line-width': focusWidthExpression(3.5),
+              'line-opacity': dark ? 0.55 : 0.92,
+            },
+          },
+          labels,
+        )
         m.addLayer(
           {
             id: 'route-ahead',
             type: 'line',
             source: 'focus',
             layout: { 'line-cap': 'round', 'line-join': 'round' },
-            paint: { 'line-color': ['get', 'color'], 'line-width': 5 },
+            paint: {
+              'line-color': ['get', dark ? 'darkColor' : 'color'],
+              'line-width': focusWidthExpression(),
+            },
           },
           labels,
         )
+        m.addLayer(
+          {
+            id: 'route-ahead-core',
+            type: 'line',
+            source: 'focus',
+            layout: { 'line-cap': 'round', 'line-join': 'round' },
+            paint: {
+              'line-color': '#ffffff',
+              'line-width': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                10,
+                1.1,
+                14,
+                1.6,
+                18.5,
+                2.6,
+              ],
+              'line-blur': 0.6,
+              'line-opacity': initialPalette.focusCoreOpacity,
+            },
+          },
+          labels,
+        )
+        m.addLayer(
+          {
+            id: 'route-arrows',
+            type: 'symbol',
+            source: 'focus',
+            layout: {
+              'symbol-placement': 'line',
+              'symbol-spacing': 85,
+              'icon-image': 'route-chevron-light',
+              'icon-size': 0.78,
+              'icon-keep-upright': false,
+              'icon-rotation-alignment': 'map',
+              'icon-pitch-alignment': 'map',
+              'icon-allow-overlap': true,
+              'icon-ignore-placement': true,
+            },
+            paint: {
+              'icon-opacity': 0.95,
+            },
+          },
+          labels,
+        )
+
         // Stops; the "Halte" chip shows or hides them.
         m.addSource('stops', { type: 'geojson', data: stopsToGeoJSON([]) })
         const halte = (
           yes: number | string,
           no: number | string,
         ): ExpressionSpecification => ['case', ['get', 'halte'], yes, no]
+        const stopVis = showStopsRef.current ? 'visible' : 'none'
         m.addLayer(
           {
             id: 'stops',
             type: 'circle',
             source: 'stops',
             filter: ['any', ['get', 'halte'], ['>=', ['zoom'], BUS_STOP_ZOOM]],
-            layout: { visibility: 'none' },
+            layout: { visibility: stopVis },
             paint: {
               'circle-radius': [
                 'interpolate',
@@ -1369,23 +2209,22 @@ export function RouteMap({
                 16,
                 halte(7, 4),
               ],
-              // Zoomed out, haltes are hollow so the live buses are the only
-              // coloured dots. From HALTE_LABEL_ZOOM they turn filled blue and
-              // bigger; bus stops stay small and hollow, so the two differ in
-              // size and fill, not hue alone.
               'circle-color': [
                 'step',
                 ['zoom'],
-                '#ffffff',
+                dark ? '#18202b' : '#ffffff',
                 HALTE_LABEL_ZOOM,
-                halte(halteColor, '#ffffff'),
+                halte(halteColor, dark ? '#18202b' : '#ffffff'),
               ],
               'circle-stroke-color': [
                 'step',
                 ['zoom'],
-                halte('#5f6368', '#6b7280'),
+                halte(
+                  dark ? '#94a3b8' : '#5f6368',
+                  dark ? '#64748b' : '#6b7280',
+                ),
                 HALTE_LABEL_ZOOM,
-                halte('#ffffff', '#6b7280'),
+                halte(haloColor, dark ? '#94a3b8' : '#6b7280'),
               ],
               'circle-stroke-width': [
                 'step',
@@ -1398,17 +2237,14 @@ export function RouteMap({
           },
           labels,
         )
-        // The dots are only a few pixels wide; this invisible ring around
-        // each one takes the clicks, so a fingertip can hit it.
         m.addLayer({
           id: 'stops-hit',
           type: 'circle',
           source: 'stops',
           filter: ['any', ['get', 'halte'], ['>=', ['zoom'], BUS_STOP_ZOOM]],
-          layout: { visibility: 'none' },
+          layout: { visibility: stopVis },
           paint: { 'circle-radius': 14, 'circle-opacity': 0 },
         })
-        // A ring around the stop whose popup is open.
         m.addSource('stop-focus', { type: 'geojson', data: toGeoJSON([]) })
         m.addLayer({
           id: 'stop-focus',
@@ -1417,7 +2253,7 @@ export function RouteMap({
           paint: {
             'circle-radius': 12,
             'circle-color': halteColor,
-            'circle-opacity': 0.15,
+            'circle-opacity': 0.18,
             'circle-stroke-color': halteColor,
             'circle-stroke-width': 2,
           },
@@ -1429,7 +2265,7 @@ export function RouteMap({
           minzoom: HALTE_LABEL_ZOOM,
           filter: ['any', ['get', 'halte'], ['>=', ['zoom'], STOP_LABEL_ZOOM]],
           layout: {
-            visibility: 'none',
+            visibility: stopVis,
             'text-field': ['get', 'name'],
             'text-font': [
               'case',
@@ -1439,18 +2275,105 @@ export function RouteMap({
             ],
             'text-size': halte(12, 11),
             'text-max-width': 8,
-            // Try below the dot first, then the other sides, before giving up.
             'text-variable-anchor': ['top', 'bottom', 'left', 'right'],
             'text-radial-offset': 0.8,
-            // Haltes win when names collide.
             'symbol-sort-key': halte(0, 1),
           },
           paint: {
-            'text-color': halte('#0d1b2a', '#4a5866'),
-            'text-halo-color': '#ffffff',
+            'text-color': halte(stopTextColor, minorStopTextColor),
+            'text-halo-color': haloColor,
             'text-halo-width': 1.5,
           },
         })
+
+        // Upcoming stops along the selected bus's route stay bright while others dim.
+        m.addSource('focus-stops', { type: 'geojson', data: toGeoJSON([]) })
+        m.addLayer({
+          id: 'focus-stops',
+          type: 'circle',
+          source: 'focus-stops',
+          paint: {
+            'circle-radius': [
+              'interpolate',
+              ['linear'],
+              ['zoom'],
+              11,
+              halte(3.5, 2.5),
+              16,
+              halte(6.5, 4.5),
+            ],
+            'circle-color': dark ? '#18202b' : '#ffffff',
+            'circle-stroke-color': ['get', dark ? 'darkColor' : 'color'],
+            'circle-stroke-width': 2.5,
+          },
+        })
+        m.addLayer({
+          id: 'focus-stop-label',
+          type: 'symbol',
+          source: 'focus-stops',
+          minzoom: 12.5,
+          layout: {
+            'text-field': ['get', 'name'],
+            'text-font': ['literal', ['Noto Sans Regular']],
+            'text-size': 11,
+            'text-max-width': 8,
+            'text-variable-anchor': ['top', 'bottom', 'left', 'right'],
+            'text-radial-offset': 0.85,
+            'symbol-sort-key': 1,
+          },
+          paint: {
+            'text-color': stopTextColor,
+            'text-halo-color': haloColor,
+            'text-halo-width': 1.75,
+          },
+        })
+
+        // Distinct marker and label for the selected bus's next_stop_name.
+        m.addSource('next-stop', { type: 'geojson', data: toGeoJSON([]) })
+        m.addLayer({
+          id: 'next-stop-ring',
+          type: 'circle',
+          source: 'next-stop',
+          paint: {
+            'circle-radius': 15,
+            'circle-color': ['get', dark ? 'darkColor' : 'color'],
+            'circle-opacity': dark ? 0.34 : 0.22,
+            'circle-blur': dark ? 0.45 : 0,
+            'circle-stroke-color': ['get', dark ? 'darkColor' : 'color'],
+            'circle-stroke-width': 2,
+          },
+        })
+        m.addLayer({
+          id: 'next-stop-dot',
+          type: 'circle',
+          source: 'next-stop',
+          paint: {
+            'circle-radius': 7,
+            'circle-color': dark ? '#18202b' : '#ffffff',
+            'circle-stroke-color': ['get', dark ? 'darkColor' : 'color'],
+            'circle-stroke-width': 3.5,
+          },
+        })
+        m.addLayer({
+          id: 'next-stop-label',
+          type: 'symbol',
+          source: 'next-stop',
+          layout: {
+            'text-field': ['get', 'name'],
+            'text-font': ['literal', ['Noto Sans Bold']],
+            'text-size': 13,
+            'text-max-width': 10,
+            'text-anchor': 'bottom',
+            'text-offset': [0, -1.25],
+            'text-allow-overlap': true,
+          },
+          paint: {
+            'text-color': stopTextColor,
+            'text-halo-color': haloColor,
+            'text-halo-width': 2.2,
+          },
+        })
+
         // How far off the user's location may be, drawn under the buses.
         m.addSource('user-accuracy', { type: 'geojson', data: toGeoJSON([]) })
         m.addLayer({
@@ -1466,10 +2389,27 @@ export function RouteMap({
             'circle-pitch-alignment': 'map',
           },
         })
-        // A glow in the route colour that grows and fades around a bus when
-        // it reports a new position: solid near the bus, fading to clear at
-        // the edge (PING_BLUR), so it has no hard rim. It sits under the
-        // buses so it seems to come out of them.
+        if (lastAccuracyRef.current) {
+          const { at, accuracy } = lastAccuracyRef.current
+          m.getSource<GeoJSONSource>('user-accuracy')?.setData({
+            type: 'Feature',
+            properties: {},
+            geometry: { type: 'Point', coordinates: at },
+          })
+          const r0 =
+            accuracy / (M_PER_PX_Z0 * Math.cos((at[1] * Math.PI) / 180))
+          m.setPaintProperty('user-accuracy', 'circle-radius', [
+            'interpolate',
+            ['exponential', 2],
+            ['zoom'],
+            0,
+            r0,
+            22,
+            r0 * 2 ** 22,
+          ])
+        }
+
+        // 2D GPS update glow fades out before 3D mode where Bus3DLayer draws the ground ring.
         m.addSource('pings', {
           type: 'geojson',
           data: busesToGeoJSON([]),
@@ -1479,8 +2419,9 @@ export function RouteMap({
           id: 'bus-ping',
           type: 'circle',
           source: 'pings',
+          maxzoom: VEHICLE_3D_ZOOM[1],
           paint: {
-            'circle-color': ['get', 'color'],
+            'circle-color': ['get', dark ? 'darkColor' : 'color'],
             'circle-blur': PING_BLUR,
             'circle-pitch-alignment': 'map',
           },
@@ -1490,8 +2431,35 @@ export function RouteMap({
           data: busData.current,
           promoteId: 'no',
         })
-        // Zoomed out, buses are too close for badges (see LABEL_ZOOM), so they
-        // stay small dots until the composite badges take over at LABEL_ZOOM[1].
+        m.addLayer({
+          id: 'bus-glow',
+          type: 'circle',
+          source: 'buses',
+          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
+          layout: {
+            'circle-sort-key': ['get', 'sortKey'],
+          },
+          paint: {
+            'circle-radius': [
+              'interpolate',
+              ['linear'],
+              ['zoom'],
+              10,
+              6,
+              12,
+              9,
+              LABEL_ZOOM[0],
+              14,
+              LABEL_ZOOM[1],
+              ['+', ['get', 'radius'], 9],
+              VEHICLE_3D_ZOOM[0],
+              ['+', ['get', 'radius'], 11],
+            ],
+            'circle-color': ['get', 'darkColor'],
+            'circle-blur': 0.85,
+            'circle-opacity': 0,
+          },
+        })
         m.addLayer({
           id: 'buses',
           type: 'circle',
@@ -1514,7 +2482,7 @@ export function RouteMap({
               LABEL_ZOOM[1],
               ['get', 'radius'],
             ],
-            'circle-color': ['get', 'color'],
+            'circle-color': ['get', dark ? 'darkColor' : 'color'],
             'circle-stroke-width': [
               'interpolate',
               ['linear'],
@@ -1524,25 +2492,41 @@ export function RouteMap({
               LABEL_ZOOM[1],
               2,
             ],
-            'circle-stroke-color': '#ffffff',
+            'circle-stroke-color': initialPalette.busRim,
           },
         })
         const bus3D = createBus3DLayer(
           {
             forEachVehicle: (visit) => {
+              const now = performance.now()
               for (const entry of busFeatures.current.values()) {
                 const p = entry.feature.properties
                 const c = entry.feature.geometry.coordinates
-                visit(p.no, c[0], c[1], p.bearing, p.color, p.kind)
+                const t0 = pings.current.get(p.no)
+                const pingProgress =
+                  t0 !== undefined && now - t0 < PING_MS
+                    ? Math.max(0, (now - t0) / PING_MS)
+                    : 0
+                visit(
+                  p.no,
+                  c[0],
+                  c[1],
+                  p.bearing,
+                  p.color,
+                  p.textColor,
+                  p.label,
+                  p.kind,
+                  pingProgress,
+                )
               }
             },
           },
           { dimOpacity: 0.25 },
         )
         bus3D.setSelected(selectedBusRef.current)
+        bus3D.setLighting(initialPalette.bus3d)
         bus3DRef.current = bus3D
         m.addLayer(bus3D.layer)
-        // Drawn under bus-badge so a rear bus's arrow never covers a front label.
         m.addLayer({
           id: 'bus-heading',
           type: 'symbol',
@@ -1550,13 +2534,10 @@ export function RouteMap({
           minzoom: ARROW_ZOOM[0],
           maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
           layout: {
-            'icon-image': ['concat', 'arrow-', ['get', 'color']],
+            'icon-image': busHeadingIconExpr(initialPalette.uiTone),
             'icon-rotate': ['get', 'bearing'],
             'icon-rotation-alignment': 'map',
             'icon-pitch-alignment': 'viewport',
-            // Just outside the circle, straight "up" from the bus; the map
-            // turns it with icon-rotate. Built from a number because
-            // maplibre turns array properties into JSON strings.
             'icon-offset': [
               'interpolate',
               ['linear'],
@@ -1575,7 +2556,6 @@ export function RouteMap({
             'icon-opacity': fadeInOut(ARROW_ZOOM, VEHICLE_3D_ZOOM),
           },
         })
-        // Atomic composite badge so an overlapping bus occludes the one behind.
         m.addLayer({
           id: 'bus-badge',
           type: 'symbol',
@@ -1583,15 +2563,7 @@ export function RouteMap({
           minzoom: LABEL_FADE[0],
           maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
           layout: {
-            'icon-image': [
-              'concat',
-              'badge|',
-              ['get', 'label'],
-              '|',
-              ['get', 'color'],
-              '|',
-              ['get', 'textColor'],
-            ],
+            'icon-image': busBadgeIconExpr(initialPalette.uiTone),
             'icon-size': [
               'interpolate',
               ['linear'],
@@ -1610,45 +2582,6 @@ export function RouteMap({
             'icon-opacity': fadeInOut(LABEL_FADE, VEHICLE_3D_ZOOM),
           },
         })
-        // Compact floating route pill shown above 3D vehicles once badges fade out.
-        m.addLayer({
-          id: 'bus-vehicle-label',
-          type: 'symbol',
-          source: 'buses',
-          minzoom: VEHICLE_3D_ZOOM[0],
-          layout: {
-            'icon-image': [
-              'concat',
-              'pill|',
-              ['get', 'label'],
-              '|',
-              ['get', 'color'],
-              '|',
-              ['get', 'textColor'],
-            ],
-            'icon-offset': [
-              'interpolate',
-              ['linear'],
-              ['zoom'],
-              VEHICLE_3D_ZOOM[0],
-              ['literal', [0, -18]],
-              17.5,
-              ['literal', [0, -28]],
-              19,
-              ['literal', [0, -36]],
-            ],
-            'icon-pitch-alignment': 'viewport',
-            'icon-allow-overlap': true,
-            'icon-ignore-placement': true,
-            'symbol-z-order': 'source',
-            'symbol-sort-key': ['get', 'sortKey'],
-          },
-          paint: {
-            'icon-opacity': fadeIn(VEHICLE_3D_ZOOM),
-          },
-        })
-        // Zoomed out a bus is a dot of a few pixels; this invisible circle
-        // around each one takes the taps, like stops-hit for the stops.
         m.addLayer({
           id: 'buses-hit',
           type: 'circle',
@@ -1672,11 +2605,26 @@ export function RouteMap({
           },
         })
         // The city names sit where every route meets, so they go back on
-        // top of the buses.
-        for (const id of ['label_city', 'label_city_capital'])
+        // top of the buses. Positron uses label_city*, dark uses place_city*.
+        for (const id of [
+          'label_city',
+          'label_city_capital',
+          'place_city',
+          'place_city_large',
+        ])
           if (m.getLayer(id)) m.moveLayer(id)
+        applyMapTimePalette(m, initialPalette, {
+          hasSelectedBus: selectedBusRef.current !== null,
+          selectedBusId: selectedBusRef.current,
+          hasPickedRoutes: pickedRef.current.size > 0,
+          pickedRouteOpacity: PICKED_ROUTE_OPACITY,
+          dimBusOpacity: DIM_BUS_OPACITY,
+          bus3DZoom: VEHICLE_3D_ZOOM,
+        })
         setReady(true)
-      })
+      }
+
+      m.on('style.load', setupMapLayers)
       /** Opens a popup with `el` at `at` and returns it. */
       const popup = (
         at: Parameters<InstanceType<typeof Popup>['setLngLat']>[0],
@@ -1687,12 +2635,61 @@ export function RouteMap({
           .setLngLat(at)
           .setDOMContent(el)
           .addTo(m)
+      /** Collects unique buses hit by a 3D balloon or the invisible buses-hit circle. */
+      const busItemsAtPoint = (point: { x: number; y: number }) => {
+        const seen = new Set<string>()
+        const items: Array<{
+          no: string
+          code: string
+          headsign: string
+          color: string
+          textColor: string
+        }> = []
+        for (const no of bus3DRef.current?.hitTestBalloon(point.x, point.y) ??
+          []) {
+          if (!no || seen.has(no)) continue
+          const entry = busFeatures.current.get(no)
+          if (!entry) continue
+          const p = entry.feature.properties
+          seen.add(no)
+          const isDark = paletteRef.current.uiTone === 'dark'
+          items.push({
+            no,
+            code: p.code,
+            headsign: p.headsign,
+            color: isDark ? p.darkColor : p.color,
+            textColor: isDark ? p.darkTextColor : p.textColor,
+          })
+        }
+        const hits = m.getLayer('buses-hit')
+          ? m.queryRenderedFeatures([point.x, point.y], {
+              layers: ['buses-hit'],
+            })
+          : []
+        for (const f of hits) {
+          const p = f.properties
+          const no = String(p.no ?? '')
+          if (!no || seen.has(no)) continue
+          seen.add(no)
+          const isDark = paletteRef.current.uiTone === 'dark'
+          items.push({
+            no,
+            code: String(p.code ?? ''),
+            headsign: String(p.headsign ?? ''),
+            color: String((isDark ? p.darkColor : p.color) ?? '#555555'),
+            textColor: String(
+              (isDark ? p.darkTextColor : p.textColor) ?? '#ffffff',
+            ),
+          })
+        }
+        return items
+      }
       m.on('click', 'routes', (e) => {
         // A click on a bus or stop over a route goes to the bus or stop.
-        const layers = ['buses-hit', 'stops-hit'].filter((id) => m.getLayer(id))
+        if (busItemsAtPoint(e.point).length) return
         if (
-          layers.length &&
-          m.queryRenderedFeatures(e.point, { layers }).length
+          m.getLayer('stops-hit') &&
+          m.queryRenderedFeatures(e.point, { layers: ['stops-hit'] }).length
         )
           return
         const p = e.features?.[0]?.properties
@@ -1700,32 +2697,45 @@ export function RouteMap({
       })
       let stopPopup: InstanceType<typeof Popup> | null = null
       let busPopup: InstanceType<typeof Popup> | null = null
-      m.on('click', 'stops-hit', (e) => {
-        if (
-          m.getLayer('buses-hit') &&
-          m.queryRenderedFeatures(e.point, { layers: ['buses-hit'] }).length
-        )
-          return
+      /** Highlights a stop on the map and opens its interactive route card popup. */
+      const showStopPopup = (
+        at: [number, number],
+        name: string,
+        halte: boolean,
+        codes: Array<string>,
+      ) => {
         busPopup?.remove()
         busPopup = null
-        const f = e.features?.[0]
-        if (f?.geometry.type !== 'Point') return
-        // Pinned to the stop itself rather than where the tap landed, with
-        // a ring on the stop until the popup closes.
-        const at = f.geometry.coordinates as [number, number]
         const focus = m.getSource<GeoJSONSource>('stop-focus')
         focus?.setData({
           type: 'Feature',
           properties: {},
           geometry: { type: 'Point', coordinates: at },
         })
+        const targetName = normalizeStopName(name)
+        let incoming = 0
+        if (targetName) {
+          for (const b of fleetRef.current.values()) {
+            if (normalizeStopName(b.next_stop_name) === targetName) incoming++
+          }
+        }
         const opened = popup(
           at,
           stopCard(
-            String(f.properties.name),
-            Boolean(f.properties.halte),
-            String(f.properties.routes).split(',').filter(Boolean),
+            name,
+            halte,
+            codes,
             routesRef.current,
+            incoming,
+            paletteRef.current.uiTone === 'dark',
+            (code) => {
+              opened.remove()
+              stopFollowBus()
+              busSheetOpenRef.current = true
+              setBusSheetOpen(true)
+              setSelectedBus(null)
+              onRoutesChangeRef.current([code])
+            },
           ),
           14,
         )
@@ -1735,33 +2745,55 @@ export function RouteMap({
         opened.on('close', () => {
           if (stopPopup === opened) focus?.setData(toGeoJSON([]))
         })
+      }
+      openStopPopupRef.current = (stop) => {
+        showStopPopup(
+          [stop.lon, stop.lat],
+          stop.name,
+          stop.type === 'halte',
+          stop.routes,
+        )
+      }
+      m.on('click', 'stops-hit', (e) => {
+        if (busItemsAtPoint(e.point).length) return
+        const f = e.features?.[0]
+        if (f?.geometry.type !== 'Point') return
+        showStopPopup(
+          f.geometry.coordinates as [number, number],
+          String(f.properties.name),
+          Boolean(f.properties.halte),
+          String(f.properties.routes).split(',').filter(Boolean),
+        )
       })
-      m.on('click', 'buses-hit', (e) => {
-        const seen = new Set<string>()
-        const items: Array<{
-          no: string
-          code: string
-          headsign: string
-          color: string
-          textColor: string
-        }> = []
-        for (const f of e.features ?? []) {
-          const p = f.properties
-          const no = String(p.no ?? '')
-          if (!no || seen.has(no)) continue
-          seen.add(no)
-          items.push({
-            no,
-            code: String(p.code ?? ''),
-            headsign: String(p.headsign ?? ''),
-            color: String(p.color ?? '#555555'),
-            textColor: String(p.textColor ?? '#ffffff'),
-          })
+      // Handle bus body and 3D balloon clicks together so overlapping hits fire once.
+      m.on('click', (e) => {
+        setTab('map')
+        const items = busItemsAtPoint(e.point)
+        if (!items.length) {
+          busPopup?.remove()
+          busPopup = null
+          // On mobile while following, an empty map tap collapses the detail
+          // sheet or leaves the compact follow bar active instead of exiting.
+          if (!wideRef.current && followBusRef.current) {
+            if (busSheetOpenRef.current) minimizeBusSheet()
+            return
+          }
+          stopFollowBus()
+          busSheetOpenRef.current = true
+          setBusSheetOpen(true)
+          setSelectedBus(null)
+          return
         }
-        if (!items.length) return
         busPopup?.remove()
         busPopup = null
         if (items.length === 1) {
+          if (items[0].no === selectedBusRef.current) {
+            if (!wideRef.current && !busSheetOpenRef.current) expandBusSheet()
+            return
+          }
+          stopFollowBus()
+          busSheetOpenRef.current = true
+          setBusSheetOpen(true)
           setSelectedBus(items[0].no)
           return
         }
@@ -1769,6 +2801,13 @@ export function RouteMap({
           e.lngLat,
           busPickerCard(items, (no) => {
             opened.remove()
+            if (no === selectedBusRef.current) {
+              if (!wideRef.current && !busSheetOpenRef.current) expandBusSheet()
+              return
+            }
+            stopFollowBus()
+            busSheetOpenRef.current = true
+            setBusSheetOpen(true)
             setSelectedBus(no)
           }),
           12,
@@ -1778,27 +2817,54 @@ export function RouteMap({
           if (busPopup === opened) busPopup = null
         })
       })
-      // A click on the map closes an open sheet, and away from any bus
-      // also the bus card.
-      m.on('click', (e) => {
-        setTab('map')
-        if (
-          !m.getLayer('buses-hit') ||
-          !m.queryRenderedFeatures(e.point, { layers: ['buses-hit'] }).length
-        ) {
-          busPopup?.remove()
-          busPopup = null
-          setSelectedBus(null)
-        }
+      m.on('zoomstart', () => {
+        zoomingRef.current = true
       })
-      for (const layer of ['routes', 'stops-hit', 'buses-hit']) {
-        m.on(
-          'mouseenter',
-          layer,
-          () => (m.getCanvas().style.cursor = 'pointer'),
-        )
-        m.on('mouseleave', layer, () => (m.getCanvas().style.cursor = ''))
-      }
+      m.on('zoomend', () => {
+        zoomingRef.current = false
+      })
+      m.on('moveend', () => {
+        if (followBusRef.current && !pitchAnimatingRef.current) {
+          followSettledRef.current = true
+        }
+        // Flush buses that entered the viewport after pan/zoom finishes.
+        const busSource = m.getSource<GeoJSONSource>('buses')
+        if (!busSource || !busFeatures.current.size) return
+        const b = m.getBounds()
+        const minLng = b.getWest() - VIEWPORT_PAD_DEG
+        const maxLng = b.getEast() + VIEWPORT_PAD_DEG
+        const minLat = b.getSouth() - VIEWPORT_PAD_DEG
+        const maxLat = b.getNorth() + VIEWPORT_PAD_DEG
+        const updates: Array<GeoJSONFeatureDiff> = []
+        for (const [no, entry] of busFeatures.current) {
+          const c = entry.feature.geometry.coordinates
+          if (
+            no !== selectedBusRef.current &&
+            (c[0] < minLng || c[0] > maxLng || c[1] < minLat || c[1] > maxLat)
+          ) {
+            continue
+          }
+          updates.push({
+            id: no,
+            newGeometry: { type: 'Point', coordinates: c },
+            addOrUpdateProperties: [
+              { key: 'bearing', value: entry.feature.properties.bearing },
+            ],
+          })
+        }
+        if (updates.length) void busSource.updateData({ update: updates })
+      })
+      const interactiveLayers = ['routes', 'stops-hit', 'buses-hit']
+      m.on('mousemove', (e) => {
+        const layers = interactiveLayers.filter((id) => m.getLayer(id))
+        const hitBalloon =
+          (bus3DRef.current?.hitTestBalloon(e.point.x, e.point.y).length ?? 0) >
+          0
+        const hitLayer =
+          layers.length > 0 &&
+          m.queryRenderedFeatures(e.point, { layers }).length > 0
+        m.getCanvas().style.cursor = hitBalloon || hitLayer ? 'pointer' : ''
+      })
       const canvas = m.getCanvas()
       /** Lets the browser restore a dropped WebGL context and warns the user. */
       const onContextLost = (e: Event) => {
@@ -1937,8 +3003,21 @@ export function RouteMap({
   selectedBusRef.current = selectedBus
   const focusRef = useRef<{
     bus: Bus | undefined
+    color: string
+    darkColor: string
     path: Array<[number, number]>
-  }>({ bus: undefined, path: [] })
+    tail: Array<[number, number]>
+    upcomingStops: Array<RouteStop>
+    nextStop: RouteStop | null
+  }>({
+    bus: undefined,
+    color: '#555555',
+    darkColor: liftColorForDark('#555555'),
+    path: [],
+    tail: [],
+    upcomingStops: [],
+    nextStop: null,
+  })
   const syncBuses = useRef<() => void>(() => {})
 
   /** Syncs the live fleet to React counts, the focus line, and MapLibre via updateData. */
@@ -1967,22 +3046,41 @@ export function RouteMap({
 
     const sel = selectedBusRef.current
     const focusBus = sel ? shown.find((b) => b.bus_body_no === sel) : undefined
-    const focusPath = focusBus ? pathAhead(focusBus, routesRef.current) : []
-    focusRef.current = { bus: focusBus, path: focusPath }
+    const focusColor = focusBus
+      ? `#${focusBus.route_color || '555555'}`
+      : '#555555'
+    const focusDarkColor = liftColorForDark(focusColor)
+    const trip = focusBus
+      ? focusTrip(focusBus, routesRef.current)
+      : { tail: [], upcomingStops: [], nextStop: null }
+    const focusPath: Array<[number, number]> = focusBus
+      ? [[focusBus.longitude, focusBus.latitude], ...trip.tail]
+      : []
+    focusRef.current = {
+      bus: focusBus,
+      color: focusColor,
+      darkColor: focusDarkColor,
+      path: focusPath,
+      tail: trip.tail,
+      upcomingStops: trip.upcomingStops,
+      nextStop: trip.nextStop,
+    }
     const m = map.current
-    m?.getSource<GeoJSONSource>('focus')?.setData({
-      type: 'FeatureCollection',
-      features:
-        focusBus && focusPath.length > 1
-          ? [
-              {
-                type: 'Feature',
-                properties: { color: `#${focusBus.route_color || '555555'}` },
-                geometry: { type: 'LineString', coordinates: focusPath },
-              },
-            ]
-          : [],
-    })
+    m?.getSource<GeoJSONSource>('focus-stops')?.setData(
+      focusBus
+        ? focusStopsToGeoJSON(
+            trip.upcomingStops,
+            focusColor,
+            focusDarkColor,
+            trip.nextStop?.name ?? '',
+          )
+        : toGeoJSON([]),
+    )
+    m?.getSource<GeoJSONSource>('next-stop')?.setData(
+      focusBus
+        ? nextStopToGeoJSON(trip.nextStop, focusColor, focusDarkColor)
+        : toGeoJSON([]),
+    )
 
     const still = matchMedia('(prefers-reduced-motion: reduce)').matches
     const now = performance.now()
@@ -2083,8 +3181,16 @@ export function RouteMap({
         }
         if (prevBus.route_color !== bus.route_color) {
           const color = `#${bus.route_color || '555555'}`
+          const darkColor = liftColorForDark(color)
+          const darkTextColor = contrastTextForHex(darkColor)
           existing.feature.properties.color = color
-          propDiffs.push({ key: 'color', value: color })
+          existing.feature.properties.darkColor = darkColor
+          existing.feature.properties.darkTextColor = darkTextColor
+          propDiffs.push(
+            { key: 'color', value: color },
+            { key: 'darkColor', value: darkColor },
+            { key: 'darkTextColor', value: darkTextColor },
+          )
         }
         if (prevBus.route_text_color !== bus.route_text_color) {
           const textColor = `#${bus.route_text_color || 'ffffff'}`
@@ -2116,6 +3222,9 @@ export function RouteMap({
         remove.push(no)
       }
     }
+    if (followBusRef.current && (!sel || !busFeatures.current.has(sel))) {
+      stopFollowBus()
+    }
     busData.current.features = [...busFeatures.current.values()].map(
       (x) => x.feature,
     )
@@ -2128,6 +3237,28 @@ export function RouteMap({
       })
       bus3DRef.current?.repaint()
     }
+    // Sync focus line to the selected bus's glided position immediately.
+    const focusEntry = sel ? busFeatures.current.get(sel) : undefined
+    const initialFocusPath: Array<[number, number]> =
+      focusBus && focusEntry && trip.tail.length > 0
+        ? [
+            focusEntry.feature.geometry.coordinates as [number, number],
+            ...trip.tail,
+          ]
+        : focusPath
+    m?.getSource<GeoJSONSource>('focus')?.setData({
+      type: 'FeatureCollection',
+      features:
+        focusBus && initialFocusPath.length > 1
+          ? [
+              {
+                type: 'Feature',
+                properties: { color: focusColor, darkColor: focusDarkColor },
+                geometry: { type: 'LineString', coordinates: initialFocusPath },
+              },
+            ]
+          : [],
+    })
 
     for (const [no, t0] of pings.current)
       if (now - t0 >= PING_MS || still) pings.current.delete(no)
@@ -2155,10 +3286,23 @@ export function RouteMap({
     /** Draws one frame and keeps going while a bus or a ring still moves. */
     function draw(t: number) {
       let busy = false
-      const turn =
-        1 - Math.exp(-Math.min(1000, t - lastFrame.current) / TURN_MS)
+      const mm = map.current
+      const zoom = mm ? mm.getZoom() : 11
+      const in3D = zoom > VEHICLE_3D_ZOOM[1] + 0.05
+      const allowGeoJsonFlush =
+        !in3D || t - lastGeoJson3DRef.current >= GEOJSON_3D_THROTTLE_MS
+      const bounds = mm?.getBounds()
+      const minLng = bounds ? bounds.getWest() - VIEWPORT_PAD_DEG : -180
+      const maxLng = bounds ? bounds.getEast() + VIEWPORT_PAD_DEG : 180
+      const minLat = bounds ? bounds.getSouth() - VIEWPORT_PAD_DEG : -90
+      const maxLat = bounds ? bounds.getNorth() + VIEWPORT_PAD_DEG : 90
+      const dt = Math.min(1000, Math.max(0, t - lastFrame.current))
+      const turn = 1 - Math.exp(-dt / TURN_MS)
       lastFrame.current = t
+      const selNo = selectedBusRef.current
       const frameUpdates: Array<GeoJSONFeatureDiff> = []
+      let anyMoved = false
+      let selectedMovedAt: Vec | null = null
       for (const [no, entry] of busFeatures.current) {
         const g = glides.current.get(no)
         if (!g) continue
@@ -2174,57 +3318,132 @@ export function RouteMap({
         g.h = still ? aim : (g.h + diff * turn + 360) % 360
         const bearingChanged =
           Math.abs(entry.feature.properties.bearing - g.h) > 0.1
-        if (coordChanged) entry.feature.geometry.coordinates = at
-        if (bearingChanged) entry.feature.properties.bearing = g.h
-        if (coordChanged || bearingChanged) {
-          frameUpdates.push({
-            id: no,
-            ...(coordChanged
-              ? { newGeometry: { type: 'Point', coordinates: at } }
-              : {}),
-            ...(bearingChanged
-              ? { addOrUpdateProperties: [{ key: 'bearing', value: g.h }] }
-              : {}),
-          })
+        if (coordChanged) {
+          entry.feature.geometry.coordinates = at
+          anyMoved = true
+          if (no === selNo) selectedMovedAt = at
         }
-        busy ||= heading !== null || Math.abs(diff) > 0.5
-      }
-      const mm = map.current
-      if (frameUpdates.length) {
-        void mm?.getSource<GeoJSONSource>('buses')?.updateData({
-          update: frameUpdates,
-        })
-        bus3DRef.current?.repaint()
-      }
-      if (mm && rings.features.length) {
-        const ringUpdates: Array<GeoJSONFeatureDiff> = []
-        for (const rf of rings.features) {
-          const bf = busFeatures.current.get(rf.properties.no)?.feature
-          if (!bf) continue
-          const c = bf.geometry.coordinates
-          if (
-            rf.geometry.coordinates[0] !== c[0] ||
-            rf.geometry.coordinates[1] !== c[1]
-          ) {
-            rf.geometry.coordinates = c
-            ringUpdates.push({
-              id: rf.properties.no,
-              newGeometry: { type: 'Point', coordinates: c },
+        if (bearingChanged) {
+          entry.feature.properties.bearing = g.h
+          anyMoved = true
+        }
+        if (allowGeoJsonFlush && (coordChanged || bearingChanged)) {
+          const inViewport =
+            no === selNo ||
+            (at[0] >= minLng &&
+              at[0] <= maxLng &&
+              at[1] >= minLat &&
+              at[1] <= maxLat)
+          if (inViewport) {
+            frameUpdates.push({
+              id: no,
+              ...(coordChanged
+                ? { newGeometry: { type: 'Point', coordinates: at } }
+                : {}),
+              ...(bearingChanged
+                ? { addOrUpdateProperties: [{ key: 'bearing', value: g.h }] }
+                : {}),
             })
           }
         }
-        if (ringUpdates.length) {
-          void mm.getSource<GeoJSONSource>('pings')?.updateData({
-            update: ringUpdates,
-          })
+        busy ||= heading !== null || Math.abs(diff) > 0.5
+      }
+      if (anyMoved) bus3DRef.current?.repaint()
+      if (frameUpdates.length) {
+        if (in3D) lastGeoJson3DRef.current = t
+        void mm?.getSource<GeoJSONSource>('buses')?.updateData({
+          update: frameUpdates,
+        })
+      }
+      // Keep the route-ahead line attached to the gliding selected bus.
+      if (mm && selectedMovedAt && focusRef.current.tail.length > 0) {
+        mm.getSource<GeoJSONSource>('focus')?.setData({
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              properties: {
+                color: focusRef.current.color,
+                darkColor: focusRef.current.darkColor,
+              },
+              geometry: {
+                type: 'LineString',
+                coordinates: [selectedMovedAt, ...focusRef.current.tail],
+              },
+            },
+          ],
+        })
+      }
+      if (
+        mm &&
+        selNo &&
+        followBusRef.current &&
+        followSettledRef.current &&
+        !zoomingRef.current &&
+        !rotatingRef.current
+      ) {
+        const selEntry = busFeatures.current.get(selNo)
+        if (selEntry) {
+          const selAt = selEntry.feature.geometry.coordinates as [
+            number,
+            number,
+          ]
+          const mode = followCameraRef.current
+          if (mode === 'chase') {
+            const targetBearing = selEntry.feature.properties.bearing
+            const curBearing = mm.getBearing()
+            const bDiff = shortestAngleDelta(curBearing, targetBearing)
+            // Clamp camera dt so the first frame after a pause never snaps abruptly.
+            const camTurn = still
+              ? 1
+              : 1 - Math.exp(-Math.min(64, dt) / CAMERA_TURN_MS)
+            const nextBearing =
+              Math.abs(bDiff) < 0.05
+                ? targetBearing
+                : curBearing + bDiff * camTurn
+            if (selectedMovedAt || Math.abs(bDiff) >= 0.05) {
+              mm.jumpTo({ center: selAt, bearing: nextBearing })
+            }
+            busy ||= Math.abs(bDiff) > FOLLOW_HEADING_STOP_EPS
+          } else if (selectedMovedAt) {
+            mm.jumpTo({ center: selAt })
+          }
         }
-        const { radius, opacity } = pingPaint(t)
-        mm.setPaintProperty('bus-ping', 'circle-radius', radius)
-        mm.setPaintProperty('bus-ping', 'circle-opacity', opacity)
+      }
+      if (mm && rings.features.length) {
+        if (zoom < VEHICLE_3D_ZOOM[1]) {
+          const ringUpdates: Array<GeoJSONFeatureDiff> = []
+          for (const rf of rings.features) {
+            const bf = busFeatures.current.get(rf.properties.no)?.feature
+            if (!bf) continue
+            const c = bf.geometry.coordinates
+            if (
+              rf.geometry.coordinates[0] !== c[0] ||
+              rf.geometry.coordinates[1] !== c[1]
+            ) {
+              rf.geometry.coordinates = c
+              ringUpdates.push({
+                id: rf.properties.no,
+                newGeometry: { type: 'Point', coordinates: c },
+              })
+            }
+          }
+          if (ringUpdates.length) {
+            void mm.getSource<GeoJSONSource>('pings')?.updateData({
+              update: ringUpdates,
+            })
+          }
+          const { radius, opacity } = pingPaint(t)
+          if (mm.getLayer('bus-ping')) {
+            mm.setPaintProperty('bus-ping', 'circle-radius', radius)
+            mm.setPaintProperty('bus-ping', 'circle-opacity', opacity)
+          }
+        }
         busy ||= [...pings.current.values()].some((t0) => t - t0 < PING_MS)
       }
       frame.current = busy && mm ? requestAnimationFrame(draw) : 0
     }
+    lastFrame.current = performance.now()
     frame.current = requestAnimationFrame(draw)
   }
 
@@ -2234,8 +3453,8 @@ export function RouteMap({
 
   const { perRoute, shown: shownCount } = busCounts
 
-  // Fade every other route and bus while one is selected, and bring the bus
-  // and the rest of its trip into view.
+  // Fade every other route and bus while one is selected, keep its upcoming
+  // stops bright, and frame the rest of its trip.
   useEffect(() => {
     const m = map.current
     if (!m || !ready) return
@@ -2243,11 +3462,22 @@ export function RouteMap({
     const dim: number | ExpressionSpecification = selectedBus
       ? ['case', on, 1, DIM_BUS_OPACITY]
       : 1
-    m.setPaintProperty(
-      'routes',
-      'line-opacity',
-      selectedBus ? DIM_ROUTE_OPACITY : ROUTE_OPACITY,
-    )
+    const hasPick = picked.size > 0
+    applyRouteAndBusGlow(m, paletteRef.current, {
+      hasSelectedBus: selectedBus !== null,
+      selectedBusId: selectedBus,
+      hasPickedRoutes: hasPick,
+      pickedRouteOpacity: PICKED_ROUTE_OPACITY,
+      dimBusOpacity: DIM_BUS_OPACITY,
+      bus3DZoom: VEHICLE_3D_ZOOM,
+    })
+    if (m.getLayer('picked-route-arrows')) {
+      m.setLayoutProperty(
+        'picked-route-arrows',
+        'visibility',
+        hasPick && picked.size <= 3 && !selectedBus ? 'visible' : 'none',
+      )
+    }
     m.setPaintProperty('buses', 'circle-opacity', dim)
     m.setPaintProperty(
       'stops',
@@ -2277,21 +3507,21 @@ export function RouteMap({
       'icon-opacity',
       fadeInOut(ARROW_ZOOM, VEHICLE_3D_ZOOM, dim),
     )
-    m.setPaintProperty(
-      'bus-vehicle-label',
-      'icon-opacity',
-      fadeIn(VEHICLE_3D_ZOOM, dim),
-    )
     // Keep non-selected buses in deterministic body-number order under the selected one.
     const sortKey: ExpressionSpecification = selectedBus
       ? ['case', on, SELECTED_SORT_KEY, ['get', 'sortKey']]
       : ['get', 'sortKey']
     m.setLayoutProperty('buses', 'circle-sort-key', sortKey)
+    m.setLayoutProperty('bus-glow', 'circle-sort-key', sortKey)
     m.setLayoutProperty('buses-hit', 'circle-sort-key', sortKey)
     m.setLayoutProperty('bus-heading', 'symbol-sort-key', sortKey)
     m.setLayoutProperty('bus-badge', 'symbol-sort-key', sortKey)
-    m.setLayoutProperty('bus-vehicle-label', 'symbol-sort-key', sortKey)
+  }, [selectedBus, picked.size, ready])
 
+  // Frame the newly selected bus and its route ahead once per selection change.
+  useEffect(() => {
+    const m = map.current
+    if (!m || !ready || !selectedBus) return
     const { bus, path } = focusRef.current
     if (!bus) return
     if (locMode.current === 'follow') setLocMode('free')
@@ -2320,6 +3550,160 @@ export function RouteMap({
     }
   }, [selectedBus, ready])
 
+  /** Animates the map camera into free or chase follow mode. */
+  const applyFollowCamera = (mode: FollowCameraMode, durationMs: number) => {
+    const m = map.current
+    const sel = selectedBusRef.current
+    if (!m || !sel) return
+    const entry = busFeatures.current.get(sel)
+    if (!entry) return
+    if (pitchTimerRef.current) {
+      clearTimeout(pitchTimerRef.current)
+      pitchTimerRef.current = null
+    }
+    if (followTimerRef.current) {
+      clearTimeout(followTimerRef.current)
+      followTimerRef.current = null
+    }
+    pendingPitchResetRef.current = false
+    activeCameraModeRef.current = mode
+    pitchAnimatingRef.current = true
+    followSettledRef.current = false
+    const at = entry.feature.geometry.coordinates as [number, number]
+    const targetBearing = entry.feature.properties.bearing
+    const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
+      ? 0
+      : durationMs
+    if (mode === 'chase') {
+      m.easeTo({
+        center: at,
+        zoom: CHASE_BUS_ZOOM,
+        pitch: CHASE_PITCH,
+        bearing:
+          m.getBearing() + shortestAngleDelta(m.getBearing(), targetBearing),
+        padding: followPadding(m, 'chase', busSheetOpenRef.current),
+        duration,
+      })
+    } else {
+      const targetZoom = Math.min(
+        Math.max(m.getZoom(), FOLLOW_BUS_ZOOM),
+        MAX_ZOOM,
+      )
+      m.easeTo({
+        center: at,
+        zoom: targetZoom,
+        pitch: autoPitchForZoom(targetZoom),
+        padding: followPadding(m, 'free', busSheetOpenRef.current),
+        duration,
+      })
+    }
+    const settle = () => {
+      pitchAnimatingRef.current = false
+      if (followBusRef.current) {
+        followSettledRef.current = true
+        syncBuses.current()
+      }
+    }
+    if (duration === 0) {
+      settle()
+    } else {
+      followTimerRef.current = setTimeout(() => {
+        followTimerRef.current = null
+        settle()
+      }, duration + 50)
+    }
+  }
+
+  /** Toggles live 3D camera follow mode on the currently selected bus. */
+  const toggleFollowBus = () => {
+    const m = map.current
+    const sel = selectedBusRef.current
+    if (!m || !sel) return
+    if (followBusRef.current) {
+      stopFollowBus({ easeOut: true })
+      return
+    }
+    if (!busFeatures.current.has(sel)) return
+    if (locMode.current === 'follow') setLocMode('free')
+    // Minimize before computing padding so mobile follow starts with a wide map view.
+    if (!wideRef.current) {
+      busSheetOpenRef.current = false
+      setBusSheetOpen(false)
+    }
+    followBusRef.current = true
+    setFollowBus(true)
+    applyFollowCamera(followCameraRef.current, 650)
+  }
+
+  /** Toggles third-person forward chase camera while following a bus. */
+  const toggleChaseCamera = () => {
+    const next: FollowCameraMode =
+      followCameraRef.current === 'chase' ? 'free' : 'chase'
+    followCameraRef.current = next
+    setFollowCamera(next)
+    if (followBusRef.current) applyFollowCamera(next, 500)
+  }
+
+  /**
+   * Switches off chase camera when the compass is clicked while following.
+   * Returns true when this handler also runs the combined reset animation.
+   */
+  const handleCompassResetNorth = (): boolean => {
+    const m = map.current
+    if (followBusRef.current && followCameraRef.current !== 'free' && m) {
+      if (pitchTimerRef.current) {
+        clearTimeout(pitchTimerRef.current)
+        pitchTimerRef.current = null
+      }
+      if (followTimerRef.current) {
+        clearTimeout(followTimerRef.current)
+        followTimerRef.current = null
+      }
+      pendingPitchResetRef.current = false
+      setFreeCamera()
+      activeCameraModeRef.current = 'free'
+      pitchAnimatingRef.current = true
+      followSettledRef.current = false
+      const targetZoom = Math.min(m.getZoom(), MAX_ZOOM)
+      const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? 0
+        : 400
+      m.easeTo({
+        bearing: 0,
+        zoom: targetZoom,
+        pitch: autoPitchForZoom(targetZoom),
+        padding: followPadding(m, 'free', busSheetOpenRef.current),
+        duration,
+      })
+      const settle = () => {
+        pitchAnimatingRef.current = false
+        if (followBusRef.current) {
+          followSettledRef.current = true
+          syncBuses.current()
+        }
+      }
+      if (duration === 0) {
+        settle()
+      } else {
+        followTimerRef.current = setTimeout(() => {
+          followTimerRef.current = null
+          settle()
+        }, duration + 50)
+      }
+      return true
+    }
+    if (followBusRef.current) setFreeCamera()
+    return false
+  }
+
+  useEffect(
+    () => () => {
+      if (followTimerRef.current) clearTimeout(followTimerRef.current)
+      if (pitchTimerRef.current) clearTimeout(pitchTimerRef.current)
+    },
+    [],
+  )
+
   useEffect(() => {
     fetch(`${API}/route-types`)
       .then((r) => (r.ok ? r.json() : Promise.reject(r)))
@@ -2335,6 +3719,9 @@ export function RouteMap({
     setStatus('loading')
     // Fade the old lines out while the new ones load.
     map.current?.setPaintProperty('routes', 'line-opacity', 0)
+    if (map.current?.getLayer('routes-glow')) {
+      map.current.setPaintProperty('routes-glow', 'line-opacity', 0)
+    }
     const qs = typeKey ? `?type=${encodeURIComponent(typeKey)}` : ''
     fetch(`${API}/routes${qs}`, { signal: ctrl.signal })
       .then((r) => (r.ok ? r.json() : Promise.reject(r)))
@@ -2343,7 +3730,16 @@ export function RouteMap({
         routesRef.current = d.routes
         setRouteList(d.routes)
         const m = map.current
-        m?.setPaintProperty('routes', 'line-opacity', ROUTE_OPACITY)
+        if (m) {
+          applyRouteAndBusGlow(m, paletteRef.current, {
+            hasSelectedBus: selectedBusRef.current !== null,
+            selectedBusId: selectedBusRef.current,
+            hasPickedRoutes: pickedRef.current.size > 0,
+            pickedRouteOpacity: PICKED_ROUTE_OPACITY,
+            dimBusOpacity: DIM_BUS_OPACITY,
+            bus3DZoom: VEHICLE_3D_ZOOM,
+          })
+        }
         // Keep the map within 5 km of the routes shown instead of the world.
         const b = boundsAround(d.routes, 5)
         if (m && b) {
@@ -2419,7 +3815,12 @@ export function RouteMap({
     )
     m.getSource<GeoJSONSource>('routes')?.setData(data.current)
     drawStops()
-    if (!picked.size) return
+  }, [ready, routeList, pickKey])
+
+  // Frame newly picked routes on the map without re-flying on style theme swaps.
+  useEffect(() => {
+    const m = map.current
+    if (!m || !ready || !picked.size) return
     if (tab !== 'map' && !wide) framePending.current = true
     else framePick()
   }, [ready, routeList, pickKey])
@@ -2430,7 +3831,8 @@ export function RouteMap({
     framePick()
   }, [tab])
 
-  // Stops of the chosen types, shown unless the "Halte" chip is off.
+  // Stops of the chosen types, shown on the map unless the "Halte" chip is off;
+  // also loaded when MapSearch opens so stops remain searchable.
   useEffect(() => {
     const m = map.current
     if (!m || !ready) return
@@ -2438,21 +3840,56 @@ export function RouteMap({
     m.setLayoutProperty('stops', 'visibility', visibility)
     m.setLayoutProperty('stops-hit', 'visibility', visibility)
     m.setLayoutProperty('stop-label', 'visibility', visibility)
-    if (!showStops) return
+    if (!showStops && !searchOpen) return
+    if (!showStops && stopsRef.current.length > 0) return
     const ctrl = new AbortController()
+    setStopsLoading(true)
     const qs = typeKey ? `?type=${encodeURIComponent(typeKey)}` : ''
     fetch(`${API}/stops${qs}`, { signal: ctrl.signal })
       .then((r) => (r.ok ? r.json() : Promise.reject(r)))
       .then((d: { stops: Array<Stop> }) => {
         if (ctrl.signal.aborted) return
         stopsRef.current = d.stops
+        setStopsVersion((v) => v + 1)
         drawStops()
       })
       .catch(() => {
         if (!ctrl.signal.aborted) setNotice('Gagal memuat halte.')
       })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setStopsLoading(false)
+      })
     return () => ctrl.abort()
-  }, [ready, typeKey, showStops, attempt])
+  }, [ready, typeKey, showStops, searchOpen, attempt])
+
+  /** Flies to a stop selected from search and opens its route popup. */
+  const handleSelectSearchStop = (stop: Stop) => {
+    if (!showStopsRef.current) onShowStopsChangeRef.current(true)
+    stopFollowBus()
+    busSheetOpenRef.current = true
+    setBusSheetOpen(true)
+    setSelectedBus(null)
+    const m = map.current
+    if (!m) return
+    const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
+      ? 0
+      : 600
+    m.flyTo({
+      center: [stop.lon, stop.lat],
+      zoom: Math.max(m.getZoom(), 16.5),
+      duration,
+    })
+    openStopPopupRef.current?.(stop)
+  }
+
+  /** Filters the map to a single route selected from search. */
+  const handleSelectSearchRoute = (routeCode: string) => {
+    stopFollowBus()
+    busSheetOpenRef.current = true
+    setBusSheetOpen(true)
+    setSelectedBus(null)
+    onRoutesChangeRef.current([routeCode])
+  }
 
   const focus =
     'outline-none focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]'
@@ -2498,18 +3935,58 @@ export function RouteMap({
   useEffect(() => {
     const m = map.current
     if (!m || !ready) return
-    // Dragging the map lets go of the user, as in Google Maps; zooming doesn't.
+    // Dragging the map lets go of the user and any followed bus; zooming doesn't.
     const letGo = () => {
       if (locMode.current === 'follow') {
         locMode.current = 'free'
         setLoc('free')
       }
+      if (followBusRef.current) stopFollowBus({ deferReset: true })
+    }
+    /** Eases pitch, zoom, and padding back once a drag from chase mode ends. */
+    const onDragEnd = () => {
+      if (!pendingPitchResetRef.current) return
+      pendingPitchResetRef.current = false
+      releaseFollowCamera(m, ZERO_PADDING, 350)
+    }
+    /** Tracks active rotation and switches to free mode on manual user rotate. */
+    const onRotateStart = (e: { originalEvent?: Event }) => {
+      rotatingRef.current = true
+      if (
+        e.originalEvent &&
+        followBusRef.current &&
+        followCameraRef.current !== 'free'
+      ) {
+        setFreeCamera()
+        activeCameraModeRef.current = 'free'
+        pitchAnimatingRef.current = true
+        pendingPitchResetRef.current = true
+      }
+    }
+    /** Clears active rotation tracking and eases pitch back after a manual rotate. */
+    const onRotateEnd = () => {
+      rotatingRef.current = false
+      if (!pendingPitchResetRef.current) return
+      pendingPitchResetRef.current = false
+      releaseFollowCamera(
+        m,
+        followBusRef.current
+          ? followPadding(m, 'free', busSheetOpenRef.current)
+          : ZERO_PADDING,
+        350,
+      )
     }
     m.on('dragstart', letGo)
+    m.on('dragend', onDragEnd)
+    m.on('rotatestart', onRotateStart)
+    m.on('rotateend', onRotateEnd)
     return () => {
       m.off('dragstart', letGo)
+      m.off('dragend', onDragEnd)
+      m.off('rotatestart', onRotateStart)
+      m.off('rotateend', onRotateEnd)
     }
-  }, [ready])
+  }, [ready, stopFollowBus, setFreeCamera, releaseFollowCamera])
 
   useEffect(
     () => () => {
@@ -2531,6 +4008,7 @@ export function RouteMap({
       navigator.geolocation.clearWatch(watchId.current)
     watchId.current = null
     lastFix.current = null
+    lastAccuracyRef.current = null
     userPin.current?.remove()
     userPin.current = null
     map.current
@@ -2554,6 +4032,7 @@ export function RouteMap({
       return
     }
     lastFix.current = at
+    lastAccuracyRef.current = { at, accuracy: coords.accuracy }
     if (!userPin.current) {
       const { Marker } = await import('maplibre-gl')
       const el = document.createElement('div')
@@ -2621,6 +4100,7 @@ export function RouteMap({
         setNotice('Perangkat ini tidak mendukung lokasi.')
         return
       }
+      stopFollowBus()
       setNotice(null)
       setLocMode('searching')
       watchId.current = navigator.geolocation.watchPosition(
@@ -2629,6 +4109,7 @@ export function RouteMap({
         { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 },
       )
     } else if (lastFix.current) {
+      stopFollowBus()
       setLocMode('follow')
       map.current?.easeTo({
         center: lastFix.current,
@@ -2743,7 +4224,13 @@ export function RouteMap({
         >
           <header className="max-md:hidden">
             <div className="flex items-center gap-2">
-              <h1 className="m-0 text-xl font-bold leading-tight">Tije</h1>
+              <h1 className="m-0 text-xl font-bold leading-tight">
+                Tije
+                <span className="sr-only">
+                  {' '}
+                  – Peta Live Bus Transjakarta Real-Time
+                </span>
+              </h1>
               <span
                 aria-hidden="true"
                 className="christmas-only items-center"
@@ -2751,6 +4238,12 @@ export function RouteMap({
               >
                 <FestivePineIcon className="h-5 w-5" />
               </span>
+              <Link
+                to="/lrt"
+                className="ml-auto inline-flex h-8 items-center rounded-full border border-[var(--line)] bg-[var(--field)] px-3 text-xs font-semibold text-[var(--ink)] no-underline transition-colors duration-150 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-on-soft)]"
+              >
+                LRT (Beta)
+              </Link>
             </div>
             <p className="m-0 text-sm text-[var(--ink-soft)]">
               Bus Transjakarta, langsung di peta
@@ -2818,10 +4311,12 @@ export function RouteMap({
                     {tick}
                     <span
                       className="min-w-6 rounded-md px-1.5 text-center text-xs font-bold leading-5 tabular-nums"
-                      style={{
-                        background: `#${r.route_color || '5f6368'}`,
-                        color: `#${r.route_text_color || 'ffffff'}`,
-                      }}
+                      style={resolveRouteBadgeColors(
+                        r.route_color,
+                        r.route_text_color,
+                        palette.uiTone === 'dark',
+                        '5f6368',
+                      )}
                     >
                       {r.route_code}
                     </span>
@@ -2885,6 +4380,15 @@ export function RouteMap({
           <footer
             className={`flex flex-col gap-3 border-t border-[var(--line)] pt-5 md:mt-auto ${onTab('info')}`}
           >
+            <Link
+              to="/lrt"
+              className="flex min-h-11 items-center justify-between rounded-xl border border-[var(--line)] bg-[var(--field)] px-3.5 text-sm font-semibold text-[var(--ink)] no-underline transition-colors duration-150 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-on-soft)] md:hidden"
+            >
+              <span>LRT (Beta)</span>
+              <span className="text-xs font-medium text-[var(--ink-soft)]">
+                Lacak LRT Jakarta &amp; Jabodebek
+              </span>
+            </Link>
             <p className="christmas-only-block m-0 items-center gap-2 rounded-xl bg-[var(--accent-soft)] px-3 py-2 text-xs font-semibold text-[var(--accent-on-soft)]">
               <FestivePineIcon className="h-4 w-4 shrink-0" />
               <span>Edisi Natal · Selamat Natal dan Tahun Baru</span>
@@ -2986,7 +4490,34 @@ export function RouteMap({
         />
         {christmas && <ChristmasSnow />}
         {selectedBus && (
-          <BusInfo busNo={selectedBus} onClose={() => setSelectedBus(null)} />
+          <BusInfo
+            busNo={selectedBus}
+            dark={palette.uiTone === 'dark'}
+            following={followBus}
+            onToggleFollow={toggleFollowBus}
+            cameraMode={followCamera}
+            onToggleChase={toggleChaseCamera}
+            minimized={!wide && !busSheetOpen}
+            hidden={!wide && tab !== 'map'}
+            onMinimize={!wide ? minimizeBusSheet : undefined}
+            onExpand={!wide ? expandBusSheet : undefined}
+            onClose={() => {
+              stopFollowBus({ easeOut: true })
+              busSheetOpenRef.current = true
+              setBusSheetOpen(true)
+              setSelectedBus(null)
+            }}
+          />
+        )}
+        {import.meta.env.DEV && (wide || !selectedBus) && (
+          <DevTimeSlider
+            minutes={effectiveMinutes}
+            phaseLabel={phase.label}
+            isManual={devMinutes !== null}
+            mode={mapMode}
+            onMinutesChange={handleDevMinutesChange}
+            onResetLive={handleResetDevTime}
+          />
         )}
       </div>
 
@@ -3030,32 +4561,64 @@ export function RouteMap({
         )}
       </div>
 
-      {/* Stop layer toggle, floating under the top bar like the place
-          chips in Google Maps. */}
-      <button
-        type="button"
-        aria-pressed={showStops}
-        onClick={() => onShowStopsChange(!showStops)}
-        className={`fade-in absolute left-3 top-[calc(env(safe-area-inset-top)+4.5rem)] z-10 flex h-11 cursor-pointer items-center gap-1.5 rounded-full px-4 text-sm font-semibold shadow-[var(--shadow)] transition-colors duration-150 md:left-auto md:right-6 md:top-[5.25rem] md:h-10 ${showStops ? 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]' : 'bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--field)]'} ${focus}`}
-      >
-        <svg
-          aria-hidden="true"
-          viewBox="0 0 24 24"
-          className="h-4 w-4"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={2.5}
-          strokeLinecap="round"
-          strokeLinejoin="round"
+      {/* Search, stop layer toggle, and map time mode selector under the top bar. */}
+      <div className="fade-in absolute left-3 top-[calc(env(safe-area-inset-top)+4.5rem)] z-10 flex max-w-[calc(100%-4.75rem)] flex-wrap items-center gap-2 md:left-auto md:right-6 md:top-[5.25rem] md:max-w-none md:flex-nowrap">
+        <div className="order-last md:order-first">
+          <MapModeControl
+            mode={mapMode}
+            phaseLabel={phase.label}
+            isDark={palette.uiTone === 'dark'}
+            onModeChange={handleMapModeChange}
+          />
+        </div>
+        <button
+          type="button"
+          data-keep-bus-info=""
+          aria-label="Cari halte atau rute"
+          onClick={() => setSearchOpen(true)}
+          className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--surface)] px-4 text-sm font-semibold text-[var(--ink)] shadow-[var(--shadow)] transition-colors duration-150 hover:bg-[var(--field)] md:h-10 ${focus}`}
         >
-          {showStops ? (
-            <path d="m5 12 5 5 9-10" />
-          ) : (
-            <path d="M12 21v-8m0 0a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9Z" />
-          )}
-        </svg>
-        Halte
-      </button>
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 24 24"
+            className="h-4 w-4"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={2.5}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+          Cari
+        </button>
+        <button
+          type="button"
+          data-keep-bus-info=""
+          aria-pressed={showStops}
+          onClick={() => onShowStopsChange(!showStops)}
+          className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-4 text-sm font-semibold shadow-[var(--shadow)] transition-colors duration-150 md:h-10 ${showStops ? 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]' : 'bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--field)]'} ${focus}`}
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 24 24"
+            className="h-4 w-4"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={2.5}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            {showStops ? (
+              <path d="m5 12 5 5 9-10" />
+            ) : (
+              <path d="M12 21v-8m0 0a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9Z" />
+            )}
+          </svg>
+          Halte
+        </button>
+      </div>
 
       {/* Desktop zoom, Google Maps style: one rounded column of + and −.
           Phones pinch instead. */}
@@ -3069,6 +4632,7 @@ export function RouteMap({
           <button
             key={label}
             type="button"
+            data-keep-bus-info=""
             aria-label={label}
             onClick={() =>
               step > 0 ? map.current?.zoomIn() : map.current?.zoomOut()
@@ -3188,13 +4752,35 @@ export function RouteMap({
       />
 
       {/* Compass button resets map bearing to North. */}
-      <CompassControl mapRef={map} ready={ready} />
+      <CompassControl
+        mapRef={map}
+        ready={ready}
+        onResetNorth={handleCompassResetNorth}
+      />
 
-      {/* Snackbar: centred above the locate button on phones, left of the
-          bottom-right buttons from md up so it never covers them. */}
+      {/* Quick search dialog for routes and stops. */}
+      <MapSearch
+        key={stopsVersion}
+        open={searchOpen}
+        dark={palette.uiTone === 'dark'}
+        onClose={() => setSearchOpen(false)}
+        routes={routeList}
+        perRoute={perRoute}
+        stops={stopsRef.current}
+        stopsLoading={stopsLoading}
+        onSelectRoute={handleSelectSearchRoute}
+        onSelectStop={handleSelectSearchStop}
+      />
+
+      {/* Snackbar: centred above the locate button or compact bus bar on
+          phones, left of the bottom-right buttons from md up. */}
       <p
         role="status"
-        className="pointer-events-none absolute inset-x-3 bottom-[calc(4rem+env(safe-area-inset-bottom)+4.5rem)] z-20 m-0 flex justify-center md:bottom-6 md:left-auto md:right-[9.25rem] md:max-w-sm md:justify-end"
+        className={`pointer-events-none absolute inset-x-3 z-20 m-0 flex justify-center md:bottom-6 md:left-auto md:right-[9.25rem] md:max-w-sm md:justify-end ${
+          !wide && selectedBus && !busSheetOpen && tab === 'map'
+            ? 'bottom-[calc(4rem+env(safe-area-inset-bottom)+8.5rem)]'
+            : 'bottom-[calc(4rem+env(safe-area-inset-bottom)+4.5rem)]'
+        }`}
       >
         {notice && (
           <span className="fade-in rounded-lg bg-[#303134] px-4 py-3 text-sm font-medium text-white shadow-[var(--shadow)]">

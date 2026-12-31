@@ -1,4 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
 @import 'tailwindcss';
 @plugin "@tailwindcss/typography";
 
@@ -6,7 +5,7 @@
   --font-sans: 'Plus Jakarta Sans', ui-sans-serif, system-ui, sans-serif;
 }
 
-/* Light only: the positron basemap has no dark style. */
+/* Light palette is the default; dark overrides live under [data-theme='dark']. */
 :root {
   color-scheme: light;
   --ground: #f1f3f4;
@@ -23,6 +22,21 @@
   --shadow: 0 1px 3px rgb(60 64 67 / 0.3), 0 4px 8px 3px rgb(60 64 67 / 0.15);
 }
 
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --ground: #0f141b;
+  --surface: #18202b;
+  --field: #232d3b;
+  --line: #2f3b4c;
+  --ink: #f1f5f9;
+  --ink-soft: #9aa7b8;
+  --accent: #60a5fa;
+  --accent-ink: #071426;
+  --accent-soft: #1d3557;
+  --accent-on-soft: #dbeafe;
+  --shadow: 0 2px 6px rgb(0 0 0 / 0.45), 0 6px 16px rgb(0 0 0 / 0.35);
+}
+
 :root[data-season='christmas'] {
   --ground: #f6f3ee;
   --surface: #fffdfa;
@@ -37,6 +51,23 @@
   --festive-red: #b91c1c;
   --festive-gold: #b7791f;
   --shadow: 0 1px 3px rgb(42 35 28 / 0.22), 0 4px 10px 3px rgb(42 35 28 / 0.11);
+}
+
+/* Placed after [data-season='christmas'] so dark mode stays dark during December and January. */
+:root[data-theme='dark'][data-season='christmas'] {
+  --ground: #111815;
+  --surface: #17201c;
+  --field: #212e28;
+  --line: #2e3f37;
+  --ink: #edf3ef;
+  --ink-soft: #9ab0a2;
+  --accent: #4ade80;
+  --accent-ink: #052e16;
+  --accent-soft: #143524;
+  --accent-on-soft: #dcfce7;
+  --festive-red: #f87171;
+  --festive-gold: #fbbf24;
+  --shadow: 0 2px 6px rgb(0 0 0 / 0.48), 0 6px 16px rgb(0 0 0 / 0.38);
 }
 
 .christmas-only {
@@ -93,8 +124,8 @@
   }
 }
 
-/* MapLibre popups follow the theme tokens. */
-.maplibregl-popup-content {
+/* MapLibre popups follow the theme tokens. Extra specificity beats maplibre-gl.css loaded later. */
+.maplibregl-popup .maplibregl-popup-content {
   padding: 12px 14px;
   border-radius: 16px;
   background: var(--surface);
@@ -103,8 +134,17 @@
   font: 500 15px/1.4 var(--font-sans);
 }
 
-:root[data-season='christmas'] .maplibregl-popup-content {
+:root[data-season='christmas'] .maplibregl-popup .maplibregl-popup-content,
+:root[data-theme='dark'] .maplibregl-popup .maplibregl-popup-content {
   border: 1px solid var(--line);
+}
+
+:root[data-theme='dark'] .stop-route-chip,
+:root[data-theme='dark'] .stop-eta-dir-code,
+:root[data-theme='dark'] .bus-picker-code {
+  box-shadow:
+    0 0 0 1px rgb(255 255 255 / 0.16),
+    0 0 10px rgb(255 255 255 / 0.08);
 }
 
 /* The popup's content is one div; stack what's inside it. */
@@ -138,13 +178,175 @@
 }
 
 .stop-routes li {
-  min-width: 2rem;
-  padding: 2px 8px;
+  display: flex;
+}
+
+.stop-route-chip {
+  min-width: 2.25rem;
+  min-height: 28px;
+  padding: 2px 9px;
+  border: 0;
   border-radius: 6px;
+  font-family: inherit;
   font-size: 13px;
   font-weight: 700;
   line-height: 1.5;
   text-align: center;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: filter 120ms ease;
+}
+
+.stop-route-chip:hover {
+  filter: brightness(1.08);
+}
+
+.stop-route-chip:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.stop-meta {
+  margin-top: 2px;
+  color: var(--ink-soft);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+/* LRT station live ETA section inside the MapLibre popup. */
+.stop-eta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: min(14rem, 36dvh);
+  margin-top: 8px;
+  padding: 8px 2px 0 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--line);
+}
+
+.stop-eta-status {
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.stop-eta-dir {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.stop-eta-dir-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.stop-eta-dir-code {
+  flex-shrink: 0;
+  min-width: 2rem;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.45;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.stop-eta-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.stop-eta-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--field);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+button.stop-eta-item {
+  min-height: 44px;
+  cursor: pointer;
+  transition: background-color 150ms ease;
+}
+
+@media (min-width: 768px) {
+  button.stop-eta-item {
+    min-height: 34px;
+  }
+}
+
+button.stop-eta-item:hover {
+  background: var(--accent-soft);
+  color: var(--accent-on-soft);
+}
+
+button.stop-eta-item:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.stop-eta-time {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stop-eta-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.stop-eta-badge-pid {
+  background: #e6f4ea;
+  color: #137333;
+}
+
+:root[data-theme='dark'] .stop-eta-badge-pid {
+  background: rgb(22 101 52 / 0.35);
+  color: #86efac;
+}
+
+.stop-eta-badge-schedule {
+  background: var(--surface);
+  color: var(--ink-soft);
+  border: 1px solid var(--line);
+}
+
+.stop-eta-meta {
+  margin: 2px 0 0;
+  color: var(--ink-soft);
+  font-size: 11px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 
@@ -325,6 +527,52 @@
   to {
     transform: translate3d(var(--flake-drift), calc(100dvh + 24px), 0);
   }
+}
+
+/* 24-hour gradient track for the local development time slider. */
+.dev-time-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    #101722 0%,
+    #1a263a 18%,
+    #d98470 23%,
+    #f6eadb 27%,
+    #cde1f5 45%,
+    #c6dcf4 58%,
+    #f4c598 70%,
+    #d9765f 75%,
+    #1c2a40 82%,
+    #101722 100%
+  );
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+
+.dev-time-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 2.5px solid var(--accent);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.35);
+  cursor: grab;
+}
+
+.dev-time-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 2.5px solid var(--accent);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.35);
+  cursor: grab;
 }
 
 @media (prefers-reduced-motion: reduce) {
