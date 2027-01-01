@@ -44,6 +44,7 @@ import type { SkyboxLayerHandle } from './SkyboxLayer'
 import { ChristmasSnow } from './ChristmasSnow'
 import { CompassControl } from './CompassControl'
 import { FullscreenControl } from './FullscreenControl'
+import { AttributionLinks, MapAttribution } from './MapAttribution'
 import { MapSearch } from './MapSearch'
 import { DevTimeSlider, MapModeControl } from './MapTimeControls'
 import { classifyVehicle } from './vehicleMeshes'
@@ -4440,40 +4441,21 @@ export function RouteMap({
                 Status layanan
               </a>
             </p>
-            <p className="m-0 text-xs leading-relaxed text-[var(--ink-soft)] [&_a]:text-[var(--ink-soft)] [&_a:hover]:text-[var(--ink)]">
-              <a
-                target="_blank"
-                rel="noopener noreferrer"
-                href="https://maplibre.org/"
-              >
-                MapLibre
-              </a>{' '}
-              ·{' '}
-              <a
-                target="_blank"
-                rel="noopener noreferrer"
-                href="https://openfreemap.org/"
-              >
-                OpenFreeMap
-              </a>{' '}
-              ·{' '}
-              <a
-                target="_blank"
-                rel="noopener noreferrer"
-                href="https://www.openmaptiles.org/"
-              >
-                ©&nbsp;OpenMapTiles
-              </a>{' '}
-              · Data dari{' '}
-              <a
-                target="_blank"
-                rel="noopener noreferrer"
-                href="https://www.openstreetmap.org/copyright"
-              >
-                OpenStreetMap
-              </a>
+            <p className="m-0 text-xs leading-relaxed text-[var(--ink-soft)] md:hidden [&_a]:text-[var(--ink-soft)] [&_a:hover]:text-[var(--ink)]">
+              <AttributionLinks variant="transjakarta" />
             </p>
           </footer>
+        </div>
+        <div
+          style={wide ? { width: sidebarWidth } : undefined}
+          className="hidden shrink-0 border-t border-[var(--line)] bg-[var(--surface)] px-6 py-2.5 md:block"
+        >
+          <p
+            aria-label="Atribusi peta dan data"
+            className="m-0 text-[11px] leading-snug text-[var(--ink-soft)] [&_a]:text-[var(--ink-soft)] [&_a:hover]:text-[var(--ink)] [&_a:focus-visible]:text-[var(--ink)]"
+          >
+            <AttributionLinks variant="transjakarta" />
+          </p>
         </div>
       </aside>
 
@@ -4506,6 +4488,7 @@ export function RouteMap({
           onToggle={handleToggleSidebar}
         />
         {christmas && <ChristmasSnow />}
+        {sidebarHidden && <MapAttribution variant="transjakarta" />}
         {selectedBus && (
           <BusInfo
             busNo={selectedBus}

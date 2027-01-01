@@ -49,6 +49,7 @@ import type { Bus3DLayerHandle, VehicleCarPose } from './Bus3DLayer'
 import { ChristmasSnow } from './ChristmasSnow'
 import { CompassControl } from './CompassControl'
 import { FullscreenControl } from './FullscreenControl'
+import { AttributionLinks, MapAttribution } from './MapAttribution'
 import { DevTimeSlider, MapModeControl } from './MapTimeControls'
 import {
   LRT_CAR_LENGTH_M,
@@ -4621,57 +4622,21 @@ export function LrtMap({
             <p className="m-0 text-sm leading-snug text-[var(--ink-soft)]">
               Bukan aplikasi resmi PT LRT Jakarta maupun PT KAI (LRT Jabodebek).
             </p>
-            <p className="m-0 text-xs leading-relaxed text-[var(--ink-soft)] [&_a]:text-[var(--ink-soft)] [&_a:hover]:text-[var(--ink)]">
-              Data jadwal LRT oleh{' '}
-              <a
-                target="_blank"
-                rel="noopener noreferrer"
-                href="https://modahub.petakpeta.com/"
-              >
-                ModaHub by PetakPeta
-              </a>{' '}
-              (lisensi{' '}
-              <a
-                target="_blank"
-                rel="noopener noreferrer"
-                href="https://opendatacommons.org/licenses/odbl/1-0/"
-              >
-                ODbL 1.0
-              </a>
-              ) · Kalibrasi PID Kemenhub ·{' '}
-              <a
-                target="_blank"
-                rel="noopener noreferrer"
-                href="https://maplibre.org/"
-              >
-                MapLibre
-              </a>{' '}
-              ·{' '}
-              <a
-                target="_blank"
-                rel="noopener noreferrer"
-                href="https://openfreemap.org/"
-              >
-                OpenFreeMap
-              </a>{' '}
-              ·{' '}
-              <a
-                target="_blank"
-                rel="noopener noreferrer"
-                href="https://www.openmaptiles.org/"
-              >
-                ©&nbsp;OpenMapTiles
-              </a>{' '}
-              ·{' '}
-              <a
-                target="_blank"
-                rel="noopener noreferrer"
-                href="https://www.openstreetmap.org/copyright"
-              >
-                OpenStreetMap
-              </a>
+            <p className="m-0 text-xs leading-relaxed text-[var(--ink-soft)] md:hidden [&_a]:text-[var(--ink-soft)] [&_a:hover]:text-[var(--ink)]">
+              <AttributionLinks variant="lrt" />
             </p>
           </footer>
+        </div>
+        <div
+          style={wide ? { width: sidebarWidth } : undefined}
+          className="hidden shrink-0 border-t border-[var(--line)] bg-[var(--surface)] px-6 py-2.5 md:block"
+        >
+          <p
+            aria-label="Atribusi peta dan data"
+            className="m-0 text-[11px] leading-snug text-[var(--ink-soft)] [&_a]:text-[var(--ink-soft)] [&_a:hover]:text-[var(--ink)] [&_a:focus-visible]:text-[var(--ink)]"
+          >
+            <AttributionLinks variant="lrt" />
+          </p>
         </div>
       </aside>
 
@@ -4700,6 +4665,7 @@ export function LrtMap({
           onToggle={handleToggleSidebar}
         />
         {christmas && <ChristmasSnow />}
+        {sidebarHidden && <MapAttribution variant="lrt" />}
         {selectedTrain && (
           <LrtTrainInfo
             trainId={selectedTrain}

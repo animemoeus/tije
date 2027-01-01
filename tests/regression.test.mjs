@@ -561,3 +561,49 @@ test('Microsoft Clarity initializes once and stays out of route head scripts', (
     /function RootDocument[\s\S]*?useEffect\(\(\)\s*=>\s*\{[\s\S]*?\binitClarity\(\)/,
   )
 })
+
+test('map attribution sits outside sidebar scroll on desktop and adapts cleanly', () => {
+  const attrSrc = readSource('src/components/MapAttribution.tsx')
+  for (const token of [
+    'data-keep-bus-info=""',
+    'bottom-0 left-0',
+    'hidden md:block',
+    'https://maplibre.org/',
+    'https://openfreemap.org/',
+    'https://www.openmaptiles.org/',
+    'https://www.openstreetmap.org/copyright',
+    'https://modahub.petakpeta.com/',
+    'https://opendatacommons.org/licenses/odbl/1-0/',
+  ]) {
+    assert.ok(
+      attrSrc.includes(token),
+      `MapAttribution.tsx missing expected token: ${token}`,
+    )
+  }
+  assert.doesNotMatch(attrSrc, /<button\b/)
+
+  for (const [file, variant] of [
+    ['src/components/RouteMap.tsx', 'transjakarta'],
+    ['src/components/LrtMap.tsx', 'lrt'],
+  ]) {
+    const src = readSource(file)
+    assert.match(
+      src,
+      new RegExp(
+        `\\{sidebarHidden && <MapAttribution variant="${variant}" />\\}`,
+      ),
+    )
+    assert.match(
+      src,
+      new RegExp(
+        `className="hidden shrink-0 border-t border-\\[var\\(--line\\)\\] bg-\\[var\\(--surface\\)\\] px-6 py-2\\.5 md:block"[\\s\\S]*?<AttributionLinks variant="${variant}" />`,
+      ),
+    )
+    assert.match(
+      src,
+      new RegExp(
+        `<p className="[^"]*md:hidden[^"]*">\\s*<AttributionLinks variant="${variant}" />\\s*</p>`,
+      ),
+    )
+  }
+})
