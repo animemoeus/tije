@@ -4587,104 +4587,104 @@ export function RouteMap({
       </div>
 
       {/* Search, stop layer toggle, and map time mode selector under the top bar. */}
-      <div className="fade-in absolute left-3 top-[calc(env(safe-area-inset-top)+4.5rem)] z-10 flex max-w-[calc(100%-1.5rem)] flex-wrap items-center gap-2 md:left-auto md:right-6 md:top-[5.25rem] md:max-w-none md:flex-nowrap">
-        <div className="order-last md:order-first">
+      <div className="fade-in pointer-events-none absolute inset-x-3 top-[calc(env(safe-area-inset-top)+4.5rem)] z-10 flex items-start justify-between gap-2 md:left-auto md:right-6 md:top-[5.25rem]">
+        <div className="pointer-events-auto flex min-w-0 flex-wrap items-center gap-2 md:hidden">
+          <button
+            type="button"
+            data-keep-bus-info=""
+            aria-label="Cari halte atau rute"
+            onClick={() => setSearchOpen(true)}
+            className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--surface)] px-4 text-sm font-semibold text-[var(--ink)] shadow-[var(--shadow)] transition-colors duration-150 hover:bg-[var(--field)] ${focus}`}
+          >
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              className="h-4 w-4"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2.5}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+            Cari
+          </button>
+          {pickedRouteItems.length > 0 && (
+            <button
+              type="button"
+              data-keep-bus-info=""
+              aria-label={
+                pickedRouteItems.length === 1
+                  ? `Hapus filter rute ${pickedRouteItems[0].route_code}`
+                  : 'Hapus semua filter rute'
+              }
+              onClick={handleClearSearchRoutes}
+              className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--accent-soft)] pl-2 pr-3 text-xs font-bold text-[var(--accent-on-soft)] shadow-[var(--shadow)] transition-[filter] duration-150 hover:brightness-95 ${focus}`}
+            >
+              {pickedRouteItems.length === 1 ? (
+                <span
+                  className="min-w-6 rounded-full px-1.5 text-center text-xs font-bold leading-6 tabular-nums"
+                  style={resolveRouteBadgeColors(
+                    pickedRouteItems[0].route_color,
+                    pickedRouteItems[0].route_text_color,
+                    palette.uiTone === 'dark',
+                    '5f6368',
+                  )}
+                >
+                  {pickedRouteItems[0].route_code}
+                </span>
+              ) : (
+                <span className="whitespace-nowrap pl-1 text-sm tabular-nums">
+                  {pickedRouteItems.length} rute
+                </span>
+              )}
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 24 24"
+                className="h-4 w-4 shrink-0"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2.5}
+                strokeLinecap="round"
+              >
+                <path d="M6 6l12 12M18 6 6 18" />
+              </svg>
+            </button>
+          )}
+        </div>
+        <div className="pointer-events-auto ml-auto flex shrink-0 items-center gap-2">
           <MapModeControl
             mode={mapMode}
             phaseLabel={phase.label}
             isDark={palette.uiTone === 'dark'}
             onModeChange={handleMapModeChange}
+            align="right"
           />
-        </div>
-        <button
-          type="button"
-          data-keep-bus-info=""
-          aria-label="Cari halte atau rute"
-          onClick={() => setSearchOpen(true)}
-          className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--surface)] px-4 text-sm font-semibold text-[var(--ink)] shadow-[var(--shadow)] transition-colors duration-150 hover:bg-[var(--field)] md:hidden ${focus}`}
-        >
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 24 24"
-            className="h-4 w-4"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={2.5}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            <circle cx="11" cy="11" r="7" />
-            <path d="m20 20-3.5-3.5" />
-          </svg>
-          Cari
-        </button>
-        {pickedRouteItems.length > 0 && (
           <button
             type="button"
             data-keep-bus-info=""
-            aria-label={
-              pickedRouteItems.length === 1
-                ? `Hapus filter rute ${pickedRouteItems[0].route_code}`
-                : 'Hapus semua filter rute'
-            }
-            onClick={handleClearSearchRoutes}
-            className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--accent-soft)] pl-2 pr-3 text-xs font-bold text-[var(--accent-on-soft)] shadow-[var(--shadow)] transition-[filter] duration-150 hover:brightness-95 md:hidden ${focus}`}
+            aria-pressed={showStops}
+            aria-label={showStops ? 'Sembunyikan halte' : 'Tampilkan halte'}
+            title={showStops ? 'Sembunyikan halte' : 'Tampilkan halte'}
+            onClick={() => onShowStopsChange(!showStops)}
+            className={`flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full shadow-[var(--shadow)] transition-colors duration-150 md:h-10 md:w-10 ${showStops ? 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]' : 'bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--field)]'} ${focus}`}
           >
-            {pickedRouteItems.length === 1 ? (
-              <span
-                className="min-w-6 rounded-full px-1.5 text-center text-xs font-bold leading-6 tabular-nums"
-                style={resolveRouteBadgeColors(
-                  pickedRouteItems[0].route_color,
-                  pickedRouteItems[0].route_text_color,
-                  palette.uiTone === 'dark',
-                  '5f6368',
-                )}
-              >
-                {pickedRouteItems[0].route_code}
-              </span>
-            ) : (
-              <span className="whitespace-nowrap pl-1 text-sm tabular-nums">
-                {pickedRouteItems.length} rute
-              </span>
-            )}
             <svg
               aria-hidden="true"
               viewBox="0 0 24 24"
-              className="h-4 w-4 shrink-0"
+              className="h-[18px] w-[18px]"
               fill="none"
               stroke="currentColor"
-              strokeWidth={2.5}
+              strokeWidth={2}
               strokeLinecap="round"
+              strokeLinejoin="round"
             >
-              <path d="M6 6l12 12M18 6 6 18" />
+              <path d="M12 21v-8m0 0a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9Z" />
             </svg>
           </button>
-        )}
-        <button
-          type="button"
-          data-keep-bus-info=""
-          aria-pressed={showStops}
-          onClick={() => onShowStopsChange(!showStops)}
-          className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-4 text-sm font-semibold shadow-[var(--shadow)] transition-colors duration-150 md:h-10 ${showStops ? 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]' : 'bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--field)]'} ${focus}`}
-        >
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 24 24"
-            className="h-4 w-4"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={2.5}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            {showStops ? (
-              <path d="m5 12 5 5 9-10" />
-            ) : (
-              <path d="M12 21v-8m0 0a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9Z" />
-            )}
-          </svg>
-          Halte
-        </button>
+        </div>
       </div>
 
       {/* Desktop zoom, Google Maps style: one rounded column of + and −.

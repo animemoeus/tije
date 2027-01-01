@@ -666,13 +666,13 @@ test('mobile compass sits bottom-right above locate button', () => {
     'CompassControl.tsx should keep desktop positioning',
   )
 
-  for (const file of [
-    'src/components/RouteMap.tsx',
-    'src/components/LrtMap.tsx',
+  for (const [file, expectedToken] of [
+    ['src/components/RouteMap.tsx', 'inset-x-3'],
+    ['src/components/LrtMap.tsx', 'max-w-[calc(100%-1.5rem)]'],
   ]) {
     const src = readSource(file)
     assert.ok(
-      src.includes('max-w-[calc(100%-1.5rem)]'),
+      src.includes(expectedToken),
       `${file} should expand mobile top chip row after moving compass down`,
     )
     assert.ok(
@@ -680,4 +680,30 @@ test('mobile compass sits bottom-right above locate button', () => {
       `${file} still reserves top-right space for the mobile compass`,
     )
   }
+})
+
+test('TransJakarta Halte toggle button is icon-only with accessible labels', () => {
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  const match = routeMapSrc.match(
+    /<button[^>]*aria-pressed=\{showStops\}[\s\S]*?<\/button>/,
+  )
+  assert.ok(match, 'missing showStops toggle button in RouteMap.tsx')
+  const btn = match[0]
+  assert.ok(
+    btn.includes(
+      "aria-label={showStops ? 'Sembunyikan halte' : 'Tampilkan halte'}",
+    ),
+    'Halte toggle button must expose an accessible aria-label',
+  )
+  assert.ok(btn.includes('h-11 w-11'), 'missing mobile circular size h-11 w-11')
+  assert.ok(
+    btn.includes('md:h-10 md:w-10'),
+    'missing desktop circular size md:h-10 md:w-10',
+  )
+  assert.doesNotMatch(
+    btn,
+    />\s*Halte\s*</,
+    'Halte toggle button should not display visible text label',
+  )
+  assert.match(routeMapSrc, /justify-between[\s\S]*?align="right"/)
 })
