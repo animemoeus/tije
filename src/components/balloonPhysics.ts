@@ -8,6 +8,7 @@ export const VEHICLE_ROOF_Z: Record<VehicleKind, number> = {
   mikrotrans: 2.18,
   lrt: 3.4,
   lrt_jabodebek: 3.45,
+  mrt: 3.65,
 }
 
 /** Rest length of the tether string from roof anchor to balloon knot in metres. */

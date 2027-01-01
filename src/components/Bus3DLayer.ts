@@ -37,6 +37,8 @@ export type VehicleCarPose = {
   lat: number
   bearing: number
   role: 'front' | 'mid' | 'rear'
+  /** Viaduct elevation factor in [0, 1]; defaults to 1 on rail and 0 on buses. */
+  elevationFactor?: number
 }
 
 /** Data source supplying live vehicle poses to the 3D custom layer. */
@@ -54,6 +56,7 @@ export type Bus3DSource = {
       pingProgress: number,
       cars?: Array<VehicleCarPose>,
       trail?: Array<{ lng: number; lat: number }>,
+      elevationFactor?: number,
     ) => void,
     visualScale: number,
   ) => void
@@ -126,6 +129,7 @@ const VEHICLE_KINDS: Array<VehicleKind> = [
   'mikrotrans',
   'lrt',
   'lrt_jabodebek',
+  'mrt',
 ]
 const LRT_CAR_KINDS: Array<LrtCarKind> = [
   'lrt_car_front',
@@ -755,6 +759,7 @@ type SelectedVehicle = {
   oz: number
   roofZ: number
   baseZMerc: number
+  elevationM: number
   pingProgress: number
   articulated: boolean
 }
@@ -2126,6 +2131,7 @@ export function createBus3DLayer(
     oz: 0,
     roofZ: 3.25,
     baseZMerc: 0,
+    elevationM: 0,
     pingProgress: 0,
     articulated: false,
   }
@@ -2403,6 +2409,7 @@ export function createBus3DLayer(
       }
 
       const lrtElevationM = lrtElevationForZoom(zoom)
+      const elevationState = { anyRailElevated: false }
       const { meshes, carMeshes, shadowInstances } = resources
       source.forEachVehicle(
         (
@@ -2417,6 +2424,7 @@ export function createBus3DLayer(
           pingProgress,
           cars,
           trail,
+          elevationFactor,
         ) => {
           if (lng < minLng || lng > maxLng || lat < minLat || lat > maxLat) {
             return
@@ -2426,9 +2434,15 @@ export function createBus3DLayer(
           const mercY = mercatorYFromLat(lat)
           const oneMeter = meterInMercator(lat)
           const scale = oneMeter * visualScale
-          const isLrt = kind === 'lrt' || kind === 'lrt_jabodebek'
+          const isRail =
+            kind === 'lrt' || kind === 'lrt_jabodebek' || kind === 'mrt'
+          const factor = Math.max(
+            0,
+            Math.min(1, elevationFactor ?? (isRail ? 1 : 0)),
+          )
+          const effectiveElevationM = isRail ? lrtElevationM * factor : 0
           // Real-world viaduct elevation is never multiplied by visualScale so wheels stay on the deck.
-          const baseZMerc = isLrt ? lrtElevationM * oneMeter : 0
+          const baseZMerc = effectiveElevationM * oneMeter
           const bearingRad = bearing * DEG_TO_RAD
           const baseRgb = parseHexColor(color, colorCache)
           let r = baseRgb[0]
@@ -2451,13 +2465,22 @@ export function createBus3DLayer(
           )
           const hasCars = cars !== undefined && cars.length > 0
           const isSelectedVehicle = hasSelection && busId === selectedId
+          if (effectiveElevationM > 0.01) elevationState.anyRailElevated = true
           if (trail && trail.length >= 2) {
+            const rearFactor =
+              hasCars && cars[cars.length - 1].elevationFactor !== undefined
+                ? Math.max(
+                    0,
+                    Math.min(1, cars[cars.length - 1].elevationFactor!),
+                  )
+                : factor
+            const trailElevationM = isRail ? lrtElevationM * rearFactor : 0
             appendTrailRibbon(
               resources!,
               trail,
               originX,
               originY,
-              isLrt ? lrtElevationM : 0,
+              trailElevationM,
               visualScale,
               r,
               g,
@@ -2486,6 +2509,7 @@ export function createBus3DLayer(
             selectedScratch.oz = pose.oz
             selectedScratch.roofZ = pose.roofZ
             selectedScratch.baseZMerc = baseZMerc
+            selectedScratch.elevationM = effectiveElevationM
             selectedScratch.pingProgress = pingProgress
             selectedScratch.articulated = hasCars
             if (hasCars) {
@@ -2493,7 +2517,13 @@ export function createBus3DLayer(
                 const carKind = roleToCarKind(car.role)
                 const carMeter = meterInMercator(car.lat)
                 const carScale = carMeter * visualScale
-                const carBaseZMerc = isLrt ? lrtElevationM * carMeter : 0
+                const carFactor = Math.max(
+                  0,
+                  Math.min(1, car.elevationFactor ?? factor),
+                )
+                const carElevM = isRail ? lrtElevationM * carFactor : 0
+                if (carElevM > 0.01) elevationState.anyRailElevated = true
+                const carBaseZMerc = carElevM * carMeter
                 let slot =
                   selectedCarCount < selectedCars.length
                     ? selectedCars[selectedCarCount]
@@ -2532,7 +2562,13 @@ export function createBus3DLayer(
               const carMesh = carMeshes[carKind]
               const carMeter = meterInMercator(car.lat)
               const carScale = carMeter * visualScale
-              const carBaseZMerc = isLrt ? lrtElevationM * carMeter : 0
+              const carFactor = Math.max(
+                0,
+                Math.min(1, car.elevationFactor ?? factor),
+              )
+              const carElevM = isRail ? lrtElevationM * carFactor : 0
+              if (carElevM > 0.01) elevationState.anyRailElevated = true
+              const carBaseZMerc = carElevM * carMeter
               const carOffsetX = mercatorXFromLng(car.lng) - originX
               const carOffsetY = mercatorYFromLat(car.lat) - originY
               const carBearingRad = car.bearing * DEG_TO_RAD
@@ -2955,7 +2991,9 @@ export function createBus3DLayer(
       ) => {
         if (depthBiasLoc) gl.uniform1f(depthBiasLoc, groundBiasMerc)
         for (const kind of VEHICLE_KINDS) {
-          if (kind === 'lrt' || kind === 'lrt_jabodebek') continue
+          if (kind === 'lrt' || kind === 'lrt_jabodebek' || kind === 'mrt') {
+            continue
+          }
           const mesh = meshes[kind]
           if (mesh.instances.count === 0) continue
           gl.bindVertexArray(mesh.vao)
@@ -2968,7 +3006,7 @@ export function createBus3DLayer(
           )
         }
         if (depthBiasLoc) gl.uniform1f(depthBiasLoc, lrtBiasMerc)
-        for (const kind of ['lrt', 'lrt_jabodebek'] as const) {
+        for (const kind of ['lrt', 'lrt_jabodebek', 'mrt'] as const) {
           const mesh = meshes[kind]
           if (mesh.instances.count === 0) continue
           gl.bindVertexArray(mesh.vao)
@@ -3018,10 +3056,11 @@ export function createBus3DLayer(
         if (selectedScratch.visible || hasUnselected) {
           const pitchRad = map.getPitch() * DEG_TO_RAD
           const centerOneMeter = meterInMercator(center.lat)
-          const lrtInteriorBiasMerc =
-            lrtElevationM > 0.01 ? 0.6 * centerOneMeter : 0
+          const lrtInteriorBiasMerc = elevationState.anyRailElevated
+            ? 0.6 * centerOneMeter
+            : 0
           const lrtOutlineBiasMerc = (borderPx: number) =>
-            lrtElevationM > 0.01
+            elevationState.anyRailElevated
               ? Math.min(
                   14,
                   1.5 +
@@ -3056,9 +3095,7 @@ export function createBus3DLayer(
           }
 
           if (selectedScratch.visible) {
-            const selectedIsLrt =
-              selectedScratch.kind === 'lrt' ||
-              selectedScratch.kind === 'lrt_jabodebek'
+            const selectedIsElevated = selectedScratch.elevationM > 0.01
             const drawSelectedXray =
               selectedScratch.articulated && selectedCarCount > 0
                 ? drawSelectedCars
@@ -3078,7 +3115,7 @@ export function createBus3DLayer(
             if (resources.xrayDepthBiasLoc) {
               gl.uniform1f(
                 resources.xrayDepthBiasLoc,
-                selectedIsLrt ? lrtInteriorBiasMerc : 0,
+                selectedIsElevated ? lrtInteriorBiasMerc : 0,
               )
             }
             if (resources.xrayOffsetLoc) {
@@ -3094,7 +3131,9 @@ export function createBus3DLayer(
             if (resources.xrayDepthBiasLoc) {
               gl.uniform1f(
                 resources.xrayDepthBiasLoc,
-                selectedIsLrt ? lrtOutlineBiasMerc(XRAY_SELECTED_BORDER_PX) : 0,
+                selectedIsElevated
+                  ? lrtOutlineBiasMerc(XRAY_SELECTED_BORDER_PX)
+                  : 0,
               )
             }
             if (resources.xrayAlphaScaleLoc) {

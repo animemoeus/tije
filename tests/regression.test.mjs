@@ -74,12 +74,26 @@ registerHooks({
   },
 })
 
-const { splitServiceTypes } = await import('../src/api.ts')
 const {
+  DEFAULT_TJ_TYPES,
+  DEFAULT_TYPES,
+  LRT_OPERATORS,
+  MRT_OPERATORS,
+  splitServiceTypes,
+} = await import('../src/api.ts')
+const {
+  applyLrtLayerPalette,
+  buildTrackMetricMap,
+  buildTrailsGeoJSON,
   buildViaductGeoJSON,
+  lrtRoutesToGeoJSON,
   lrtStopsToGeoJSON,
+  renderStationEta,
+  resolveTrainTrack,
   sampleArticulatedCars,
   sampleRearTrail,
+  stationCard,
+  trackElevationFactor,
   trainFeature,
 } = await import('../src/components/lrtLayer.ts')
 
@@ -116,7 +130,7 @@ test('dark, light, and neon glow palette contracts', () => {
   assert.equal(day.uiTone, 'light')
   assert.equal(day.bus3d.neonGlow, 0)
 
-  for (const hex of ['006838', '21409A', 'F26324']) {
+  for (const hex of ['006838', '21409A', 'F26324', 'CA2047']) {
     const badge = resolveRouteBadgeColors(hex, 'FFFFFF', true)
     assert.ok(badge.background.startsWith('#'))
     assert.ok(badge.color.startsWith('#'))
@@ -172,9 +186,16 @@ test('dark, light, and neon glow palette contracts', () => {
   )
 })
 
-test('3D vehicle meshes, classification, and balloon anchors cover lrt', () => {
+test('3D vehicle meshes, classification, and balloon anchors cover lrt and mrt', () => {
   const meshes = getVehicleMeshes()
-  for (const kind of ['brt', 'bus', 'mikrotrans', 'lrt', 'lrt_jabodebek']) {
+  for (const kind of [
+    'brt',
+    'bus',
+    'mikrotrans',
+    'lrt',
+    'lrt_jabodebek',
+    'mrt',
+  ]) {
     const mesh = meshes[kind]
     assert.ok(mesh, `missing mesh for ${kind}`)
     assert.ok(mesh.width > 0, `${kind} width must be positive`)
@@ -213,7 +234,18 @@ test('3D vehicle meshes, classification, and balloon anchors cover lrt', () => {
     meshes.lrt_jabodebek.length > meshes.lrt.length * 2,
     `expected 6-car Jabodebek (${meshes.lrt_jabodebek.length}m) > 2x 2-car LRTJ (${meshes.lrt.length}m)`,
   )
+  assert.ok(
+    Math.abs(meshes.mrt.width - 2.9) < 1e-6,
+    `expected MRT Ratangga width 2.9m, got ${meshes.mrt.width}`,
+  )
+  assert.ok(
+    meshes.mrt.length > meshes.lrt_jabodebek.length,
+    `expected 6-car MRT (${meshes.mrt.length}m) > Jabodebek (${meshes.lrt_jabodebek.length}m)`,
+  )
 
+  assert.equal(classifyVehicle('MRT', 'M1'), 'mrt')
+  assert.equal(classifyVehicle('MRT', 'OTHER'), 'mrt')
+  assert.equal(classifyVehicle('LRT', 'M1'), 'mrt')
   assert.equal(classifyVehicle('LRT', 'LRTJ'), 'lrt')
   assert.equal(classifyVehicle('LRT', '1'), 'lrt')
   assert.equal(classifyVehicle('LRT', 'BK'), 'lrt_jabodebek')
@@ -225,6 +257,7 @@ test('3D vehicle meshes, classification, and balloon anchors cover lrt', () => {
   const balloonSrc = readSource('src/components/balloonPhysics.ts')
   assert.match(balloonSrc, /VEHICLE_ROOF_Z[\s\S]*\blrt\s*:/)
   assert.match(balloonSrc, /VEHICLE_ROOF_Z[\s\S]*\blrt_jabodebek\s*:/)
+  assert.match(balloonSrc, /VEHICLE_ROOF_Z[\s\S]*\bmrt\s*:\s*3\.65\b/)
 
   assert.ok(
     LRT_CAR_PITCH_M > LRT_CAR_LENGTH_M,
@@ -266,6 +299,8 @@ test('3D vehicle meshes, classification, and balloon anchors cover lrt', () => {
 
   const layerSrc = readSource('src/components/Bus3DLayer.ts')
   assert.match(layerSrc, /VEHICLE_KINDS[\s\S]*'lrt_jabodebek'/)
+  assert.match(layerSrc, /VEHICLE_KINDS[\s\S]*'mrt'/)
+  assert.match(layerSrc, /\belevationFactor\?:\s*number\b/)
   assert.match(layerSrc, /\bLRT_VIADUCT_DECK_HEIGHT_M\b/)
   assert.match(layerSrc, /\bVehicleCarPose\b/)
   assert.match(layerSrc, /\bi_carRole\b/)
@@ -278,7 +313,10 @@ test('3D vehicle meshes, classification, and balloon anchors cover lrt', () => {
   assert.match(routeMapSrc, /'train-trails-glow'/)
   assert.match(routeMapSrc, /\bsuppressMapClickRef\b/)
   assert.match(lrtLayerSrc, /\bexport function sampleArticulatedCars\(/)
-  assert.match(routeMapSrc, /visit\([\s\S]*?,\s*cars,\s*trail,?\s*\)/)
+  assert.match(
+    routeMapSrc,
+    /visit\([\s\S]*?,\s*cars,\s*trail,\s*trainElevationFactor,?\s*\)/,
+  )
 })
 
 test('LRT is merged into RouteMap, /lrt redirects without filter, and LRT popups avoid innerHTML', () => {
@@ -299,13 +337,26 @@ test('LRT is merged into RouteMap, /lrt redirects without filter, and LRT popups
   assert.match(routeMapSrc, /\/lrt\/routes/)
   assert.match(routeMapSrc, /\/lrt\/stops/)
   assert.match(routeMapSrc, /\/lrt\/trains/)
+  assert.match(routeMapSrc, /\/mrt\/operators/)
+  assert.match(routeMapSrc, /\/mrt\/routes/)
+  assert.match(routeMapSrc, /\/mrt\/stops/)
+  assert.match(routeMapSrc, /\/mrt\/trains/)
+  assert.match(
+    routeMapSrc,
+    /\{railEnabled && \(\s*<li>\s*Posisi kereta[\s\S]*?estimasi jadwal GTFS yang dikalibrasi dengan PID\s+Kemenhub, bukan GPS langsung di kereta\./,
+  )
+  assert.match(
+    routeMapSrc,
+    /apiPrefix=\{selectedVehicle\.mode === 'mrt' \? '\/mrt' : '\/lrt'\}/,
+  )
   assert.match(routeMapSrc, /<LrtTrainInfo\b/)
   assert.doesNotMatch(routeMapSrc, /to="\/lrt"/)
 
   const lrtLayerSrc = readSource('src/components/lrtLayer.ts')
   const lrtInfoSrc = readSource('src/components/LrtTrainInfo.tsx')
   assert.doesNotMatch(lrtLayerSrc, /\binnerHTML\b/)
-  assert.match(lrtInfoSrc, /\/lrt\/trains\//)
+  assert.match(lrtInfoSrc, /apiPrefix\?:\s*'\/lrt' \| '\/mrt'/)
+  assert.match(lrtInfoSrc, /\$\{API\}\$\{apiPrefix\}\/trains\//)
   assert.match(lrtInfoSrc, /md:top-\[5\.25rem\]/)
 })
 
@@ -314,37 +365,61 @@ test('splitServiceTypes and lrtLayer pure helpers handle mixed services and viad
     all: true,
     tjTypes: [],
     lrtOperators: [],
+    mrtOperators: [],
     tjEnabled: true,
     lrtEnabled: true,
+    mrtEnabled: true,
     tjAll: true,
     lrtAll: true,
+    mrtAll: true,
   })
-  assert.deepEqual(splitServiceTypes(['BRT', 'LRT Jakarta']), {
+  assert.deepEqual(splitServiceTypes(['BRT', 'LRT Jakarta', 'MRT Jakarta']), {
     all: false,
     tjTypes: ['BRT'],
     lrtOperators: ['LRT Jakarta'],
+    mrtOperators: ['MRT Jakarta'],
     tjEnabled: true,
     lrtEnabled: true,
+    mrtEnabled: true,
     tjAll: false,
     lrtAll: false,
+    mrtAll: false,
+  })
+  assert.deepEqual(splitServiceTypes(['MRT Jakarta']), {
+    all: false,
+    tjTypes: [],
+    lrtOperators: [],
+    mrtOperators: ['MRT Jakarta'],
+    tjEnabled: false,
+    lrtEnabled: false,
+    mrtEnabled: true,
+    tjAll: false,
+    lrtAll: false,
+    mrtAll: false,
   })
   assert.deepEqual(splitServiceTypes(['LRT Jabodebek']), {
     all: false,
     tjTypes: [],
     lrtOperators: ['LRT Jabodebek'],
+    mrtOperators: [],
     tjEnabled: false,
     lrtEnabled: true,
+    mrtEnabled: false,
     tjAll: false,
     lrtAll: false,
+    mrtAll: false,
   })
   assert.deepEqual(splitServiceTypes(['BRT', 'Mikrotrans']), {
     all: false,
     tjTypes: ['BRT', 'Mikrotrans'],
     lrtOperators: [],
+    mrtOperators: [],
     tjEnabled: true,
     lrtEnabled: false,
+    mrtEnabled: false,
     tjAll: false,
     lrtAll: false,
+    mrtAll: false,
   })
 
   const sampleRoute = {
@@ -444,18 +519,20 @@ test('follow camera, drag safety, and dark-mode polish contracts', () => {
   assert.match(routeMapSrc, /DRAG_CLICK_SUPPRESS_MS = 400/)
 })
 
-test('homepage SEO metadata and sitemap reflect merged Transjakarta and LRT map', () => {
+test('homepage SEO metadata and sitemap reflect merged Transjakarta, MRT, and LRT map', () => {
   const def = buildMapSeo()
-  assert.match(def.title, /Transjakarta & LRT Live/)
+  assert.match(def.title, /Transjakarta, MRT & LRT Live/)
+  assert.match(def.description, /MRT Jakarta/)
   assert.match(def.description, /LRT Jakarta/)
   assert.match(def.description, /LRT Jabodebek/)
 
-  const filtered = buildMapSeo({ rute: '1,BK' })
-  assert.match(filtered.title, /1, BK/)
+  const filtered = buildMapSeo({ rute: '1,M1,BK' })
+  assert.match(filtered.title, /1, M1, BK/)
 
   const ld = JSON.parse(buildStructuredData())
   assert.equal(ld['@context'], 'https://schema.org')
   assert.ok(Array.isArray(ld['@graph']) && ld['@graph'].length >= 2)
+  assert.match(JSON.stringify(ld), /MRT Jakarta/)
   assert.match(JSON.stringify(ld), /LRT Jakarta/)
 
   const sitemap = readSource('public/sitemap.xml')
@@ -465,18 +542,12 @@ test('homepage SEO metadata and sitemap reflect merged Transjakarta and LRT map'
   const apiSrc = readSource('src/api.ts')
   const seoSrc = readSource('src/seo.ts')
   const defaultTjMatch = apiSrc.match(/DEFAULT_TJ_TYPES\s*=\s*(\[[^\]]+\])/)
-  const defaultOpsMatch = apiSrc.match(/LRT_OPERATORS\s*=\s*(\[[^\]]+\])/)
   assert.ok(defaultTjMatch, 'missing DEFAULT_TJ_TYPES in src/api.ts')
-  assert.ok(defaultOpsMatch, 'missing LRT_OPERATORS in src/api.ts')
-  const expectedTypes = [
-    ...(defaultTjMatch[1].match(/'([^']+)'/g)?.map((s) => s.slice(1, -1)) ??
-      []),
-    ...(defaultOpsMatch[1].match(/'([^']+)'/g)?.map((s) => s.slice(1, -1)) ??
-      []),
-  ].join(',')
+  const expectedTypes = (
+    defaultTjMatch[1].match(/'([^']+)'/g)?.map((s) => s.slice(1, -1)) ?? []
+  ).join(',')
   assert.ok(
-    seoSrc.includes(`DEFAULT_TYPE_PARAM =\n  '${expectedTypes}'`) ||
-      seoSrc.includes(`DEFAULT_TYPE_PARAM = '${expectedTypes}'`),
+    seoSrc.includes(`DEFAULT_TYPE_PARAM = '${expectedTypes}'`),
     `src/seo.ts DEFAULT_TYPE_PARAM out of sync with src/api.ts (${expectedTypes})`,
   )
 })
@@ -754,7 +825,15 @@ test('TransJakarta search sits top-left inline on desktop without colliding with
     /aria-label="Cari halte, stasiun, atau rute"[\s\S]*?className=\{`[^`]*md:hidden[^`]*`\}/,
   )
   assert.match(searchSrc, /Stasiun LRT/)
-  assert.match(searchSrc, /route\.mode === 'lrt' \? 'kereta' : 'bus'/)
+  assert.match(searchSrc, /Stasiun MRT/)
+  assert.match(
+    searchSrc,
+    /route\.mode === 'lrt' \|\| route\.mode === 'mrt'\s*\?\s*'kereta'\s*:\s*'bus'/,
+  )
+  assert.match(searchSrc, /resolveRouteBadgeColors\('CA2047', 'FFFFFF', dark\)/)
+
+  const attrSrc = readSource('src/components/MapAttribution.tsx')
+  assert.match(attrSrc, /Data jadwal MRT &amp; LRT oleh/)
 
   const busInfoSrc = readSource('src/components/BusInfo.tsx')
   assert.match(busInfoSrc, /md:top-\[5\.25rem\]/)
@@ -939,4 +1018,638 @@ test('map popups snap percentage transforms to crisp pixel coordinates', () => {
   assert.match(routeMapSrc, /\battachCrispPopup\(/)
   assert.match(lrtLayerSrc, /chip\.className = 'stop-route-chip'/)
   assert.doesNotMatch(lrtLayerSrc, /\binnerHTML\b/)
+})
+
+/** Creates a minimal fake DOM element tree for testing popup builders in Node. */
+function createFakeElement(tagName) {
+  const attrs = new Map()
+  const listeners = new Map()
+  return {
+    tagName: tagName.toUpperCase(),
+    className: '',
+    textContent: '',
+    title: '',
+    type: '',
+    style: {},
+    children: [],
+    setAttribute(name, value) {
+      attrs.set(name, String(value))
+    },
+    getAttribute(name) {
+      return attrs.get(name) ?? null
+    },
+    addEventListener(type, fn) {
+      const list = listeners.get(type) ?? []
+      list.push(fn)
+      listeners.set(type, list)
+    },
+    click(event = { stopPropagation() {} }) {
+      for (const fn of listeners.get('click') ?? []) fn(event)
+    },
+    append(...nodes) {
+      this.children.push(...nodes)
+    },
+    replaceChildren(...nodes) {
+      this.children = [...nodes]
+    },
+  }
+}
+
+/** Collects every textContent value in a fake DOM tree. */
+function collectTexts(node) {
+  const out = []
+  if (node.textContent) out.push(node.textContent)
+  for (const child of node.children ?? []) out.push(...collectTexts(child))
+  return out
+}
+
+/** Flattens a fake DOM tree into an array of nodes. */
+function collectNodes(node) {
+  const out = [node]
+  for (const child of node.children ?? []) out.push(...collectNodes(child))
+  return out
+}
+
+test('DEFAULT_TYPES, lrtRoutesToGeoJSON, track metrics, and train trails match current contract', () => {
+  assert.deepEqual(DEFAULT_TYPES, [...DEFAULT_TJ_TYPES])
+  for (const op of [...LRT_OPERATORS, ...MRT_OPERATORS]) {
+    assert.equal(
+      DEFAULT_TYPES.includes(op),
+      false,
+      `expected ${op} to be unchecked (absent from DEFAULT_TYPES) by default`,
+    )
+  }
+  assert.deepEqual(splitServiceTypes(DEFAULT_TYPES), {
+    all: false,
+    tjTypes: [...DEFAULT_TJ_TYPES],
+    lrtOperators: [],
+    mrtOperators: [],
+    tjEnabled: true,
+    lrtEnabled: false,
+    mrtEnabled: false,
+    tjAll: false,
+    lrtAll: false,
+    mrtAll: false,
+  })
+
+  const sampleRoutes = [
+    {
+      route_code: 'BK',
+      route_name: 'Lini Bekasi',
+      operator: 'LRT Jabodebek',
+      route_color: '006838',
+      route_text_color: 'FFFFFF',
+      directions: [
+        {
+          direction: 0,
+          trip_id: 'bk-t1',
+          headsign: 'Jati Mulya',
+          path: [
+            [-6.24588, 106.8873],
+            [-6.24688, 106.8903],
+            [-6.24788, 106.8933],
+          ],
+        },
+        {
+          direction: 1,
+          trip_id: 'bk-short',
+          headsign: 'Dukuh Atas',
+          path: [[-6.24588, 106.8873]],
+        },
+      ],
+    },
+    {
+      route_code: 'LRTJ',
+      route_name: 'LRT Jakarta',
+      operator: 'LRT Jakarta',
+      route_color: '#F26324',
+      route_text_color: '#FFFFFF',
+      directions: [
+        {
+          direction: 0,
+          trip_id: 'lj-t1',
+          headsign: 'Manggarai',
+          path: [
+            [-6.15496, 106.91382],
+            [-6.19213, 106.8912],
+          ],
+        },
+      ],
+    },
+  ]
+
+  const routesFc = lrtRoutesToGeoJSON(sampleRoutes)
+  assert.equal(routesFc.features.length, 3)
+  assert.equal(routesFc.features[0].geometry.type, 'LineString')
+  assert.deepEqual(
+    routesFc.features[0].geometry.coordinates[0],
+    [106.8873, -6.24588],
+  )
+  assert.equal(routesFc.features[0].properties?.color, '#006838')
+  assert.equal(routesFc.features[0].properties?.mode, 'lrt')
+  assert.equal(routesFc.features[2].properties?.color, '#F26324')
+
+  const metrics = buildTrackMetricMap(sampleRoutes)
+  assert.ok(metrics.has('BK|bk-t1'))
+  assert.ok(metrics.has('BK|h:Jati Mulya'))
+  assert.ok(metrics.has('BK|#0'))
+  assert.equal(metrics.has('BK|bk-short'), false)
+
+  const movingTrain = {
+    train_id: 'BK-1',
+    operator: 'LRT Jabodebek',
+    route_code: 'BK',
+    trip_id: 'bk-t1',
+    trip_headsign: 'Jati Mulya',
+    route_color: '006838',
+    route_text_color: 'FFFFFF',
+    latitude: -6.24688,
+    longitude: 106.8903,
+    bearing: 90,
+    next_stop_name: 'Halim',
+    vehicle_status: 'in_transit',
+    estimated_time_next_stops: 60,
+    position_source: 'schedule+pid',
+  }
+  const stoppedTrain = {
+    ...movingTrain,
+    train_id: 'BK-2',
+    vehicle_status: 'stopped_at',
+  }
+  assert.equal(resolveTrainTrack(movingTrain, metrics), metrics.get('BK|bk-t1'))
+  assert.equal(
+    resolveTrainTrack({ ...movingTrain, trip_id: 'unknown' }, metrics),
+    metrics.get('BK|h:Jati Mulya'),
+  )
+  assert.equal(
+    resolveTrainTrack(
+      { ...movingTrain, trip_id: null, trip_headsign: 'Other' },
+      metrics,
+    ),
+    metrics.get('BK|#0'),
+  )
+  assert.equal(
+    resolveTrainTrack({ ...movingTrain, route_code: 'NOPE' }, metrics),
+    null,
+  )
+
+  const trails = buildTrailsGeoJSON(
+    [
+      { feature: trainFeature(movingTrain), train: movingTrain },
+      { feature: trainFeature(stoppedTrain), train: stoppedTrain },
+    ],
+    metrics,
+  )
+  assert.equal(trails.features.length, 5)
+  assert.ok(trails.features.every((f) => f.properties?.no === 'BK-1'))
+  assert.equal(trails.features[0].properties?.t, 0)
+  assert.equal(trails.features[4].properties?.t, 1)
+})
+
+test('MRT elevation profile, viaduct clipping, trainFeature, and stationCard cover both directions', () => {
+  // Straight north-south corridor ~3.3 km: Lebak Bulus (0m) -> ASEAN (~1113m) -> Senayan (~2226m) -> Bundaran HI (~3340m).
+  const outboundPath = [
+    [-6.289, 106.798],
+    [-6.279, 106.798],
+    [-6.269, 106.798],
+    [-6.259, 106.798],
+  ]
+  const outboundStops = [
+    {
+      stop_id: 'LBB',
+      name: 'Lebak Bulus',
+      lat: -6.289,
+      lon: 106.798,
+      type: 'mrt_station',
+      elevation: 'elevated',
+    },
+    {
+      stop_id: 'ASN',
+      name: 'ASEAN',
+      lat: -6.279,
+      lon: 106.798,
+      type: 'mrt_station',
+      elevation: 'elevated',
+    },
+    {
+      stop_id: 'SNY',
+      name: 'Senayan',
+      lat: -6.269,
+      lon: 106.798,
+      type: 'mrt_station',
+      elevation: 'underground',
+    },
+    {
+      stop_id: 'BHI',
+      name: 'Bundaran HI',
+      lat: -6.259,
+      lon: 106.798,
+      type: 'mrt_station',
+      elevation: 'underground',
+    },
+  ]
+  const inboundPath = [...outboundPath].reverse()
+  const inboundStops = [...outboundStops].reverse()
+
+  const mrtRoute = {
+    route_code: 'M1',
+    route_name: 'MRT Jakarta North-South Line',
+    operator: 'MRT Jakarta',
+    route_color: 'CA2047',
+    route_text_color: 'FFFFFF',
+    directions: [
+      {
+        direction: 0,
+        trip_id: 'm1-out',
+        headsign: 'Bundaran HI',
+        path: outboundPath,
+        stops: outboundStops,
+      },
+      {
+        direction: 1,
+        trip_id: 'm1-in',
+        headsign: 'Lebak Bulus',
+        path: inboundPath,
+        stops: inboundStops,
+      },
+    ],
+  }
+
+  const metrics = buildTrackMetricMap([mrtRoute])
+  const outTrack = metrics.get('M1|m1-out')
+  const inTrack = metrics.get('M1|m1-in')
+  assert.ok(outTrack && inTrack)
+
+  // Outbound: elevated (1) through ASEAN, ramps linearly down over ~300m, underground (0) by Senayan.
+  const outTotal = outTrack.cumM[outTrack.cumM.length - 1]
+  const outAsean = outTrack.cumM[1]
+  const outSenayan = outTrack.cumM[2]
+  assert.equal(trackElevationFactor(outTrack, 0), 1)
+  assert.equal(trackElevationFactor(outTrack, outAsean), 1)
+  const outMidRamp =
+    (outTrack.elevationProfile.rampStartM +
+      outTrack.elevationProfile.rampEndM) /
+    2
+  assert.ok(Math.abs(trackElevationFactor(outTrack, outMidRamp) - 0.5) < 1e-6)
+  assert.equal(trackElevationFactor(outTrack, outSenayan), 0)
+  assert.equal(trackElevationFactor(outTrack, outTotal), 0)
+
+  // Inbound: underground (0) through Senayan, ramps linearly up approaching ASEAN, elevated (1) at ASEAN..Lebak Bulus.
+  const inTotal = inTrack.cumM[inTrack.cumM.length - 1]
+  const inSenayan = inTrack.cumM[1]
+  const inAsean = inTrack.cumM[2]
+  assert.equal(trackElevationFactor(inTrack, 0), 0)
+  assert.equal(trackElevationFactor(inTrack, inSenayan), 0)
+  const inMidRamp =
+    (inTrack.elevationProfile.rampStartM + inTrack.elevationProfile.rampEndM) /
+    2
+  assert.ok(Math.abs(trackElevationFactor(inTrack, inMidRamp) - 0.5) < 1e-6)
+  assert.equal(trackElevationFactor(inTrack, inAsean), 1)
+  assert.equal(trackElevationFactor(inTrack, inTotal), 1)
+
+  // Elevated-only routes (LRT) always return elevation factor 1.
+  assert.equal(trackElevationFactor(null, 500), 1)
+
+  // sampleArticulatedCars populates per-car elevationFactor along mixed corridors.
+  const carsElevated = sampleArticulatedCars(
+    [106.798, -6.289],
+    0,
+    outTrack,
+    6,
+    1,
+  )
+  assert.equal(carsElevated.length, 6)
+  assert.ok(carsElevated.every((c) => c.elevationFactor === 1))
+  const carsUnderground = sampleArticulatedCars(
+    [106.798, -6.264],
+    0,
+    outTrack,
+    6,
+    1,
+  )
+  assert.ok(carsUnderground.every((c) => c.elevationFactor === 0))
+
+  // buildViaductGeoJSON clips MRT viaduct strictly to the elevated portion (no deck/piers north of portal).
+  const viaduct = buildViaductGeoJSON([mrtRoute])
+  assert.equal(viaduct.deck.features.length, 1)
+  const deckRing = viaduct.deck.features[0].geometry.coordinates[0]
+  const maxDeckLat = Math.max(...deckRing.map(([, lat]) => lat))
+  assert.ok(
+    maxDeckLat < -6.272,
+    `expected MRT viaduct clipped south of Senayan (-6.269), got max lat ${maxDeckLat}`,
+  )
+  for (const pier of viaduct.piers.features) {
+    const maxPierLat = Math.max(
+      ...pier.geometry.coordinates[0].map(([, lat]) => lat),
+    )
+    assert.ok(
+      maxPierLat < -6.272,
+      `expected no MRT viaduct pier in underground segment, got lat ${maxPierLat}`,
+    )
+  }
+
+  // All-underground route emits zero deck or piers.
+  const underViaduct = buildViaductGeoJSON([
+    {
+      ...mrtRoute,
+      directions: [
+        {
+          direction: 0,
+          trip_id: 'u1',
+          headsign: 'Bundaran HI',
+          path: [
+            [-6.269, 106.798],
+            [-6.259, 106.798],
+          ],
+          stops: outboundStops.slice(2),
+        },
+      ],
+    },
+  ])
+  assert.equal(underViaduct.deck.features.length, 0)
+  assert.equal(underViaduct.piers.features.length, 0)
+
+  // trainFeature classifies MRT M1 properly.
+  const mrtFeature = trainFeature({
+    train_id: 'M1-1',
+    operator: 'MRT Jakarta',
+    route_code: 'M1',
+    trip_id: 'm1-out',
+    trip_headsign: 'Bundaran HI',
+    route_color: 'CA2047',
+    route_text_color: 'FFFFFF',
+    latitude: -6.279,
+    longitude: 106.798,
+    bearing: 0,
+    next_stop_name: 'Senayan',
+    vehicle_status: 'in_transit',
+    estimated_time_next_stops: 90,
+    position_source: 'schedule',
+    mode: 'mrt',
+  })
+  assert.equal(mrtFeature.properties.kind, 'mrt')
+  assert.equal(mrtFeature.properties.mode, 'mrt')
+  assert.equal(mrtFeature.properties.color, '#CA2047')
+
+  // stationCard displays Layang / Bawah Tanah subtitles safely for MRT stations.
+  const prevButton = Object.getOwnPropertyDescriptor(
+    globalThis,
+    'HTMLButtonElement',
+  )
+  class FakeHTMLButtonElement {}
+  const fakeDoc = {
+    createElement(tag) {
+      const el = createFakeElement(tag)
+      if (tag === 'button')
+        Object.setPrototypeOf(el, FakeHTMLButtonElement.prototype)
+      return el
+    },
+  }
+  Object.defineProperty(globalThis, 'HTMLButtonElement', {
+    value: FakeHTMLButtonElement,
+    configurable: true,
+    writable: true,
+  })
+  try {
+    withFakeGlobals({}, fakeDoc, () => {
+      const elevatedCard = stationCard(
+        'ASEAN',
+        'MRT Jakarta',
+        false,
+        ['M1'],
+        [mrtRoute],
+        false,
+        undefined,
+        'mrt',
+        'elevated',
+      )
+      assert.ok(
+        collectTexts(elevatedCard.el).includes(
+          'Stasiun MRT · MRT Jakarta · Layang',
+        ),
+      )
+      const undergroundCard = stationCard(
+        'Bundaran HI',
+        'MRT Jakarta',
+        true,
+        ['M1'],
+        [mrtRoute],
+        true,
+        undefined,
+        'mrt',
+        'underground',
+      )
+      assert.ok(
+        collectTexts(undergroundCard.el).includes(
+          'Stasiun MRT · MRT Jakarta · Bawah Tanah · PID',
+        ),
+      )
+    })
+  } finally {
+    if (prevButton) {
+      Object.defineProperty(globalThis, 'HTMLButtonElement', prevButton)
+    } else {
+      delete globalThis.HTMLButtonElement
+    }
+  }
+})
+
+test('renderStationEta, stationCard, and applyLrtLayerPalette stay DOM-safe and toggle state', () => {
+  class FakeHTMLButtonElement {}
+  const prevButton = Object.getOwnPropertyDescriptor(
+    globalThis,
+    'HTMLButtonElement',
+  )
+  const fakeDoc = {
+    createElement(tag) {
+      const el = createFakeElement(tag)
+      if (tag === 'button')
+        Object.setPrototypeOf(el, FakeHTMLButtonElement.prototype)
+      return el
+    },
+  }
+  Object.defineProperty(globalThis, 'HTMLButtonElement', {
+    value: FakeHTMLButtonElement,
+    configurable: true,
+    writable: true,
+  })
+  try {
+    withFakeGlobals({}, fakeDoc, () => {
+      const pickedRoutes = []
+      const pickedTrains = []
+      const malicious = '<img src=x onerror=alert(1)>'
+      const card = stationCard(
+        `Velodrome ${malicious}`,
+        'LRT Jakarta',
+        true,
+        ['CB', 'LRTJ', 'BK'],
+        [
+          {
+            route_code: 'LRTJ',
+            route_name: 'LRT Jakarta',
+            operator: 'LRT Jakarta',
+            route_color: 'F26324',
+            route_text_color: 'FFFFFF',
+            directions: [],
+          },
+          {
+            route_code: 'BK',
+            route_name: 'Lini Bekasi',
+            operator: 'LRT Jabodebek',
+            route_color: '006838',
+            route_text_color: 'FFFFFF',
+            directions: [],
+          },
+        ],
+        true,
+        (code) => pickedRoutes.push(code),
+      )
+
+      const cardNodes = collectNodes(card.el)
+      const chips = cardNodes.filter((n) => n.className === 'stop-route-chip')
+      assert.deepEqual(
+        chips.map((c) => c.textContent),
+        ['BK', 'CB', 'LRTJ'],
+      )
+      assert.ok(
+        collectTexts(card.el).some((t) => t.includes(malicious)),
+        'expected untrusted station name to be preserved as textContent',
+      )
+      let chipStopped = false
+      chips[0].click({
+        stopPropagation() {
+          chipStopped = true
+        },
+      })
+      assert.equal(chipStopped, true)
+      assert.deepEqual(pickedRoutes, ['BK'])
+
+      renderStationEta(
+        card.etaBox,
+        {
+          stop_id: 'ST_VEL',
+          name: 'Velodrome',
+          operator: 'LRT Jakarta',
+          updated_at: '08:03',
+          source: 'pid+schedule',
+          directions: [
+            {
+              route_code: 'LRTJ',
+              route_color: 'F26324',
+              route_text_color: 'FFFFFF',
+              headsign: `Manggarai ${malicious}`,
+              arrivals: [
+                {
+                  train_id: 'LRTJ-1',
+                  arrival_time: '08:05',
+                  eta_seconds: 120,
+                  source: 'pid',
+                },
+                {
+                  train_id: null,
+                  arrival_time: '08:15',
+                  eta_seconds: 720,
+                  source: 'schedule',
+                },
+              ],
+            },
+          ],
+        },
+        true,
+        (id) => pickedTrains.push(id),
+      )
+
+      const etaNodes = collectNodes(card.etaBox)
+      const rows = etaNodes.filter((n) => n.className === 'stop-eta-item')
+      assert.equal(rows.length, 2)
+      assert.equal(rows[0].tagName, 'BUTTON')
+      assert.equal(rows[1].tagName, 'DIV')
+      assert.ok(
+        collectTexts(card.etaBox).some((t) => t.includes(malicious)),
+        'expected untrusted headsign to stay inside textContent',
+      )
+      assert.ok(
+        collectTexts(card.etaBox).some((t) =>
+          t.includes('PID Kemenhub + jadwal'),
+        ),
+      )
+      let rowStopped = false
+      rows[0].click({
+        stopPropagation() {
+          rowStopped = true
+        },
+      })
+      assert.equal(rowStopped, true)
+      assert.deepEqual(pickedTrains, ['LRTJ-1'])
+
+      renderStationEta(
+        card.etaBox,
+        {
+          stop_id: 'ST_VEL',
+          name: 'Velodrome',
+          operator: 'LRT Jakarta',
+          updated_at: '',
+          source: 'schedule',
+          directions: [],
+        },
+        false,
+        () => {},
+      )
+      assert.deepEqual(collectTexts(card.etaBox), [
+        'Belum ada jadwal kedatangan berikutnya.',
+      ])
+    })
+  } finally {
+    if (prevButton) {
+      Object.defineProperty(globalThis, 'HTMLButtonElement', prevButton)
+    } else {
+      delete globalThis.HTMLButtonElement
+    }
+  }
+
+  const paintCalls = []
+  const layoutCalls = []
+  const layers = new Set([
+    'train-trails',
+    'train-trails-glow',
+    'trains',
+    'train-glow',
+    'train-heading',
+    'train-badge',
+    'lrt-viaduct-piers',
+    'lrt-viaduct-deck',
+    'lrt-stops',
+    'lrt-stop-label',
+  ])
+  const mockMap = {
+    getLayer: (id) => (layers.has(id) ? { id } : undefined),
+    setPaintProperty: (id, prop, value) => paintCalls.push([id, prop, value]),
+    setLayoutProperty: (id, prop, value) => layoutCalls.push([id, prop, value]),
+  }
+  applyLrtLayerPalette(mockMap, evaluateMapTimePalette(22 * 60), {
+    hasSelection: true,
+    selectedTrainId: 'BK-1',
+    dimOpacity: 0.3,
+  })
+  assert.ok(
+    paintCalls.some(
+      ([id, prop, value]) =>
+        id === 'train-trails' &&
+        prop === 'line-color' &&
+        JSON.stringify(value) === JSON.stringify(['get', 'darkColor']),
+    ),
+  )
+  assert.ok(
+    paintCalls.some(
+      ([id, prop, value]) =>
+        id === 'train-glow' &&
+        prop === 'circle-opacity' &&
+        JSON.stringify(value).includes('"BK-1"'),
+    ),
+  )
+  assert.ok(
+    layoutCalls.some(
+      ([id, prop]) => id === 'train-badge' && prop === 'icon-image',
+    ),
+  )
 })
