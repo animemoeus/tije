@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import type { CSSProperties } from 'react'
 
 type Flake = {
@@ -42,7 +43,7 @@ const FLAKES: Array<Flake> = [
 ]
 
 /** Renders a non-interactive CSS snowfall overlay for the Christmas season. */
-export function ChristmasSnow() {
+export const ChristmasSnow = memo(function ChristmasSnow() {
   return (
     <div className="christmas-snow" aria-hidden="true">
       {FLAKES.map((flake) => {
@@ -61,4 +62,4 @@ export function ChristmasSnow() {
       })}
     </div>
   )
-}
+})

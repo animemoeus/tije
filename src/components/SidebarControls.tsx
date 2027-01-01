@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import type {
   KeyboardEvent as ReactKeyboardEvent,
   PointerEvent as ReactPointerEvent,
@@ -90,7 +90,7 @@ export function saveSidebarPrefs(prefs: SidebarPrefs): void {
  * Vertical drag and keyboard handle placed between the desktop sidebar and the
  * map container so the panel can be resized without clipping inside the aside.
  */
-export function SidebarResizeHandle({
+export const SidebarResizeHandle = memo(function SidebarResizeHandle({
   width,
   maxWidth,
   hidden,
@@ -251,13 +251,13 @@ export function SidebarResizeHandle({
       />
     </div>
   )
-}
+})
 
 /**
  * Floating edge button inside the map wrapper that collapses or reopens the
  * desktop sidebar.
  */
-export function SidebarToggleButton({
+export const SidebarToggleButton = memo(function SidebarToggleButton({
   hidden,
   controlsId,
   onToggle,
@@ -293,4 +293,4 @@ export function SidebarToggleButton({
       </svg>
     </button>
   )
-}
+})

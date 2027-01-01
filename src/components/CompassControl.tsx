@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import type { RefObject } from 'react'
 import type { Map as MlMap } from 'maplibre-gl'
 
@@ -19,7 +19,7 @@ function normalizeBearing(deg: number): number {
  * and resets bearing to North on click. Isolated from RouteMap so camera
  * updates only re-render this control.
  */
-export function CompassControl({
+export const CompassControl = memo(function CompassControl({
   mapRef,
   ready,
   onResetNorth,
@@ -105,4 +105,4 @@ export function CompassControl({
       </svg>
     </button>
   )
-}
+})

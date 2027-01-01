@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { memo, useEffect, useId, useRef, useState } from 'react'
 import { DEV_TIME_PRESETS, formatClockMinutes } from '#/mapTime'
 import type { MapMode } from '#/mapTime'
 
@@ -69,7 +69,7 @@ function ModeIcon({
  * Floating chip and popover selector letting riders switch between day, night,
  * and automatic device-clock map modes.
  */
-export function MapModeControl({
+export const MapModeControl = memo(function MapModeControl({
   mode,
   phaseLabel,
   isDark,
@@ -217,13 +217,13 @@ export function MapModeControl({
       )}
     </div>
   )
-}
+})
 
 /**
  * Local development widget for scrubbing the 24-hour map lighting cycle and
  * jumping to named Indonesian time-of-day presets.
  */
-export function DevTimeSlider({
+export const DevTimeSlider = memo(function DevTimeSlider({
   minutes,
   phaseLabel,
   isManual,
@@ -343,4 +343,4 @@ export function DevTimeSlider({
       </div>
     </section>
   )
-}
+})

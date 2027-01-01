@@ -330,6 +330,7 @@ export function createSkyboxLayer(options?: {
   let fade = 0
   let fadeFrom = 0
   let fadeStartMs = 0
+  let initFailed = false
   let palette: SkyboxPalette = DEFAULT_PALETTE
   let skyRgb = parseHexRgb(DEFAULT_PALETTE.skyColor)
   let horizonRgb = parseHexRgb(DEFAULT_PALETTE.horizonColor)
@@ -337,7 +338,8 @@ export function createSkyboxLayer(options?: {
 
   /** Allocates shader, VAO, and fullscreen triangle buffer once per GL context. */
   const initResources = (gl: WebGL2RenderingContext): boolean => {
-    if (program && vao && vbo && uniforms) return true
+    if (glCtx === gl && program && vao && vbo && uniforms) return true
+    if (glCtx && glCtx !== gl) disposeResources()
     try {
       const nextProgram = createProgram(gl)
       const nextVao = gl.createVertexArray()
@@ -379,7 +381,7 @@ export function createSkyboxLayer(options?: {
 
   /** Releases all GPU objects owned by this skybox layer. */
   const disposeResources = () => {
-    if (glCtx) {
+    if (glCtx && !glCtx.isContextLost()) {
       if (vao) glCtx.deleteVertexArray(vao)
       if (vbo) glCtx.deleteBuffer(vbo)
       if (program) glCtx.deleteProgram(program)
@@ -414,18 +416,28 @@ export function createSkyboxLayer(options?: {
     type: 'custom',
     // Must stay 2D at style index 0 so MapLibre's opaque ground pass depth-masks it.
     renderingMode: '2d',
-    onAdd(addedMap, gl) {
+    /** Captures the map handle and defers shader compilation until the skybox becomes visible. */
+    onAdd(addedMap) {
       map = addedMap
-      initResources(gl)
+      initFailed = false
     },
+    /** Draws the skybox when faded in and pitched up, compiling GL resources lazily. */
     render(gl, args) {
-      if (!map || gl.isContextLost()) return
+      if (!map) return
+      if (gl.isContextLost()) {
+        disposeResources()
+        initFailed = false
+        return
+      }
       const animating = stepFade(performance.now())
       if (animating) map.triggerRepaint()
 
       const alpha = fade * skyboxOpacityForPitch(map.getPitch())
-      if (alpha <= 0.001) return
-      if (!initResources(gl) || !program || !vao || !uniforms) return
+      if (alpha <= 0.001 || initFailed) return
+      if (!initResources(gl) || !program || !vao || !uniforms) {
+        initFailed = true
+        return
+      }
 
       const proj = args.projectionMatrix
       if (Math.abs(proj[0]) < 1e-6 || Math.abs(proj[5]) < 1e-6) return
@@ -474,8 +486,10 @@ export function createSkyboxLayer(options?: {
       gl.drawArrays(gl.TRIANGLES, 0, 3)
       gl.bindVertexArray(null)
     },
+    /** Disposes skybox GL resources and drops the map reference. */
     onRemove() {
       disposeResources()
+      initFailed = false
       map = null
     },
   }

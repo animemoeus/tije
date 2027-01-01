@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 import { DEFAULT_TYPES } from '#/api'
 import { SITE_URL, buildMapSeo, buildStructuredData } from '#/seo'
@@ -94,21 +94,45 @@ function App() {
   }, [search])
 
   /** Changes part of the filter, keeping the rest. */
-  const set = (patch: Search) =>
-    navigate({ search: (s) => ({ ...s, ...patch }), replace: true })
+  const set = useCallback(
+    (patch: Search) =>
+      navigate({ search: (s) => ({ ...s, ...patch }), replace: true }),
+    [navigate],
+  )
+
+  const types = useMemo(
+    () => (type === 'all' ? [] : type.split(',').filter(Boolean)),
+    [type],
+  )
+  const routes = useMemo(() => rute.split(',').filter(Boolean), [rute])
+  /** Updates the selected service types in the URL filter. */
+  const onTypesChange = useCallback(
+    (t: Array<string>) => {
+      const joined = t.join(',')
+      set({ type: joined === DEFAULT_TYPE ? undefined : joined || 'all' })
+    },
+    [set],
+  )
+  /** Updates the selected route codes in the URL filter. */
+  const onRoutesChange = useCallback(
+    (r: Array<string>) => set({ rute: r.join(',') || undefined }),
+    [set],
+  )
+  /** Toggles stop visibility in the URL filter. */
+  const onShowStopsChange = useCallback(
+    (on: boolean) => set({ halte: on ? undefined : 'off' }),
+    [set],
+  )
 
   return (
     <main className="h-dvh">
       <RouteMap
-        types={type === 'all' ? [] : type.split(',').filter(Boolean)}
-        onTypesChange={(t) => {
-          const joined = t.join(',')
-          set({ type: joined === DEFAULT_TYPE ? undefined : joined || 'all' })
-        }}
-        routes={rute.split(',').filter(Boolean)}
-        onRoutesChange={(r) => set({ rute: r.join(',') || undefined })}
+        types={types}
+        onTypesChange={onTypesChange}
+        routes={routes}
+        onRoutesChange={onRoutesChange}
         showStops={halte !== 'off'}
-        onShowStopsChange={(on) => set({ halte: on ? undefined : 'off' })}
+        onShowStopsChange={onShowStopsChange}
       />
     </main>
   )

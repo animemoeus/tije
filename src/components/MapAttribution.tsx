@@ -1,3 +1,5 @@
+import { memo } from 'react'
+
 export type MapAttributionVariant = 'transjakarta' | 'lrt' | 'combined'
 
 const LINK_STYLES =
@@ -6,7 +8,7 @@ const LINK_STYLES =
 /**
  * Renders the full map and data attribution links for Transjakarta or LRT views.
  */
-export function AttributionLinks({
+export const AttributionLinks = memo(function AttributionLinks({
   variant,
 }: {
   variant: MapAttributionVariant
@@ -97,13 +99,13 @@ export function AttributionLinks({
       </a>
     </>
   )
-}
+})
 
 /**
  * Edge-flush bottom-left attribution strip shown on desktop only when the
  * sidebar is collapsed or hidden in fullscreen mode.
  */
-export function MapAttribution({
+export const MapAttribution = memo(function MapAttribution({
   variant,
 }: {
   variant: MapAttributionVariant
@@ -121,4 +123,4 @@ export function MapAttribution({
       </p>
     </div>
   )
-}
+})

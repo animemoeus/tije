@@ -70,46 +70,6 @@ function hexToRgb(hex: string): Rgb {
   ]
 }
 
-/** Subtracts vector b from vector a. */
-function sub(a: Vec3, b: Vec3): Vec3 {
-  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-/** Computes the cross product of two 3D vectors. */
-function cross(a: Vec3, b: Vec3): Vec3 {
-  return [
-    a[1] * b[2] - a[2] * b[1],
-    a[2] * b[0] - a[0] * b[2],
-    a[0] * b[1] - a[1] * b[0],
-  ]
-}
-
-/** Computes the dot product of two 3D vectors. */
-function dot(a: Vec3, b: Vec3): number {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-/** Normalizes a 3D vector to unit length. */
-function normalize(v: Vec3): Vec3 {
-  const len = Math.hypot(v[0], v[1], v[2])
-  if (len < 1e-8) return [0, 0, 1]
-  return [v[0] / len, v[1] / len, v[2] / len]
-}
-
-/** Linearly interpolates between two 3D points. */
-function lerp3(a: Vec3, b: Vec3, t: number): Vec3 {
-  return [
-    a[0] + (b[0] - a[0]) * t,
-    a[1] + (b[1] - a[1]) * t,
-    a[2] + (b[2] - a[2]) * t,
-  ]
-}
-
-/** Offsets a point along a unit direction vector. */
-function addScaled(p: Vec3, dir: Vec3, dist: number): Vec3 {
-  return [p[0] + dir[0] * dist, p[1] + dir[1] * dist, p[2] + dir[2] * dist]
-}
-
 /** Returns a sub-quad inside a bilinear quad (u along a->b / d->c, v along a->d / b->c) pushed outward. */
 function quadPatch(
   a: Vec3,
@@ -123,46 +83,123 @@ function quadPatch(
   outset: number,
   hint: Vec3,
 ): { corners: [Vec3, Vec3, Vec3, Vec3]; normal: Vec3 } {
-  const rawN = normalize(cross(sub(b, a), sub(c, a)))
-  const normal =
-    dot(rawN, hint) >= 0 ? rawN : ([-rawN[0], -rawN[1], -rawN[2]] as Vec3)
+  const abx = b[0] - a[0]
+  const aby = b[1] - a[1]
+  const abz = b[2] - a[2]
+  const acx = c[0] - a[0]
+  const acy = c[1] - a[1]
+  const acz = c[2] - a[2]
+  let nx = aby * acz - abz * acy
+  let ny = abz * acx - abx * acz
+  let nz = abx * acy - aby * acx
+  const len = Math.hypot(nx, ny, nz)
+  if (len < 1e-8) {
+    nx = 0
+    ny = 0
+    nz = 1
+  } else {
+    const inv = 1 / len
+    nx *= inv
+    ny *= inv
+    nz *= inv
+  }
+  if (nx * hint[0] + ny * hint[1] + nz * hint[2] < 0) {
+    nx = -nx
+    ny = -ny
+    nz = -nz
+  }
+  const ox = nx * outset
+  const oy = ny * outset
+  const oz = nz * outset
   const sample = (u: number, v: number): Vec3 => {
-    const p0 = lerp3(a, b, u)
-    const p1 = lerp3(d, c, u)
-    return addScaled(lerp3(p0, p1, v), normal, outset)
+    const p0x = a[0] + (b[0] - a[0]) * u
+    const p0y = a[1] + (b[1] - a[1]) * u
+    const p0z = a[2] + (b[2] - a[2]) * u
+    const p1x = d[0] + (c[0] - d[0]) * u
+    const p1y = d[1] + (c[1] - d[1]) * u
+    const p1z = d[2] + (c[2] - d[2]) * u
+    return [
+      p0x + (p1x - p0x) * v + ox,
+      p0y + (p1y - p0y) * v + oy,
+      p0z + (p1z - p0z) * v + oz,
+    ]
   }
   return {
     corners: [sample(u0, v0), sample(u1, v0), sample(u1, v1), sample(u0, v1)],
-    normal,
+    normal: [nx, ny, nz],
   }
 }
 
 type BoxFace = 'px' | 'nx' | 'py' | 'ny' | 'pz' | 'nz'
 
-/** Accumulates flat- and smooth-shaded geometry into interleaved vertex and index buffers. */
+/** Accumulates flat- and smooth-shaded geometry into growable typed vertex and index buffers. */
 class MeshBuilder {
-  private verts: Array<number> = []
-  private idxs: Array<number> = []
+  private verts = new Float32Array(256 * 10)
+  private vertLen = 0
+  private idxs = new Uint16Array(512)
+  private idxLen = 0
 
-  /** Appends one vertex with position, unit normal, color, and material weight. */
-  private pushVertex(p: Vec3, n: Vec3, rgb: Rgb, mat: number): number {
-    const index = this.verts.length / 10
-    this.verts.push(
-      p[0],
-      p[1],
-      p[2],
-      n[0],
-      n[1],
-      n[2],
-      rgb[0],
-      rgb[1],
-      rgb[2],
-      mat,
-    )
-    return index
+  /** Ensures room for extra floats in the vertex buffer. */
+  private ensureVerts(extra: number): void {
+    const needed = this.vertLen + extra
+    if (needed <= this.verts.length) return
+    let next = this.verts.length
+    while (next < needed) next *= 2
+    const grown = new Float32Array(next)
+    grown.set(this.verts.subarray(0, this.vertLen))
+    this.verts = grown
   }
 
-  /** Appends a flat-shaded quad oriented along hint. */
+  /** Ensures room for extra indices in the index buffer. */
+  private ensureIdxs(extra: number): void {
+    const needed = this.idxLen + extra
+    if (needed <= this.idxs.length) return
+    let next = this.idxs.length
+    while (next < needed) next *= 2
+    const grown = new Uint16Array(next)
+    grown.set(this.idxs.subarray(0, this.idxLen))
+    this.idxs = grown
+  }
+
+  /** Appends one vertex with scalar position, unit normal, color, and material weight. */
+  private pushVertex(
+    px: number,
+    py: number,
+    pz: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    rgb: Rgb,
+    mat: number,
+  ): number {
+    this.ensureVerts(10)
+    const offset = this.vertLen
+    const v = this.verts
+    v[offset] = px
+    v[offset + 1] = py
+    v[offset + 2] = pz
+    v[offset + 3] = nx
+    v[offset + 4] = ny
+    v[offset + 5] = nz
+    v[offset + 6] = rgb[0]
+    v[offset + 7] = rgb[1]
+    v[offset + 8] = rgb[2]
+    v[offset + 9] = mat
+    this.vertLen = offset + 10
+    return offset / 10
+  }
+
+  /** Appends one triangle index triplet to the index buffer. */
+  private pushTri(i0: number, i1: number, i2: number): void {
+    this.ensureIdxs(3)
+    const offset = this.idxLen
+    this.idxs[offset] = i0
+    this.idxs[offset + 1] = i1
+    this.idxs[offset + 2] = i2
+    this.idxLen = offset + 3
+  }
+
+  /** Appends a flat-shaded quad oriented along hint without allocating temporary vectors. */
   quad(
     a: Vec3,
     b: Vec3,
@@ -172,17 +209,41 @@ class MeshBuilder {
     rgb: Rgb,
     mat: number,
   ): void {
-    let n = normalize(cross(sub(b, a), sub(c, a)))
-    let pts: [Vec3, Vec3, Vec3, Vec3] = [a, b, c, d]
-    if (dot(n, hint) < 0) {
-      n = [-n[0], -n[1], -n[2]]
-      pts = [a, d, c, b]
+    const abx = b[0] - a[0]
+    const aby = b[1] - a[1]
+    const abz = b[2] - a[2]
+    const acx = c[0] - a[0]
+    const acy = c[1] - a[1]
+    const acz = c[2] - a[2]
+    let nx = aby * acz - abz * acy
+    let ny = abz * acx - abx * acz
+    let nz = abx * acy - aby * acx
+    const len = Math.hypot(nx, ny, nz)
+    if (len < 1e-8) {
+      nx = 0
+      ny = 0
+      nz = 1
+    } else {
+      const inv = 1 / len
+      nx *= inv
+      ny *= inv
+      nz *= inv
     }
-    const i0 = this.pushVertex(pts[0], n, rgb, mat)
-    const i1 = this.pushVertex(pts[1], n, rgb, mat)
-    const i2 = this.pushVertex(pts[2], n, rgb, mat)
-    const i3 = this.pushVertex(pts[3], n, rgb, mat)
-    this.idxs.push(i0, i1, i2, i0, i2, i3)
+    let p1 = b
+    let p3 = d
+    if (nx * hint[0] + ny * hint[1] + nz * hint[2] < 0) {
+      nx = -nx
+      ny = -ny
+      nz = -nz
+      p1 = d
+      p3 = b
+    }
+    const i0 = this.pushVertex(a[0], a[1], a[2], nx, ny, nz, rgb, mat)
+    const i1 = this.pushVertex(p1[0], p1[1], p1[2], nx, ny, nz, rgb, mat)
+    const i2 = this.pushVertex(c[0], c[1], c[2], nx, ny, nz, rgb, mat)
+    const i3 = this.pushVertex(p3[0], p3[1], p3[2], nx, ny, nz, rgb, mat)
+    this.pushTri(i0, i1, i2)
+    this.pushTri(i0, i2, i3)
   }
 
   /** Appends an axis-aligned box, optionally limiting emitted faces. */
@@ -301,7 +362,7 @@ class MeshBuilder {
   ): void {
     const cz = radius
     const xInner = xOuter - sideSign * width
-    const treadStart = this.verts.length / 10
+    const treadStart = this.vertLen / 10
 
     // Smooth radial normals make the octagonal/decagonal tire look rounded under sun light.
     for (let i = 0; i < segments; i++) {
@@ -310,16 +371,18 @@ class MeshBuilder {
       const nz = Math.sin(a)
       const py = cy + ny * radius
       const pz = cz + nz * radius
-      this.pushVertex([xInner, py, pz], [0, ny, nz], TIRE_RUBBER, MAT_BODY)
-      this.pushVertex([xOuter, py, pz], [0, ny, nz], TIRE_RUBBER, MAT_BODY)
+      this.pushVertex(xInner, py, pz, 0, ny, nz, TIRE_RUBBER, MAT_BODY)
+      this.pushVertex(xOuter, py, pz, 0, ny, nz, TIRE_RUBBER, MAT_BODY)
     }
     for (let i = 0; i < segments; i++) {
       const i0 = treadStart + i * 2
       const i1 = treadStart + ((i + 1) % segments) * 2
       if (sideSign === 1) {
-        this.idxs.push(i0, i1, i1 + 1, i0, i1 + 1, i0 + 1)
+        this.pushTri(i0, i1, i1 + 1)
+        this.pushTri(i0, i1 + 1, i0 + 1)
       } else {
-        this.idxs.push(i0, i1 + 1, i1, i0, i0 + 1, i1 + 1)
+        this.pushTri(i0, i1 + 1, i1)
+        this.pushTri(i0, i0 + 1, i1 + 1)
       }
     }
 
@@ -354,14 +417,17 @@ class MeshBuilder {
     normalSign: 1 | -1,
     rgb: Rgb,
   ): void {
-    const n: Vec3 = [normalSign, 0, 0]
-    const center = this.pushVertex([x, cy, cz], n, rgb, MAT_BODY)
-    const ringStart = this.verts.length / 10
+    const center = this.pushVertex(x, cy, cz, normalSign, 0, 0, rgb, MAT_BODY)
+    const ringStart = this.vertLen / 10
     for (let i = 0; i < segments; i++) {
       const a = (i / segments) * Math.PI * 2
       this.pushVertex(
-        [x, cy + Math.cos(a) * radius, cz + Math.sin(a) * radius],
-        n,
+        x,
+        cy + Math.cos(a) * radius,
+        cz + Math.sin(a) * radius,
+        normalSign,
+        0,
+        0,
         rgb,
         MAT_BODY,
       )
@@ -369,14 +435,14 @@ class MeshBuilder {
     for (let i = 0; i < segments; i++) {
       const next = (i + 1) % segments
       if (normalSign === 1) {
-        this.idxs.push(center, ringStart + i, ringStart + next)
+        this.pushTri(center, ringStart + i, ringStart + next)
       } else {
-        this.idxs.push(center, ringStart + next, ringStart + i)
+        this.pushTri(center, ringStart + next, ringStart + i)
       }
     }
   }
 
-  /** Emits an outset patch on a quad face, such as a window or recessed accent. */
+  /** Emits an outset patch on a quad face without allocating corner tuples. */
   patch(
     a: Vec3,
     b: Vec3,
@@ -391,26 +457,87 @@ class MeshBuilder {
     rgb: Rgb,
     mat: number,
   ): void {
-    const { corners, normal } = quadPatch(
-      a,
-      b,
-      c,
-      d,
-      u0,
-      u1,
-      v0,
-      v1,
-      outset,
-      hint,
-    )
-    this.quad(corners[0], corners[1], corners[2], corners[3], normal, rgb, mat)
+    const abx = b[0] - a[0]
+    const aby = b[1] - a[1]
+    const abz = b[2] - a[2]
+    const acx = c[0] - a[0]
+    const acy = c[1] - a[1]
+    const acz = c[2] - a[2]
+    let nx = aby * acz - abz * acy
+    let ny = abz * acx - abx * acz
+    let nz = abx * acy - aby * acx
+    const len = Math.hypot(nx, ny, nz)
+    if (len < 1e-8) {
+      nx = 0
+      ny = 0
+      nz = 1
+    } else {
+      const inv = 1 / len
+      nx *= inv
+      ny *= inv
+      nz *= inv
+    }
+    const dotHint = nx * hint[0] + ny * hint[1] + nz * hint[2]
+    const flip = dotHint < 0
+    if (flip) {
+      nx = -nx
+      ny = -ny
+      nz = -nz
+    }
+    const ox = nx * outset
+    const oy = ny * outset
+    const oz = nz * outset
+    /** Interpolates a bilinear (u, v) corner, shifts it along the normal, and appends a vertex. */
+    const pushSample = (u: number, v: number): number => {
+      const p0x = a[0] + (b[0] - a[0]) * u
+      const p0y = a[1] + (b[1] - a[1]) * u
+      const p0z = a[2] + (b[2] - a[2]) * u
+      const p1x = d[0] + (c[0] - d[0]) * u
+      const p1y = d[1] + (c[1] - d[1]) * u
+      const p1z = d[2] + (c[2] - d[2]) * u
+      return this.pushVertex(
+        p0x + (p1x - p0x) * v + ox,
+        p0y + (p1y - p0y) * v + oy,
+        p0z + (p1z - p0z) * v + oz,
+        nx,
+        ny,
+        nz,
+        rgb,
+        mat,
+      )
+    }
+    const i0 = pushSample(u0, v0)
+    const i1 = pushSample(u1, v0)
+    const i2 = pushSample(u1, v1)
+    const i3 = pushSample(u0, v1)
+    // Match quad() winding check using the outset quad's actual edge cross product.
+    const vtx = this.verts
+    const o0 = i0 * 10
+    const o1 = i1 * 10
+    const o2 = i2 * 10
+    const e1x = vtx[o1] - vtx[o0]
+    const e1y = vtx[o1 + 1] - vtx[o0 + 1]
+    const e1z = vtx[o1 + 2] - vtx[o0 + 2]
+    const e2x = vtx[o2] - vtx[o0]
+    const e2y = vtx[o2 + 1] - vtx[o0 + 1]
+    const e2z = vtx[o2 + 2] - vtx[o0 + 2]
+    const fnx = e1y * e2z - e1z * e2y
+    const fny = e1z * e2x - e1x * e2z
+    const fnz = e1x * e2y - e1y * e2x
+    if (fnx * nx + fny * ny + fnz * nz < 0) {
+      this.pushTri(i0, i3, i2)
+      this.pushTri(i0, i2, i1)
+    } else {
+      this.pushTri(i0, i1, i2)
+      this.pushTri(i0, i2, i3)
+    }
   }
 
-  /** Finalizes accumulated geometry into typed arrays. */
+  /** Finalizes accumulated geometry into exact-sized typed arrays. */
   build(width: number, length: number): VehicleMeshData {
     return {
-      vertices: new Float32Array(this.verts),
-      indices: new Uint16Array(this.idxs),
+      vertices: this.verts.slice(0, this.vertLen),
+      indices: this.idxs.slice(0, this.idxLen),
       width,
       length,
     }

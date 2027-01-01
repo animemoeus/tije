@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { memo, useEffect, useId, useRef, useState } from 'react'
 import { API } from '#/api'
 import { resolveRouteBadgeColors } from '#/mapTime'
 
@@ -66,12 +66,25 @@ function formatSource(source: LrtTrainDetail['position_source']) {
   return source === 'schedule+pid' ? 'Estimasi jadwal + PID' : 'Estimasi jadwal'
 }
 
+/** Displays elapsed time since seenAt and ticks every second without re-rendering parent cards. */
+function RelativeAge({ seenAt }: { seenAt: number }) {
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [seenAt])
+
+  return <>{formatAge(Math.max(0, now - seenAt) / 1000)}</>
+}
+
 /**
  * Dialog card showing live details for one LRT or MRT train, updated over SSE
  * while open. On mobile it can minimize to a compact follow bar without
  * unmounting the stream.
  */
-export function LrtTrainInfo({
+export const LrtTrainInfo = memo(function LrtTrainInfo({
   trainId,
   apiPrefix = '/lrt',
   dark = false,
@@ -106,7 +119,6 @@ export function LrtTrainInfo({
   const [attempt, setAttempt] = useState(0)
   const [expanded, setExpanded] = useState(false)
   const [seenAt, setSeenAt] = useState(0)
-  const [now, setNow] = useState(0)
 
   useEffect(() => {
     setTrain(null)
@@ -134,13 +146,6 @@ export function LrtTrainInfo({
     }
     return () => es.close()
   }, [trainId, apiPrefix, attempt])
-
-  useEffect(() => {
-    if (status !== 'done') return
-    setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [status])
 
   const card = useRef<HTMLElement>(null)
   const mapDragRef = useRef<{
@@ -824,11 +829,11 @@ export function LrtTrainInfo({
                 aria-hidden="true"
                 className="h-2 w-2 rounded-full bg-[#1e8e3e]"
               />
-              Diperbarui {formatAge(Math.max(0, now - seenAt) / 1000)}
+              Diperbarui <RelativeAge seenAt={seenAt} />
             </span>
           </p>
         </div>
       )}
     </section>
   )
-}
+})

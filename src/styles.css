@@ -137,6 +137,7 @@
   color: var(--ink);
   box-shadow: var(--shadow);
   font: 500 15px/21px var(--font-sans);
+  contain: layout style;
 }
 
 :root[data-season='christmas'] .maplibregl-popup .maplibregl-popup-content,
@@ -450,6 +451,11 @@ button.stop-eta-item:focus-visible {
   animation: pop-in 200ms ease-out both;
 }
 
+/* Isolate floating detail sheets from page-wide layout and style recalculations. */
+.sheet-up {
+  contain: layout style;
+}
+
 /* Phone bottom sheets slide up from the tab bar; desktop panels rise in. */
 @media (max-width: 767px) {
   .sheet-up {
@@ -467,6 +473,7 @@ button.stop-eta-item:focus-visible {
   background: #1a73e8;
   box-shadow: 0 1px 4px rgb(0 0 0 / 0.35);
   animation: user-pin 2s ease-out infinite;
+  contain: layout style;
 }
 
 .user-pin-stale {
@@ -520,6 +527,7 @@ button.stop-eta-item:focus-visible {
   z-index: 4;
   overflow: hidden;
   pointer-events: none;
+  contain: layout style paint;
 }
 
 .christmas-flake {
@@ -535,6 +543,7 @@ button.stop-eta-item:focus-visible {
   opacity: var(--flake-opacity);
   animation: snow-fall var(--fall-duration) linear var(--fall-delay) infinite;
   will-change: transform;
+  contain: layout style;
 }
 
 @keyframes snow-fall {
