@@ -37,6 +37,7 @@ import { applyDocumentTheme, isChristmasSeason } from '#/season'
 import { DiscussionEmbed } from 'disqus-react'
 import { BusInfo } from './BusInfo'
 import type { FollowCameraMode } from './BusInfo'
+import { attachCrispPopup } from './mapPopup'
 import { VEHICLE_3D_ZOOM, createBus3DLayer } from './Bus3DLayer'
 import type { Bus3DLayerHandle } from './Bus3DLayer'
 import { createSkyboxLayer, skyboxPaletteFromMapTime } from './SkyboxLayer'
@@ -2665,10 +2666,13 @@ export function RouteMap({
         el: HTMLElement,
         offset = 0,
       ) =>
-        new Popup({ closeButton: false, maxWidth: '260px', offset })
-          .setLngLat(at)
-          .setDOMContent(el)
-          .addTo(m)
+        attachCrispPopup(
+          m,
+          new Popup({ closeButton: false, maxWidth: '260px', offset })
+            .setLngLat(at)
+            .setDOMContent(el)
+            .addTo(m),
+        )
       /** Collects unique buses hit by a 3D balloon or the invisible buses-hit circle. */
       const busItemsAtPoint = (point: { x: number; y: number }) => {
         const seen = new Set<string>()

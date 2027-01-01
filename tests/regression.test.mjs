@@ -26,6 +26,11 @@ import {
   skyboxOpacityForPitch,
   skyboxPaletteFromMapTime,
 } from '../src/components/SkyboxLayer.ts'
+import {
+  computeSnappedPopupPosition,
+  parseMapLibrePopupTransform,
+  snapToPixel,
+} from '../src/components/mapPopup.ts'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -776,4 +781,69 @@ test('3D bus layer supports CS-style occluded X-ray outlines behind buildings', 
   assert.match(routeMapSrc, /occludedOutline:\s*true/)
   const lrtMapSrc = readSource('src/components/LrtMap.tsx')
   assert.match(lrtMapSrc, /occludedOutline:\s*true/)
+})
+
+test('map popups snap percentage transforms to crisp pixel coordinates', () => {
+  assert.deepEqual(
+    parseMapLibrePopupTransform(
+      'translate(-50%, -100%) translate(385px, 397px)',
+    ),
+    { ax: -0.5, ay: -1, px: 385, py: 397 },
+  )
+  assert.deepEqual(
+    parseMapLibrePopupTransform('translate(0px, -100%) translate(48px, 625px)'),
+    { ax: 0, ay: -1, px: 48, py: 625 },
+  )
+  assert.deepEqual(
+    parseMapLibrePopupTransform('translate(-50%) translate(120px, 0)'),
+    { ax: -0.5, ay: 0, px: 120, py: 0 },
+  )
+  assert.deepEqual(
+    parseMapLibrePopupTransform('translate(-100%, 0) translate(-12.5px, 80px)'),
+    { ax: -1, ay: 0, px: -12.5, py: 80 },
+  )
+  assert.equal(parseMapLibrePopupTransform('translate(282px, 61px)'), null)
+  assert.equal(parseMapLibrePopupTransform(''), null)
+
+  assert.equal(Object.is(snapToPixel(-0.2, 1), 0), true)
+  assert.equal(snapToPixel(665.9453125, 1), 666)
+  assert.equal(snapToPixel(665.9453125, 2), 666)
+  assert.equal(snapToPixel(61.3125, 1.25), 61.6)
+  assert.equal(Object.is(snapToPixel(-0.1, 1.25), 0), true)
+
+  const bottom = { ax: -0.5, ay: -1, px: 385, py: 397 }
+  const size = { width: 206.109375, height: 335.6875 }
+  assert.deepEqual(
+    computeSnappedPopupPosition(bottom, size, { left: 384, top: 0 }, 1),
+    { x: 282, y: 61 },
+  )
+  assert.deepEqual(
+    computeSnappedPopupPosition(bottom, size, { left: 384, top: 0 }, 2),
+    { x: 282, y: 61 },
+  )
+  const fractionalOrigin = computeSnappedPopupPosition(
+    bottom,
+    size,
+    { left: 384.4, top: 0.2 },
+    1.25,
+  )
+  assert.ok(Math.abs(fractionalOrigin.x - 282) < 1e-9)
+  assert.ok(Math.abs(fractionalOrigin.y - 61.4) < 1e-9)
+
+  const stylesCss = readSource('src/styles.css')
+  assert.match(
+    stylesCss,
+    /\.maplibregl-map\s+\.maplibregl-popup\s*\{[\s\S]*?will-change:\s*auto;/,
+  )
+  assert.match(
+    stylesCss,
+    /button\.stop-route-chip\s*\{[\s\S]*?cursor:\s*pointer;/,
+  )
+
+  const lrtMapSrc = readSource('src/components/LrtMap.tsx')
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  assert.match(lrtMapSrc, /\battachCrispPopup\(/)
+  assert.match(routeMapSrc, /\battachCrispPopup\(/)
+  assert.match(lrtMapSrc, /chip\.className = 'stop-route-chip'/)
+  assert.doesNotMatch(lrtMapSrc, /\binnerHTML\b/)
 })
