@@ -79,6 +79,7 @@ const {
   DEFAULT_TYPES,
   LRT_OPERATORS,
   MRT_OPERATORS,
+  RAIL_OPERATORS,
   splitServiceTypes,
 } = await import('../src/api.ts')
 const {
@@ -86,6 +87,7 @@ const {
   buildTrackMetricMap,
   buildTrailsGeoJSON,
   buildViaductGeoJSON,
+  inferRailMode,
   lrtRoutesToGeoJSON,
   lrtStopsToGeoJSON,
   renderStationEta,
@@ -347,7 +349,7 @@ test('LRT is merged into RouteMap, /lrt redirects without filter, and LRT popups
   )
   assert.match(
     routeMapSrc,
-    /apiPrefix=\{selectedVehicle\.mode === 'mrt' \? '\/mrt' : '\/lrt'\}/,
+    /selectedVehicle\.mode === 'mrt'[\s\S]*?'\/mrt'[\s\S]*?selectedVehicle\.mode === 'krl' \|\|[\s\S]*?selectedVehicle\.mode === 'whoosh'[\s\S]*?'\/rail'[\s\S]*?'\/lrt'/,
   )
   assert.match(routeMapSrc, /<LrtTrainInfo\b/)
   assert.doesNotMatch(routeMapSrc, /to="\/lrt"/)
@@ -355,7 +357,7 @@ test('LRT is merged into RouteMap, /lrt redirects without filter, and LRT popups
   const lrtLayerSrc = readSource('src/components/lrtLayer.ts')
   const lrtInfoSrc = readSource('src/components/LrtTrainInfo.tsx')
   assert.doesNotMatch(lrtLayerSrc, /\binnerHTML\b/)
-  assert.match(lrtInfoSrc, /apiPrefix\?:\s*'\/lrt' \| '\/mrt'/)
+  assert.match(lrtInfoSrc, /apiPrefix\?:\s*'\/lrt' \| '\/mrt' \| '\/rail'/)
   assert.match(lrtInfoSrc, /\$\{API\}\$\{apiPrefix\}\/trains\//)
   assert.match(lrtInfoSrc, /md:top-\[5\.25rem\]/)
 })
@@ -366,60 +368,75 @@ test('splitServiceTypes and lrtLayer pure helpers handle mixed services and viad
     tjTypes: [],
     lrtOperators: [],
     mrtOperators: [],
+    railOperators: [],
     tjEnabled: true,
     lrtEnabled: true,
     mrtEnabled: true,
+    railEnabled: true,
     tjAll: true,
     lrtAll: true,
     mrtAll: true,
+    railAll: true,
   })
   assert.deepEqual(splitServiceTypes(['BRT', 'LRT Jakarta', 'MRT Jakarta']), {
     all: false,
     tjTypes: ['BRT'],
     lrtOperators: ['LRT Jakarta'],
     mrtOperators: ['MRT Jakarta'],
+    railOperators: [],
     tjEnabled: true,
     lrtEnabled: true,
     mrtEnabled: true,
+    railEnabled: false,
     tjAll: false,
     lrtAll: false,
     mrtAll: false,
+    railAll: false,
   })
   assert.deepEqual(splitServiceTypes(['MRT Jakarta']), {
     all: false,
     tjTypes: [],
     lrtOperators: [],
     mrtOperators: ['MRT Jakarta'],
+    railOperators: [],
     tjEnabled: false,
     lrtEnabled: false,
     mrtEnabled: true,
+    railEnabled: false,
     tjAll: false,
     lrtAll: false,
     mrtAll: false,
+    railAll: false,
   })
   assert.deepEqual(splitServiceTypes(['LRT Jabodebek']), {
     all: false,
     tjTypes: [],
     lrtOperators: ['LRT Jabodebek'],
     mrtOperators: [],
+    railOperators: [],
     tjEnabled: false,
     lrtEnabled: true,
     mrtEnabled: false,
+    railEnabled: false,
     tjAll: false,
     lrtAll: false,
     mrtAll: false,
+    railAll: false,
   })
   assert.deepEqual(splitServiceTypes(['BRT', 'Mikrotrans']), {
     all: false,
     tjTypes: ['BRT', 'Mikrotrans'],
     lrtOperators: [],
     mrtOperators: [],
+    railOperators: [],
     tjEnabled: true,
     lrtEnabled: false,
     mrtEnabled: false,
+    railEnabled: false,
     tjAll: false,
     lrtAll: false,
     mrtAll: false,
+    railAll: false,
   })
 
   const sampleRoute = {
@@ -519,12 +536,14 @@ test('follow camera, drag safety, and dark-mode polish contracts', () => {
   assert.match(routeMapSrc, /DRAG_CLICK_SUPPRESS_MS = 400/)
 })
 
-test('homepage SEO metadata and sitemap reflect merged Transjakarta, MRT, and LRT map', () => {
+test('homepage SEO metadata and sitemap reflect merged Transjakarta, MRT, LRT, and train map', () => {
   const def = buildMapSeo()
-  assert.match(def.title, /Transjakarta, MRT & LRT Live/)
+  assert.match(def.title, /Transjakarta, MRT, LRT & Kereta Api Live/)
   assert.match(def.description, /MRT Jakarta/)
   assert.match(def.description, /LRT Jakarta/)
   assert.match(def.description, /LRT Jabodebek/)
+  assert.match(def.description, /KRL Commuter Line/)
+  assert.match(def.description, /Whoosh/)
 
   const filtered = buildMapSeo({ rute: '1,M1,BK' })
   assert.match(filtered.title, /1, M1, BK/)
@@ -828,12 +847,12 @@ test('TransJakarta search sits top-left inline on desktop without colliding with
   assert.match(searchSrc, /Stasiun MRT/)
   assert.match(
     searchSrc,
-    /route\.mode === 'lrt' \|\| route\.mode === 'mrt'\s*\?\s*'kereta'\s*:\s*'bus'/,
+    /route\.mode === 'lrt' \|\|\s*route\.mode === 'mrt' \|\|\s*route\.mode === 'krl' \|\|\s*route\.mode === 'whoosh'\s*\?\s*'kereta'\s*:\s*'bus'/,
   )
   assert.match(searchSrc, /resolveRouteBadgeColors\('CA2047', 'FFFFFF', dark\)/)
 
   const attrSrc = readSource('src/components/MapAttribution.tsx')
-  assert.match(attrSrc, /Data jadwal MRT &amp; LRT oleh/)
+  assert.match(attrSrc, /Data jadwal MRT, LRT &amp; Kereta Api oleh/)
 
   const busInfoSrc = readSource('src/components/BusInfo.tsx')
   assert.match(busInfoSrc, /md:top-\[5\.25rem\]/)
@@ -1084,12 +1103,15 @@ test('DEFAULT_TYPES, lrtRoutesToGeoJSON, track metrics, and train trails match c
     tjTypes: [...DEFAULT_TJ_TYPES],
     lrtOperators: [],
     mrtOperators: [],
+    railOperators: [],
     tjEnabled: true,
     lrtEnabled: false,
     mrtEnabled: false,
+    railEnabled: false,
     tjAll: false,
     lrtAll: false,
     mrtAll: false,
+    railAll: false,
   })
 
   const sampleRoutes = [
@@ -1673,11 +1695,207 @@ test('master baseline: default unchecked LRT/MRT and MRT-only PID attribution', 
   const routeMapSrc = readSource('src/components/RouteMap.tsx')
   assert.match(
     routeMapSrc,
-    /const railEnabled = serviceFilter\.lrtEnabled \|\| serviceFilter\.mrtEnabled/,
+    /const railEnabled =\s*serviceFilter\.lrtEnabled \|\|\s*serviceFilter\.mrtEnabled/,
   )
   assert.match(routeMapSrc, /\{railEnabled && \(/)
   assert.match(
     routeMapSrc,
     /const attributionVariant = railEnabled \? 'combined' : 'transjakarta'/,
   )
+})
+
+test('Kereta Api (KRL Commuter Line & Whoosh) defaults, dark contrast, 3D meshes, at-grade tracks, and loop resolution', () => {
+  assert.deepEqual([...RAIL_OPERATORS], ['KRL Commuter Line', 'Whoosh'])
+  assert.ok(!DEFAULT_TYPES.some((t) => RAIL_OPERATORS.includes(t)))
+
+  const def = splitServiceTypes(DEFAULT_TYPES)
+  assert.equal(def.railEnabled, false)
+  assert.equal(def.railAll, false)
+  assert.deepEqual(def.railOperators, [])
+
+  const krlOnly = splitServiceTypes(['KRL Commuter Line'])
+  assert.equal(krlOnly.tjEnabled, false)
+  assert.equal(krlOnly.lrtEnabled, false)
+  assert.equal(krlOnly.mrtEnabled, false)
+  assert.equal(krlOnly.railEnabled, true)
+  assert.deepEqual(krlOnly.railOperators, ['KRL Commuter Line'])
+
+  const allServices = splitServiceTypes([])
+  assert.equal(allServices.railEnabled, true)
+  assert.equal(allServices.railAll, true)
+
+  for (const hex of [
+    'E3222B',
+    '26BAED',
+    '00A859',
+    '8B4513',
+    'FF69B4',
+    'C7202B',
+  ]) {
+    const badge = resolveRouteBadgeColors(hex, 'FFFFFF', true)
+    assert.ok(
+      contrastRatio(badge.background, badge.color) >= 3.0,
+      `expected >= 3.0 badge contrast for rail color ${hex} in dark mode`,
+    )
+  }
+
+  assert.equal(classifyVehicle('KRL', 'CIK'), 'krl')
+  assert.equal(classifyVehicle('Kereta Api', 'BOG'), 'krl')
+  assert.equal(classifyVehicle('Whoosh', 'WHOOSH'), 'whoosh')
+  assert.equal(classifyVehicle('Kereta Api', 'WHOOSH'), 'whoosh')
+  assert.equal(inferRailMode('KRL Commuter Line', 'CIK'), 'krl')
+  assert.equal(inferRailMode('Whoosh', 'WHOOSH'), 'whoosh')
+
+  const meshes = getVehicleMeshes()
+  for (const kind of ['krl', 'whoosh']) {
+    const mesh = meshes[kind]
+    assert.ok(mesh, `missing 3D mesh for ${kind}`)
+    assert.ok(mesh.width > 0 && mesh.length > 0)
+    assert.equal(mesh.vertices.length % 10, 0)
+    assert.ok(mesh.indices instanceof Uint16Array)
+    assert.equal(mesh.indices.length % 3, 0)
+    const vertexCount = mesh.vertices.length / 10
+    for (let v = 0; v < vertexCount; v++) {
+      const len = Math.hypot(
+        mesh.vertices[v * 10 + 3],
+        mesh.vertices[v * 10 + 4],
+        mesh.vertices[v * 10 + 5],
+      )
+      assert.ok(Math.abs(len - 1) < 1e-3)
+    }
+  }
+  assert.ok(meshes.whoosh.width > meshes.krl.width)
+
+  const balloonSrc = readSource('src/components/balloonPhysics.ts')
+  assert.match(balloonSrc, /VEHICLE_ROOF_Z[\s\S]*\bkrl\s*:\s*3\.85\b/)
+  assert.match(balloonSrc, /VEHICLE_ROOF_Z[\s\S]*\bwhoosh\s*:\s*4\.05\b/)
+
+  const cikRoute = {
+    route_code: 'CIK',
+    route_name: 'Commuter Line Cikarang',
+    operator: 'KRL Commuter Line',
+    route_color: '26BAED',
+    route_text_color: 'FFFFFF',
+    directions: [
+      {
+        direction: 'outbound',
+        trip_id: 'CIK_MRI',
+        headsign: 'Cikarang',
+        path: [
+          [-6.132702, 106.828488],
+          [-6.210155, 106.849944],
+          [-6.255314, 107.145073],
+        ],
+      },
+      {
+        direction: 'branch',
+        trip_id: 'CIK_PSE',
+        headsign: 'Kampung Bandan',
+        path: [
+          [-6.255314, 107.145073],
+          [-6.174423, 106.844574],
+          [-6.132702, 106.828488],
+        ],
+      },
+    ],
+  }
+  const whooshRoute = {
+    route_code: 'WHOOSH',
+    route_name: 'Halim - Tegalluar',
+    operator: 'Whoosh',
+    route_color: 'C7202B',
+    route_text_color: 'FFFFFF',
+    directions: [
+      {
+        direction: 'outbound',
+        trip_id: 'W_1',
+        headsign: 'Tegalluar Summarecon',
+        path: [
+          [-6.2456, 106.8845],
+          [-6.9638, 107.7147],
+        ],
+      },
+    ],
+  }
+  const lrtRoute = {
+    route_code: 'LRTJ',
+    route_name: 'Kelapa Gading - Manggarai',
+    operator: 'LRT Jakarta',
+    route_color: 'F26324',
+    route_text_color: 'FFFFFF',
+    directions: [
+      {
+        direction: 'outbound',
+        trip_id: 'LJ_1',
+        headsign: 'Manggarai',
+        path: [
+          [-6.15496, 106.91382],
+          [-6.19213, 106.8912],
+          [-6.20865, 106.84569],
+        ],
+      },
+    ],
+  }
+
+  // At-grade KRL and Whoosh return elevation factor 0 and emit zero viaduct decks or piers.
+  const metrics = buildTrackMetricMap([cikRoute, whooshRoute, lrtRoute])
+  assert.equal(trackElevationFactor(metrics.get('CIK|#0'), 500), 0)
+  assert.equal(trackElevationFactor(metrics.get('WHOOSH|#0'), 500), 0)
+  assert.equal(trackElevationFactor(metrics.get('LRTJ|#0'), 500), 1)
+
+  const railViaduct = buildViaductGeoJSON([cikRoute, whooshRoute])
+  assert.equal(railViaduct.deck.features.length, 0)
+  assert.equal(railViaduct.piers.features.length, 0)
+  const mixedViaduct = buildViaductGeoJSON([cikRoute, whooshRoute, lrtRoute])
+  assert.equal(mixedViaduct.deck.features.length, 1)
+  assert.equal(mixedViaduct.deck.features[0].properties.code, 'LRTJ')
+
+  // Loop-line track lookup snaps a Pasar Senen train to the Pasar Senen branch rather than Manggarai.
+  const pseTrain = {
+    train_id: 'CIK-UNKNOWN',
+    operator: 'KRL Commuter Line',
+    route_code: 'CIK',
+    trip_id: 'OTHER_TRIP',
+    trip_headsign: 'Kampung Bandan',
+    route_color: '26BAED',
+    route_text_color: 'FFFFFF',
+    latitude: -6.174423,
+    longitude: 106.844574,
+    bearing: 320,
+    next_stop_name: 'Kemayoran',
+    vehicle_status: 'in_transit',
+    estimated_time_next_stops: 120,
+    position_source: 'schedule+pid',
+  }
+  const snappedTrack = resolveTrainTrack(pseTrain, metrics)
+  assert.equal(snappedTrack, metrics.get('CIK|#1'))
+
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  assert.match(routeMapSrc, /\/rail\/operators/)
+  assert.match(routeMapSrc, /\/rail\/routes/)
+  assert.match(routeMapSrc, /\/rail\/stops/)
+  assert.match(routeMapSrc, /\/rail\/trains/)
+  assert.match(routeMapSrc, /Kereta Api/)
+  assert.match(
+    routeMapSrc,
+    /stationMode === 'krl' \|\| stationMode === 'whoosh'/,
+  )
+  // Clicking any 2D train marker must preserve krl/whoosh mode rather than collapsing to lrt.
+  assert.doesNotMatch(routeMapSrc, /mode:\s*p\.mode === 'mrt' \? 'mrt' : 'lrt'/)
+  assert.match(routeMapSrc, /rawMode === 'whoosh'/)
+
+  const infoSrc = readSource('src/components/LrtTrainInfo.tsx')
+  assert.match(infoSrc, /apiPrefix\?: '\/lrt' \| '\/mrt' \| '\/rail'/)
+
+  const searchSrc = readSource('src/components/MapSearch.tsx')
+  assert.match(searchSrc, /train_station/)
+  assert.match(searchSrc, /Stasiun Whoosh/)
+  assert.match(searchSrc, /Stasiun KRL/)
+
+  const attrSrc = readSource('src/components/MapAttribution.tsx')
+  assert.match(attrSrc, /MRT, LRT &amp; Kereta Api/)
+
+  const seoSrc = readSource('src/seo.ts')
+  assert.match(seoSrc, /KRL Commuter Line/)
+  assert.match(seoSrc, /Whoosh/)
 })

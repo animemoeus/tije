@@ -21,7 +21,28 @@ import {
 } from './vehicleMeshes'
 import type { VehicleKind } from './vehicleMeshes'
 
-/** Normalized LRT or MRT corridor returned by GET /lrt/routes or /mrt/routes. */
+/** Rail mode identifier shared across route, stop, and train records. */
+export type RailMode = 'lrt' | 'mrt' | 'krl' | 'whoosh'
+
+const KRL_ROUTE_CODES = new Set(['BOG', 'NAM', 'CIK', 'RAN', 'TAN', 'TP'])
+
+/** Infers the rail mode from operator name, route code, or stop type. */
+export function inferRailMode(
+  operator?: string | null,
+  routeCode?: string | null,
+  stopType?: string | null,
+): RailMode {
+  const op = (operator ?? '').toLowerCase()
+  const code = (routeCode ?? '').toUpperCase()
+  if (op.includes('whoosh') || code === 'WHOOSH') return 'whoosh'
+  if (op.includes('krl') || KRL_ROUTE_CODES.has(code)) return 'krl'
+  if (stopType === 'mrt_station' || op.includes('mrt') || code === 'M1') {
+    return 'mrt'
+  }
+  return 'lrt'
+}
+
+/** Normalized rail corridor returned by GET /lrt/routes, /mrt/routes, or /rail/routes. */
 export type LrtRoute = {
   route_code: string
   route_name: string
@@ -44,13 +65,13 @@ export type LrtRoute = {
   }>
 }
 
-/** Operator summary returned by GET /lrt/operators or /mrt/operators. */
+/** Operator summary returned by GET /lrt/operators, /mrt/operators, or /rail/operators. */
 export type LrtOperator = {
   operator: string
   routes: number
 }
 
-/** Station record returned by GET /lrt/stops or /mrt/stops. */
+/** Station record returned by GET /lrt/stops, /mrt/stops, or /rail/stops. */
 export type LrtStop = {
   stop_id: string
   name: string
@@ -61,7 +82,7 @@ export type LrtStop = {
   routes: Array<string>
   has_pid: boolean
   elevation?: 'elevated' | 'underground'
-  mode?: 'lrt' | 'mrt'
+  mode?: RailMode
 }
 
 /** Single upcoming arrival row inside a station ETA response. */
@@ -91,7 +112,7 @@ export type StopEtaResponse = {
   directions: Array<StopEtaDirection>
 }
 
-/** Live train record streamed on GET /lrt/trains or /mrt/trains. */
+/** Live train record streamed on GET /lrt/trains, /mrt/trains, or /rail/trains. */
 export type LrtTrain = {
   train_id: string
   operator: string
@@ -107,17 +128,18 @@ export type LrtTrain = {
   vehicle_status: 'in_transit' | 'stopped_at'
   estimated_time_next_stops: number | null
   position_source: 'schedule' | 'schedule+pid'
-  mode?: 'lrt' | 'mrt'
+  mode?: RailMode
 }
 
 type Vec = [number, number]
 
-/** Elevation transition boundaries in metres along a mixed elevated/underground corridor. */
+/** Elevation transition boundaries in metres along a rail corridor. */
 export type TrackElevationProfile = {
   elevatedFirst: boolean
   rampStartM: number
   rampEndM: number
   allUnderground?: boolean
+  atGrade?: boolean
 }
 
 /** Precomputed polyline vertices and cumulative arc length in metres. */
@@ -128,7 +150,7 @@ export type TrackMetric = {
   elevationProfile?: TrackElevationProfile
 }
 
-/** GeoJSON feature properties attached to each LRT or MRT train point. */
+/** GeoJSON feature properties attached to each rail train point. */
 export type TrainProperties = {
   code: string
   headsign: string
@@ -144,7 +166,7 @@ export type TrainProperties = {
   textSize: number
   radius: number
   kind: VehicleKind
-  mode?: 'lrt' | 'mrt'
+  mode?: RailMode
 }
 
 /** GeoJSON point feature representing one LRT train on the map. */
@@ -233,12 +255,20 @@ export function lrtBadgeMetrics(label: string) {
   return { textSize, radius }
 }
 
-/** Builds a GeoJSON point feature for one LRT or MRT train. */
+/** Builds a GeoJSON point feature for one rail train. */
 export function trainFeature(t: LrtTrain): TrainFeature {
-  const mode: 'lrt' | 'mrt' = t.mode ?? (t.route_code === 'M1' ? 'mrt' : 'lrt')
+  const mode: RailMode = t.mode ?? inferRailMode(t.operator, t.route_code)
   const label = t.route_code
   const color = hexColor(t.route_color, '555555')
   const darkColor = liftColorForDark(color)
+  const vehicleType =
+    mode === 'whoosh'
+      ? 'Whoosh'
+      : mode === 'krl'
+        ? 'KRL'
+        : mode === 'mrt'
+          ? 'MRT'
+          : 'LRT'
   return {
     type: 'Feature',
     properties: {
@@ -254,7 +284,7 @@ export function trainFeature(t: LrtTrain): TrainFeature {
       sortKey: trainSortKey(t.train_id),
       label,
       ...lrtBadgeMetrics(label),
-      kind: classifyVehicle(mode === 'mrt' ? 'MRT' : 'LRT', t.route_code),
+      kind: classifyVehicle(vehicleType, t.route_code),
       mode,
     },
     geometry: {
@@ -274,15 +304,14 @@ export function trainsToGeoJSON(
   }
 }
 
-/** Builds GeoJSON LineStrings for LRT and MRT corridors flipped from [lat, lon] to [lon, lat]. */
+/** Builds GeoJSON LineStrings for rail corridors flipped from [lat, lon] to [lon, lat]. */
 export function lrtRoutesToGeoJSON(routes: Array<LrtRoute>): FeatureCollection {
   return {
     type: 'FeatureCollection',
     features: routes.flatMap((r) => {
       const color = hexColor(r.route_color, '555555')
       const darkColor = liftColorForDark(color)
-      const mode =
-        r.operator === 'MRT Jakarta' || r.route_code === 'M1' ? 'mrt' : 'lrt'
+      const mode = inferRailMode(r.operator, r.route_code)
       return r.directions.map((d) => ({
         type: 'Feature' as const,
         properties: {
@@ -301,7 +330,7 @@ export function lrtRoutesToGeoJSON(routes: Array<LrtRoute>): FeatureCollection {
   }
 }
 
-/** Builds a GeoJSON FeatureCollection of LRT and MRT stations. */
+/** Builds a GeoJSON FeatureCollection of rail stations. */
 export function lrtStopsToGeoJSON(stops: Array<LrtStop>): FeatureCollection {
   return {
     type: 'FeatureCollection',
@@ -315,7 +344,7 @@ export function lrtStopsToGeoJSON(stops: Array<LrtStop>): FeatureCollection {
         has_pid: s.has_pid,
         type: s.type,
         elevation: s.elevation ?? '',
-        mode: s.mode ?? (s.type === 'mrt_station' ? 'mrt' : 'lrt'),
+        mode: s.mode ?? inferRailMode(s.operator, s.routes[0], s.type),
       },
       geometry: { type: 'Point' as const, coordinates: [s.lon, s.lat] },
     })),
@@ -396,7 +425,7 @@ export function trackElevationFactor(
 ): number {
   const profile = track?.elevationProfile
   if (!profile) return 1
-  if (profile.allUnderground) return 0
+  if (profile.atGrade || profile.allUnderground) return 0
   const span = Math.max(1e-3, profile.rampEndM - profile.rampStartM)
   if (profile.elevatedFirst) {
     if (alongM <= profile.rampStartM) return 1
@@ -416,6 +445,7 @@ function buildTrackMetric(
     lon: number
     elevation?: 'elevated' | 'underground'
   }>,
+  atGrade = false,
 ): TrackMetric | null {
   if (path.length < 2) return null
   const pts: Array<Vec> = path.map(([lat, lon]) => [lon, lat])
@@ -425,7 +455,9 @@ function buildTrackMetric(
     cumM.push(cumM[i - 1] + metres(pts[i - 1], pts[i], k))
   }
   if (cumM[cumM.length - 1] <= 1) return null
-  const elevationProfile = buildElevationProfile(pts, k, stops)
+  const elevationProfile: TrackElevationProfile | undefined = atGrade
+    ? { elevatedFirst: false, rampStartM: 0, rampEndM: 0, atGrade: true }
+    : buildElevationProfile(pts, k, stops)
   return elevationProfile
     ? { pts, cumM, k, elevationProfile }
     : { pts, cumM, k }
@@ -437,8 +469,10 @@ export function buildTrackMetricMap(
 ): Map<string, TrackMetric> {
   const out = new Map<string, TrackMetric>()
   for (const r of routes) {
+    const mode = inferRailMode(r.operator, r.route_code)
+    const atGrade = mode === 'krl' || mode === 'whoosh'
     r.directions.forEach((d, dirIdx) => {
-      const metric = buildTrackMetric(d.path, d.stops)
+      const metric = buildTrackMetric(d.path, d.stops, atGrade)
       if (!metric) return
       if (d.trip_id) out.set(`${r.route_code}|${d.trip_id}`, metric)
       if (d.headsign) out.set(`${r.route_code}|h:${d.headsign}`, metric)
@@ -569,15 +603,31 @@ export function sampleArticulatedCars(
   return cars
 }
 
-/** Looks up the cached TrackMetric for a train's trip, headsign, or corridor fallback. */
+/** Looks up the cached TrackMetric for a train, choosing the closest branch on loop routes. */
 export function resolveTrainTrack(
   train: LrtTrain,
   metrics: Map<string, TrackMetric>,
 ): TrackMetric | null {
+  if (train.trip_id) {
+    const exact = metrics.get(`${train.route_code}|${train.trip_id}`)
+    if (exact) return exact
+  }
+  const at: Vec = [train.longitude, train.latitude]
+  const branchPrefix = `${train.route_code}|#`
+  let best: TrackMetric | null = null
+  let bestOff = Infinity
+  if (Number.isFinite(at[0]) && Number.isFinite(at[1])) {
+    for (const [key, metric] of metrics) {
+      if (!key.startsWith(branchPrefix)) continue
+      const off = projectOnLine(metric.pts, at, metric.k).off
+      if (off < bestOff) {
+        bestOff = off
+        best = metric
+      }
+    }
+    if (best) return best
+  }
   return (
-    (train.trip_id
-      ? metrics.get(`${train.route_code}|${train.trip_id}`)
-      : undefined) ??
     (train.trip_headsign
       ? metrics.get(`${train.route_code}|h:${train.trip_headsign}`)
       : undefined) ??
@@ -642,7 +692,12 @@ export function buildTrailsGeoJSON(
     const p = entry.feature.properties
     const c = entry.feature.geometry.coordinates
     const track = resolveTrainTrack(entry.train, metrics)
-    const carCount = p.kind === 'lrt_jabodebek' || p.kind === 'mrt' ? 6 : 2
+    const carCount =
+      p.kind === 'krl' || p.kind === 'whoosh'
+        ? 8
+        : p.kind === 'lrt_jabodebek' || p.kind === 'mrt'
+          ? 6
+          : 2
     const pts = sampleRearTrail(
       [c[0], c[1]],
       p.bearing,
@@ -754,6 +809,8 @@ export function buildViaductGeoJSON(routes: Array<LrtRoute>): {
 
   routes.forEach((r, routeIdx) => {
     if (r.directions.length === 0) return
+    const mode = inferRailMode(r.operator, r.route_code)
+    if (mode === 'krl' || mode === 'whoosh') return
     const dir = r.directions[0]
     const raw = dir.path
     if (raw.length < 2) return
@@ -761,7 +818,7 @@ export function buildViaductGeoJSON(routes: Array<LrtRoute>): {
     const metric = buildTrackMetric(raw, dir.stops)
     const profile = metric?.elevationProfile
     if (metric && profile) {
-      if (profile.allUnderground) return
+      if (profile.atGrade || profile.allUnderground) return
       const total = metric.cumM[metric.cumM.length - 1]
       flipped = profile.elevatedFirst
         ? sliceTrackPath(metric, 0, profile.rampStartM)
@@ -1022,7 +1079,7 @@ export function stationCard(
   routes: Array<LrtRoute>,
   dark: boolean,
   onPickRoute?: (code: string) => void,
-  stationMode: 'lrt' | 'mrt' = 'lrt',
+  stationMode: RailMode = 'lrt',
   elevation?: 'elevated' | 'underground',
 ) {
   const el = document.createElement('div')
@@ -1034,6 +1091,10 @@ export function stationCard(
     else if (elevation === 'underground') parts.push('Bawah Tanah')
     if (hasPid) parts.push('PID')
     kind.textContent = parts.join(' · ')
+  } else if (stationMode === 'whoosh') {
+    kind.textContent = `Stasiun Whoosh · ${operator}${hasPid ? ' · PID' : ''}`
+  } else if (stationMode === 'krl') {
+    kind.textContent = `Stasiun KRL · ${operator}${hasPid ? ' · PID' : ''}`
   } else {
     kind.textContent = `Stasiun LRT · ${operator}${hasPid ? ' · PID' : ''}`
   }
@@ -1184,6 +1245,8 @@ export function applyLrtLayerPalette(
 
   const stationStroke = isDark ? '#e2e8f0' : '#1f2937'
   const mrtStationStroke = isDark ? liftColorForDark('#CA2047') : '#CA2047'
+  const krlStationStroke = isDark ? liftColorForDark('#E3222B') : '#E3222B'
+  const whooshStationStroke = isDark ? liftColorForDark('#C7202B') : '#C7202B'
   setPaint(
     'lrt-viaduct-piers',
     'fill-extrusion-color',
@@ -1196,9 +1259,14 @@ export function applyLrtLayerPalette(
   )
   setPaint('lrt-stops', 'circle-color', palette.stopFill)
   setPaint('lrt-stops', 'circle-stroke-color', [
-    'case',
-    ['==', ['get', 'mode'], 'mrt'],
+    'match',
+    ['get', 'mode'],
+    'mrt',
     mrtStationStroke,
+    'krl',
+    krlStationStroke,
+    'whoosh',
+    whooshStationStroke,
     stationStroke,
   ])
   setPaint('lrt-stop-label', 'text-color', palette.stopText)

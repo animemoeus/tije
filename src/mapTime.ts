@@ -337,7 +337,7 @@ export function contrastTextForHex(hex: string): string {
     0.2126 * srgbToLinear(r) +
     0.7152 * srgbToLinear(g) +
     0.0722 * srgbToLinear(b)
-  return relLum > 0.42 ? '#0b1220' : '#ffffff'
+  return relLum > 0.3 ? '#0b1220' : '#ffffff'
 }
 
 /** Resolves background and text colors for route badges under light or dark UI polarity. */

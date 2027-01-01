@@ -12,7 +12,13 @@ import 'maplibre-gl/dist/maplibre-gl.css'
 // maplibre resolves its worker next to its own module, which breaks once Vite
 // pre-bundles it; let Vite bundle the worker and hand maplibre the URL.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
-import { API, LRT_OPERATORS, MRT_OPERATORS, splitServiceTypes } from '#/api'
+import {
+  API,
+  LRT_OPERATORS,
+  MRT_OPERATORS,
+  RAIL_OPERATORS,
+  splitServiceTypes,
+} from '#/api'
 import {
   DAY_MINUTES,
   DEFAULT_MAP_MODE,
@@ -58,6 +64,7 @@ import {
   buildTrailsGeoJSON,
   buildViaductGeoJSON,
   hexColor,
+  inferRailMode,
   lrtBadgeMetrics,
   lrtRoutesToGeoJSON,
   lrtStopsToGeoJSON,
@@ -74,6 +81,7 @@ import type {
   LrtRoute,
   LrtStop,
   LrtTrain,
+  RailMode,
   StopEtaResponse,
   TrackMetric,
   TrainFeature,
@@ -132,11 +140,10 @@ type RouteLike = {
   }>
 }
 type SelectedVehicle =
-  | { kind: 'bus'; id: string }
-  | { kind: 'train'; id: string; mode: 'lrt' | 'mrt' }
+  { kind: 'bus'; id: string } | { kind: 'train'; id: string; mode: RailMode }
 type VehiclePickerItem = {
   kind: 'bus' | 'train'
-  mode?: 'lrt' | 'mrt'
+  mode?: RailMode
   no: string
   code: string
   headsign: string
@@ -1257,21 +1264,27 @@ export function RouteMap({
   const [typeList, setTypeList] = useState<Array<RouteType>>([])
   const [lrtOperatorList, setLrtOperatorList] = useState<Array<LrtOperator>>([])
   const [mrtOperatorList, setMrtOperatorList] = useState<Array<LrtOperator>>([])
+  const [railOperatorList, setRailOperatorList] = useState<Array<LrtOperator>>(
+    [],
+  )
   const [status, setStatus] = useState<'loading' | 'error' | 'done'>('loading')
   const [attempt, setAttempt] = useState(0)
   const [count, setCount] = useState(0)
   const [tjRouteCodes, setTjRouteCodes] = useState<Set<string>>(new Set())
   const [lrtRouteCodes, setLrtRouteCodes] = useState<Set<string>>(new Set())
   const [mrtRouteCodes, setMrtRouteCodes] = useState<Set<string>>(new Set())
+  const [railRouteCodes, setRailRouteCodes] = useState<Set<string>>(new Set())
   const allRouteCodes = useMemo(() => {
     const combined = new Set<string>(tjRouteCodes)
     for (const code of lrtRouteCodes) combined.add(code)
     for (const code of mrtRouteCodes) combined.add(code)
+    for (const code of railRouteCodes) combined.add(code)
     return combined
-  }, [tjRouteCodes, lrtRouteCodes, mrtRouteCodes])
+  }, [tjRouteCodes, lrtRouteCodes, mrtRouteCodes, railRouteCodes])
   const fleetRef = useRef(new Map<string, Bus>())
   const lrtFleetRef = useRef(new Map<string, LrtTrain>())
   const mrtFleetRef = useRef(new Map<string, LrtTrain>())
+  const railFleetRef = useRef(new Map<string, LrtTrain>())
   const busFeatures = useRef(
     new Map<string, { feature: BusFeature; bus: Bus }>(),
   )
@@ -1299,6 +1312,9 @@ export function RouteMap({
   const [mrtFeed, setMrtFeed] = useState<'connecting' | 'open' | 'closed'>(
     'connecting',
   )
+  const [trainApiFeed, setTrainApiFeed] = useState<
+    'connecting' | 'open' | 'closed'
+  >('connecting')
   // Gate live train counts until each rail SSE snapshot arrives.
   const [lrtHasSnapshot, setLrtHasSnapshot] = useState(false)
   const lrtHasSnapshotRef = useRef(false)
@@ -1306,6 +1322,9 @@ export function RouteMap({
   const [mrtHasSnapshot, setMrtHasSnapshot] = useState(false)
   const mrtHasSnapshotRef = useRef(false)
   mrtHasSnapshotRef.current = mrtHasSnapshot
+  const [trainHasSnapshot, setTrainHasSnapshot] = useState(false)
+  const trainHasSnapshotRef = useRef(false)
+  trainHasSnapshotRef.current = trainHasSnapshot
   const [selectedVehicle, setSelectedVehicle] =
     useState<SelectedVehicle | null>(null)
   const selectedVehicleRef = useRef<SelectedVehicle | null>(null)
@@ -1354,9 +1373,11 @@ export function RouteMap({
   const [routeList, setRouteList] = useState<Array<Route>>([])
   const [lrtRouteList, setLrtRouteList] = useState<Array<LrtRoute>>([])
   const [mrtRouteList, setMrtRouteList] = useState<Array<LrtRoute>>([])
+  const [railRouteList, setRailRouteList] = useState<Array<LrtRoute>>([])
   const stopsRef = useRef<Array<Stop>>([])
   const lrtStopsRef = useRef<Array<LrtStop>>([])
   const mrtStopsRef = useRef<Array<LrtStop>>([])
+  const trainStopsRef = useRef<Array<LrtStop>>([])
   // Phone tab bar: 'map' leaves the map clear, the others open their sheet.
   const [tab, setTab] = useState<'map' | 'filter' | 'info' | 'chat'>('map')
   // The sheet's last tab, still shown while the sheet slides away to the map.
@@ -1824,6 +1845,12 @@ export function RouteMap({
     const codes = [...mrtRouteCodes].sort().join(',')
     return `${API}/mrt/trains?routes=${encodeURIComponent(codes)}`
   }, [serviceFilter.mrtEnabled, serviceFilter.mrtAll, mrtRouteCodes])
+  const railFeedUrl = useMemo(() => {
+    if (!serviceFilter.railEnabled || !railRouteCodes.size) return ''
+    if (serviceFilter.railAll) return `${API}/rail/trains`
+    const codes = [...railRouteCodes].sort().join(',')
+    return `${API}/rail/trains?routes=${encodeURIComponent(codes)}`
+  }, [serviceFilter.railEnabled, serviceFilter.railAll, railRouteCodes])
 
   /** Suppresses synthetic map click events fired right after dragging ends. */
   const markDragClickSuppressed = useCallback((scheduleClear = false) => {
@@ -3031,8 +3058,12 @@ export function RouteMap({
                 const t = entry.train
                 const c = entry.feature.geometry.coordinates
                 const track = resolveTrainTrack(t, metrics)
-                const carCount =
-                  p.kind === 'lrt_jabodebek' || p.kind === 'mrt' ? 6 : 2
+                const isAtGrade = p.kind === 'krl' || p.kind === 'whoosh'
+                const carCount = isAtGrade
+                  ? 8
+                  : p.kind === 'lrt_jabodebek' || p.kind === 'mrt'
+                    ? 6
+                    : 2
                 const cars = sampleArticulatedCars(
                   [c[0], c[1]],
                   p.bearing,
@@ -3040,8 +3071,9 @@ export function RouteMap({
                   carCount,
                   visualScale,
                 )
-                const trainElevationFactor =
-                  cars[Math.floor(cars.length / 2)]?.elevationFactor ?? 1
+                const trainElevationFactor = isAtGrade
+                  ? 0
+                  : (cars[Math.floor(cars.length / 2)]?.elevationFactor ?? 1)
                 const trail =
                   t.vehicle_status === 'in_transit'
                     ? sampleRearTrail(
@@ -3330,7 +3362,9 @@ export function RouteMap({
             seen.add(key)
             items.push({
               kind: 'train',
-              mode: entry.train.mode ?? 'lrt',
+              mode:
+                entry.train.mode ??
+                inferRailMode(entry.train.operator, entry.train.route_code),
               no: parsed.id,
               code: p.code,
               headsign: p.headsign,
@@ -3350,9 +3384,17 @@ export function RouteMap({
           const key = `train:${no}`
           if (!no || seen.has(key)) continue
           seen.add(key)
+          const rawMode = String(p.mode ?? '')
+          const itemMode: RailMode =
+            rawMode === 'mrt' ||
+            rawMode === 'krl' ||
+            rawMode === 'whoosh' ||
+            rawMode === 'lrt'
+              ? rawMode
+              : inferRailMode(undefined, String(p.code ?? ''))
           items.push({
             kind: 'train',
-            mode: p.mode === 'mrt' ? 'mrt' : 'lrt',
+            mode: itemMode,
             no,
             code: String(p.code ?? ''),
             headsign: String(p.headsign ?? ''),
@@ -3451,7 +3493,7 @@ export function RouteMap({
           if (stopPopup === opened) focus?.setData(toGeoJSON([]))
         })
       }
-      /** Highlights an LRT or MRT station and opens its live ETA card refreshed every 30s. */
+      /** Highlights a rail station and opens its live ETA card refreshed every 30s. */
       const showLrtStationPopup = (
         at: [number, number],
         stopId: string,
@@ -3459,7 +3501,7 @@ export function RouteMap({
         operator: string,
         hasPid: boolean,
         codes: Array<string>,
-        stationMode: 'lrt' | 'mrt' = 'lrt',
+        stationMode: RailMode = 'lrt',
         elevation?: 'elevated' | 'underground',
       ) => {
         vehiclePopup?.remove()
@@ -3491,7 +3533,12 @@ export function RouteMap({
         )
         const opened = popup(at, el, 14)
         stopPopup = opened
-        const etaPrefix = stationMode === 'mrt' ? '/mrt' : '/lrt'
+        const etaPrefix =
+          stationMode === 'mrt'
+            ? '/mrt'
+            : stationMode === 'krl' || stationMode === 'whoosh'
+              ? '/rail'
+              : '/lrt'
 
         /** Fetches live station ETA and renders arrival rows inside the popup. */
         const loadEta = () => {
@@ -3550,8 +3597,8 @@ export function RouteMap({
         )
       }
       openLrtStationPopupRef.current = (stop) => {
-        const stationMode: 'lrt' | 'mrt' =
-          stop.mode === 'mrt' || stop.type === 'mrt_station' ? 'mrt' : 'lrt'
+        const stationMode: RailMode =
+          stop.mode ?? inferRailMode(stop.operator, stop.routes[0], stop.type)
         showLrtStationPopup(
           [stop.lon, stop.lat],
           stop.stop_id,
@@ -3570,10 +3617,18 @@ export function RouteMap({
         if (f?.geometry.type !== 'Point') return
         const stopId = String(f.properties.stop_id ?? '')
         if (!stopId) return
-        const stationMode: 'lrt' | 'mrt' =
-          f.properties.mode === 'mrt' || f.properties.type === 'mrt_station'
-            ? 'mrt'
-            : 'lrt'
+        const rawMode = String(f.properties.mode ?? '')
+        const stationMode: RailMode =
+          rawMode === 'mrt' ||
+          rawMode === 'krl' ||
+          rawMode === 'whoosh' ||
+          rawMode === 'lrt'
+            ? rawMode
+            : inferRailMode(
+                String(f.properties.operator ?? ''),
+                String(f.properties.routes ?? '').split(',')[0],
+                String(f.properties.type ?? ''),
+              )
         const rawElev = String(f.properties.elevation ?? '')
         const elevation =
           rawElev === 'elevated' || rawElev === 'underground'
@@ -3585,7 +3640,13 @@ export function RouteMap({
           String(f.properties.name ?? ''),
           String(
             f.properties.operator ??
-              (stationMode === 'mrt' ? 'MRT Jakarta' : 'LRT'),
+              (stationMode === 'mrt'
+                ? 'MRT Jakarta'
+                : stationMode === 'whoosh'
+                  ? 'Whoosh'
+                  : stationMode === 'krl'
+                    ? 'KRL Commuter Line'
+                    : 'LRT'),
           ),
           Boolean(f.properties.has_pid),
           String(f.properties.routes ?? '')
@@ -3636,7 +3697,7 @@ export function RouteMap({
         vehiclePopup = null
         const pickItem = (item: {
           kind: 'bus' | 'train'
-          mode?: 'lrt' | 'mrt'
+          mode?: RailMode
           no: string
         }) => {
           const cur = selectedVehicleRef.current
@@ -4095,6 +4156,111 @@ export function RouteMap({
     }
   }, [mrtFeedUrl, selectVehicle])
 
+  useEffect(() => {
+    if (!railFeedUrl) {
+      railFleetRef.current = new Map()
+      trainHasSnapshotRef.current = false
+      setTrainHasSnapshot(false)
+      setTrainApiFeed('connecting')
+      if (
+        selectedVehicleRef.current?.kind === 'train' &&
+        (selectedVehicleRef.current.mode === 'krl' ||
+          selectedVehicleRef.current.mode === 'whoosh')
+      ) {
+        selectVehicle(null)
+      }
+      syncTrains.current()
+      return
+    }
+    let es: EventSource | undefined
+    let retry: ReturnType<typeof setTimeout> | undefined
+    let closed = false
+    /** Opens an EventSource for /rail/trains and starts from a clean snapshot map. */
+    const connect = () => {
+      clearTimeout(retry)
+      retry = undefined
+      es?.close()
+      const fleet = new Map<string, LrtTrain>()
+      setTrainApiFeed('connecting')
+      trainHasSnapshotRef.current = false
+      setTrainHasSnapshot(false)
+      const source = new EventSource(railFeedUrl)
+      es = source
+      source.onopen = () => {
+        if (!closed && es === source) setTrainApiFeed('open')
+      }
+      source.onmessage = (e) => {
+        if (closed || es !== source) return
+        let msg: {
+          type: string
+          trains?: Array<LrtTrain>
+          upsert?: Array<Partial<LrtTrain> & { train_id: string }>
+          remove?: Array<string>
+        }
+        try {
+          msg = JSON.parse(String(e.data)) as typeof msg
+        } catch {
+          return
+        }
+        if (msg.type === 'snapshot' && msg.trains) {
+          fleet.clear()
+          for (const t of msg.trains) {
+            fleet.set(t.train_id, {
+              ...t,
+              mode: inferRailMode(t.operator, t.route_code),
+            })
+          }
+          trainHasSnapshotRef.current = true
+          setTrainHasSnapshot(true)
+        } else if (msg.type === 'delta') {
+          for (const id of msg.remove ?? []) fleet.delete(id)
+          for (const u of msg.upsert ?? []) {
+            const prev = fleet.get(u.train_id)
+            const merged = { ...prev, ...u } as LrtTrain
+            fleet.set(u.train_id, {
+              ...merged,
+              mode: inferRailMode(merged.operator, merged.route_code),
+            })
+          }
+        } else return
+        railFleetRef.current = fleet
+        syncTrains.current()
+      }
+      source.onerror = () => {
+        if (closed || es !== source) return
+        setTrainApiFeed('closed')
+        if (source.readyState === EventSource.CLOSED) {
+          source.close()
+          clearTimeout(retry)
+          retry = setTimeout(connect, 3000)
+        }
+      }
+    }
+    /** Reconnects when the browser regains network connectivity. */
+    const onOnline = () => {
+      if (!closed && es?.readyState !== EventSource.OPEN) connect()
+    }
+    /** Reconnects when a hidden tab becomes visible again after a drop. */
+    const onVisibility = () => {
+      if (
+        !closed &&
+        document.visibilityState === 'visible' &&
+        es?.readyState !== EventSource.OPEN
+      )
+        connect()
+    }
+    connect()
+    window.addEventListener('online', onOnline)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      closed = true
+      clearTimeout(retry)
+      window.removeEventListener('online', onOnline)
+      document.removeEventListener('visibilitychange', onVisibility)
+      es?.close()
+    }
+  }, [railFeedUrl, selectVehicle])
+
   // Picked routes currently loaded; picks from disabled services stay in the URL until re-enabled.
   const pickKey = routes.filter((c) => allRouteCodes.has(c)).join(',')
   const picked = useMemo(
@@ -4109,6 +4275,8 @@ export function RouteMap({
   lrtRouteCodesRef.current = lrtRouteCodes
   const mrtRouteCodesRef = useRef(mrtRouteCodes)
   mrtRouteCodesRef.current = mrtRouteCodes
+  const railRouteCodesRef = useRef(railRouteCodes)
+  railRouteCodesRef.current = railRouteCodes
   const focusRef = useRef<{
     vehicle: SelectedVehicle | null
     color: string
@@ -4704,16 +4872,18 @@ export function RouteMap({
     ensureAnimLoop.current()
   }
 
-  /** Syncs live LRT and MRT fleets to counts, trails, focus line, and MapLibre via updateData. */
+  /** Syncs live LRT, MRT, KRL, and Whoosh fleets to counts, trails, focus line, and MapLibre via updateData. */
   syncTrains.current = () => {
     const lrtCodes = lrtRouteCodesRef.current
     const mrtCodes = mrtRouteCodesRef.current
+    const trainCodes = railRouteCodesRef.current
     const pick = pickedRef.current
     const perRoute = new Map<string, number>()
     const shown: Array<LrtTrain> = []
-    for (const [fleet, codes, mode] of [
+    for (const [fleet, codes, defaultMode] of [
       [lrtFleetRef.current, lrtCodes, 'lrt'],
       [mrtFleetRef.current, mrtCodes, 'mrt'],
+      [railFleetRef.current, trainCodes, 'krl'],
     ] as const) {
       for (const t of fleet.values()) {
         if (!codes.has(t.route_code)) continue
@@ -4722,7 +4892,17 @@ export function RouteMap({
         }
         perRoute.set(t.route_code, (perRoute.get(t.route_code) ?? 0) + 1)
         if (!pick.size || pick.has(t.route_code)) {
-          shown.push(t.mode ? t : { ...t, mode })
+          shown.push(
+            t.mode
+              ? t
+              : {
+                  ...t,
+                  mode:
+                    defaultMode === 'krl'
+                      ? inferRailMode(t.operator, t.route_code)
+                      : defaultMode,
+                },
+          )
         }
       }
     }
@@ -4744,7 +4924,9 @@ export function RouteMap({
       sel?.kind === 'train' &&
       (sel.mode === 'mrt'
         ? mrtHasSnapshotRef.current
-        : lrtHasSnapshotRef.current)
+        : sel.mode === 'krl' || sel.mode === 'whoosh'
+          ? trainHasSnapshotRef.current
+          : lrtHasSnapshotRef.current)
     if (
       selTrainId &&
       selSnapshotReady &&
@@ -4830,13 +5012,18 @@ export function RouteMap({
         if (coordChanged) existing.feature.geometry.coordinates = at
         const propDiffs: Array<{ key: string; value: unknown }> = []
         if (prev.route_code !== train.route_code || prev.mode !== train.mode) {
-          const mode: 'lrt' | 'mrt' =
-            train.mode ?? (train.route_code === 'M1' ? 'mrt' : 'lrt')
+          const mode: RailMode =
+            train.mode ?? inferRailMode(train.operator, train.route_code)
           const metrics = lrtBadgeMetrics(train.route_code)
-          const nextKind = classifyVehicle(
-            mode === 'mrt' ? 'MRT' : 'LRT',
-            train.route_code,
-          )
+          const vehicleType =
+            mode === 'whoosh'
+              ? 'Whoosh'
+              : mode === 'krl'
+                ? 'KRL'
+                : mode === 'mrt'
+                  ? 'MRT'
+                  : 'LRT'
+          const nextKind = classifyVehicle(vehicleType, train.route_code)
           Object.assign(existing.feature.properties, {
             code: train.route_code,
             label: train.route_code,
@@ -4930,7 +5117,13 @@ export function RouteMap({
       const focusColor = hexColor(focusTrain.route_color, '555555')
       const focusEntry = trainFeatures.current.get(selTrainId)
       applyFocusTripSources(
-        { kind: 'train', id: selTrainId, mode: focusTrain.mode ?? 'lrt' },
+        {
+          kind: 'train',
+          id: selTrainId,
+          mode:
+            focusTrain.mode ??
+            inferRailMode(focusTrain.operator, focusTrain.route_code),
+        },
         focusTrain.longitude,
         focusTrain.latitude,
         focusColor,
@@ -4953,7 +5146,14 @@ export function RouteMap({
 
   useEffect(() => {
     syncTrains.current()
-  }, [ready, lrtRouteCodes, mrtRouteCodes, pickKey, selectedKey])
+  }, [
+    ready,
+    lrtRouteCodes,
+    mrtRouteCodes,
+    railRouteCodes,
+    pickKey,
+    selectedKey,
+  ])
 
   const { perRoute: tjPerRoute, shown: shownBusCount } = busCounts
   const { perRoute: lrtPerRoute, shown: shownTrainCount } = trainCounts
@@ -5285,6 +5485,13 @@ export function RouteMap({
           setMrtOperatorList(d.operators.filter((o) => o.routes > 0))
       })
       .catch(() => {})
+    fetch(`${API}/rail/operators`, { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : Promise.reject(r)))
+      .then((d: { operators: Array<LrtOperator> }) => {
+        if (!ctrl.signal.aborted)
+          setRailOperatorList(d.operators.filter((o) => o.routes > 0))
+      })
+      .catch(() => {})
     return () => ctrl.abort()
   }, [attempt])
 
@@ -5341,81 +5548,115 @@ export function RouteMap({
         )
       : Promise.resolve({ routes: [] as Array<LrtRoute> })
 
-    void Promise.allSettled([tjPromise, lrtPromise, mrtPromise]).then(
-      ([tjRes, lrtRes, mrtRes]) => {
-        if (ctrl.signal.aborted) return
-        const tjFailed = sf.tjEnabled && tjRes.status === 'rejected'
-        const lrtFailed = sf.lrtEnabled && lrtRes.status === 'rejected'
-        const mrtFailed = sf.mrtEnabled && mrtRes.status === 'rejected'
-        const enabledCount =
-          Number(sf.tjEnabled) + Number(sf.lrtEnabled) + Number(sf.mrtEnabled)
-        const failedCount =
-          Number(tjFailed) + Number(lrtFailed) + Number(mrtFailed)
-        if (enabledCount > 0 && failedCount === enabledCount) {
-          setStatus('error')
-          return
-        }
-        const nextTjRoutes =
-          tjRes.status === 'fulfilled' ? tjRes.value.routes : []
-        const nextLrtRoutes =
-          lrtRes.status === 'fulfilled' ? lrtRes.value.routes : []
-        const nextMrtRoutes =
-          mrtRes.status === 'fulfilled' ? mrtRes.value.routes : []
-        const failedLabels = [
-          tjFailed ? 'Transjakarta' : '',
-          lrtFailed ? 'LRT' : '',
-          mrtFailed ? 'MRT' : '',
-        ].filter(Boolean)
-        if (failedLabels.length > 0) {
-          setNotice(
-            `Data koridor ${failedLabels.join(' & ')} gagal dimuat. Menampilkan layanan lain.`,
-          )
-        }
-        const nextRailRoutes = [...nextLrtRoutes, ...nextMrtRoutes]
-        routesRef.current = nextTjRoutes
-        lrtRoutesRef.current = nextLrtRoutes
-        mrtRoutesRef.current = nextMrtRoutes
-        railRoutesRef.current = nextRailRoutes
-        trackMetricsRef.current = buildTrackMetricMap(nextRailRoutes)
-        setRouteList(nextTjRoutes)
-        setLrtRouteList(nextLrtRoutes)
-        setMrtRouteList(nextMrtRoutes)
-        const m = map.current
-        if (m) {
-          const curSel = selectedVehicleRef.current
-          const curDim = followVehicleRef.current
-            ? FOLLOW_DIM_BUS_OPACITY
-            : DIM_BUS_OPACITY
-          applyRouteAndBusGlow(m, paletteRef.current, {
-            hasSelectedBus: curSel !== null,
-            selectedBusId: curSel?.kind === 'bus' ? curSel.id : '__none__',
-            hasPickedRoutes: pickedRef.current.size > 0,
-            pickedRouteOpacity: PICKED_ROUTE_OPACITY,
-            dimBusOpacity: curDim,
-            bus3DZoom: VEHICLE_3D_ZOOM,
-          })
-          applyLrtLayerPalette(m, paletteRef.current, {
-            hasSelection: curSel !== null,
-            selectedTrainId: curSel?.kind === 'train' ? curSel.id : null,
-            dimOpacity: curDim,
-          })
-        }
-        const b = boundsAround([...nextTjRoutes, ...nextRailRoutes], 5)
-        if (m && b) {
-          m.setMaxBounds(b)
-          m.fitBounds(b, {
-            padding: 0,
-            duration: 600,
-            bearing: m.getBearing(),
-          })
-        }
-        setCount(nextTjRoutes.length + nextRailRoutes.length)
-        setTjRouteCodes(new Set(nextTjRoutes.map((r) => r.route_code)))
-        setLrtRouteCodes(new Set(nextLrtRoutes.map((r) => r.route_code)))
-        setMrtRouteCodes(new Set(nextMrtRoutes.map((r) => r.route_code)))
-        setStatus('done')
-      },
-    )
+    const railPromise = sf.railEnabled
+      ? fetch(
+          `${API}/rail/routes${
+            sf.railAll
+              ? ''
+              : `?operator=${encodeURIComponent(sf.railOperators.join(','))}`
+          }`,
+          { signal: ctrl.signal },
+        ).then((r) =>
+          r.ok
+            ? (r.json() as Promise<{ routes: Array<LrtRoute> }>)
+            : Promise.reject(r),
+        )
+      : Promise.resolve({ routes: [] as Array<LrtRoute> })
+
+    void Promise.allSettled([
+      tjPromise,
+      lrtPromise,
+      mrtPromise,
+      railPromise,
+    ]).then(([tjRes, lrtRes, mrtRes, railRes]) => {
+      if (ctrl.signal.aborted) return
+      const tjFailed = sf.tjEnabled && tjRes.status === 'rejected'
+      const lrtFailed = sf.lrtEnabled && lrtRes.status === 'rejected'
+      const mrtFailed = sf.mrtEnabled && mrtRes.status === 'rejected'
+      const trainFailed = sf.railEnabled && railRes.status === 'rejected'
+      const enabledCount =
+        Number(sf.tjEnabled) +
+        Number(sf.lrtEnabled) +
+        Number(sf.mrtEnabled) +
+        Number(sf.railEnabled)
+      const failedCount =
+        Number(tjFailed) +
+        Number(lrtFailed) +
+        Number(mrtFailed) +
+        Number(trainFailed)
+      if (enabledCount > 0 && failedCount === enabledCount) {
+        setStatus('error')
+        return
+      }
+      const nextTjRoutes =
+        tjRes.status === 'fulfilled' ? tjRes.value.routes : []
+      const nextLrtRoutes =
+        lrtRes.status === 'fulfilled' ? lrtRes.value.routes : []
+      const nextMrtRoutes =
+        mrtRes.status === 'fulfilled' ? mrtRes.value.routes : []
+      const nextTrainRoutes =
+        railRes.status === 'fulfilled' ? railRes.value.routes : []
+      const failedLabels = [
+        tjFailed ? 'Transjakarta' : '',
+        lrtFailed ? 'LRT' : '',
+        mrtFailed ? 'MRT' : '',
+        trainFailed ? 'Kereta Api' : '',
+      ].filter(Boolean)
+      if (failedLabels.length > 0) {
+        setNotice(
+          `Data koridor ${failedLabels.join(' & ')} gagal dimuat. Menampilkan layanan lain.`,
+        )
+      }
+      const nextRailRoutes = [
+        ...nextLrtRoutes,
+        ...nextMrtRoutes,
+        ...nextTrainRoutes,
+      ]
+      routesRef.current = nextTjRoutes
+      lrtRoutesRef.current = nextLrtRoutes
+      mrtRoutesRef.current = nextMrtRoutes
+      railRoutesRef.current = nextRailRoutes
+      trackMetricsRef.current = buildTrackMetricMap(nextRailRoutes)
+      setRouteList(nextTjRoutes)
+      setLrtRouteList(nextLrtRoutes)
+      setMrtRouteList(nextMrtRoutes)
+      setRailRouteList(nextTrainRoutes)
+      const m = map.current
+      if (m) {
+        const curSel = selectedVehicleRef.current
+        const curDim = followVehicleRef.current
+          ? FOLLOW_DIM_BUS_OPACITY
+          : DIM_BUS_OPACITY
+        applyRouteAndBusGlow(m, paletteRef.current, {
+          hasSelectedBus: curSel !== null,
+          selectedBusId: curSel?.kind === 'bus' ? curSel.id : '__none__',
+          hasPickedRoutes: pickedRef.current.size > 0,
+          pickedRouteOpacity: PICKED_ROUTE_OPACITY,
+          dimBusOpacity: curDim,
+          bus3DZoom: VEHICLE_3D_ZOOM,
+        })
+        applyLrtLayerPalette(m, paletteRef.current, {
+          hasSelection: curSel !== null,
+          selectedTrainId: curSel?.kind === 'train' ? curSel.id : null,
+          dimOpacity: curDim,
+        })
+      }
+      const b = boundsAround([...nextTjRoutes, ...nextRailRoutes], 5)
+      if (m && b) {
+        m.setMaxBounds(b)
+        m.fitBounds(b, {
+          padding: 0,
+          duration: 600,
+          bearing: m.getBearing(),
+        })
+      }
+      setCount(nextTjRoutes.length + nextRailRoutes.length)
+      setTjRouteCodes(new Set(nextTjRoutes.map((r) => r.route_code)))
+      setLrtRouteCodes(new Set(nextLrtRoutes.map((r) => r.route_code)))
+      setMrtRouteCodes(new Set(nextMrtRoutes.map((r) => r.route_code)))
+      setRailRouteCodes(new Set(nextTrainRoutes.map((r) => r.route_code)))
+      setStatus('done')
+    })
     return () => ctrl.abort()
   }, [ready, typeKey, attempt])
 
@@ -5430,7 +5671,11 @@ export function RouteMap({
           : stopsRef.current,
       ),
     )
-    const railStops = [...lrtStopsRef.current, ...mrtStopsRef.current]
+    const railStops = [
+      ...lrtStopsRef.current,
+      ...mrtStopsRef.current,
+      ...trainStopsRef.current,
+    ]
     m?.getSource<GeoJSONSource>('lrt-stops')?.setData(
       lrtStopsToGeoJSON(
         pick.size
@@ -5475,7 +5720,7 @@ export function RouteMap({
     const visibleTj = picked.size
       ? routeList.filter((r) => picked.has(r.route_code))
       : routeList
-    const railAll = [...lrtRouteList, ...mrtRouteList]
+    const railAll = [...lrtRouteList, ...mrtRouteList, ...railRouteList]
     const visibleRail = picked.size
       ? railAll.filter((r) => picked.has(r.route_code))
       : railAll
@@ -5495,7 +5740,7 @@ export function RouteMap({
       viaductRef.current.deck,
     )
     drawStops()
-  }, [ready, routeList, lrtRouteList, mrtRouteList, pickKey])
+  }, [ready, routeList, lrtRouteList, mrtRouteList, railRouteList, pickKey])
 
   // Frame newly picked routes on the map without re-flying on style theme swaps.
   useEffect(() => {
@@ -5503,7 +5748,7 @@ export function RouteMap({
     if (!m || !ready || !picked.size) return
     if (tab !== 'map' && !wide) framePending.current = true
     else framePick()
-  }, [ready, routeList, lrtRouteList, mrtRouteList, pickKey])
+  }, [ready, routeList, lrtRouteList, mrtRouteList, railRouteList, pickKey])
 
   useEffect(() => {
     if (tab !== 'map' || !framePending.current) return
@@ -5537,7 +5782,10 @@ export function RouteMap({
     if (!sf.mrtEnabled) {
       mrtStopsRef.current = []
     }
-    if (!sf.lrtEnabled && !sf.mrtEnabled) {
+    if (!sf.railEnabled) {
+      trainStopsRef.current = []
+    }
+    if (!sf.lrtEnabled && !sf.mrtEnabled && !sf.railEnabled) {
       m.getSource<GeoJSONSource>('lrt-stops')?.setData(lrtStopsToGeoJSON([]))
     }
     if (!showStops && !searchOpen) return
@@ -5545,7 +5793,8 @@ export function RouteMap({
       !showStops &&
       (!sf.tjEnabled || stopsRef.current.length > 0) &&
       (!sf.lrtEnabled || lrtStopsRef.current.length > 0) &&
-      (!sf.mrtEnabled || mrtStopsRef.current.length > 0)
+      (!sf.mrtEnabled || mrtStopsRef.current.length > 0) &&
+      (!sf.railEnabled || trainStopsRef.current.length > 0)
     ) {
       return
     }
@@ -5591,9 +5840,28 @@ export function RouteMap({
             : Promise.reject(r),
         )
       : Promise.resolve({ stops: [] as Array<LrtStop> })
+    const trainStopsReq = sf.railEnabled
+      ? fetch(
+          `${API}/rail/stops${
+            sf.railAll
+              ? ''
+              : `?operator=${encodeURIComponent(sf.railOperators.join(','))}`
+          }`,
+          { signal: ctrl.signal },
+        ).then((r) =>
+          r.ok
+            ? (r.json() as Promise<{ stops: Array<LrtStop> }>)
+            : Promise.reject(r),
+        )
+      : Promise.resolve({ stops: [] as Array<LrtStop> })
 
-    void Promise.allSettled([tjStopsReq, lrtStopsReq, mrtStopsReq])
-      .then(([tjRes, lrtRes, mrtRes]) => {
+    void Promise.allSettled([
+      tjStopsReq,
+      lrtStopsReq,
+      mrtStopsReq,
+      trainStopsReq,
+    ])
+      .then(([tjRes, lrtRes, mrtRes, trainRes]) => {
         if (ctrl.signal.aborted) return
         if (tjRes.status === 'fulfilled') stopsRef.current = tjRes.value.stops
         if (lrtRes.status === 'fulfilled') {
@@ -5608,10 +5876,17 @@ export function RouteMap({
             mode: 'mrt' as const,
           }))
         }
+        if (trainRes.status === 'fulfilled') {
+          trainStopsRef.current = trainRes.value.stops.map((s) => ({
+            ...s,
+            mode: inferRailMode(s.operator, s.routes[0], s.type),
+          }))
+        }
         if (
           (sf.tjEnabled && tjRes.status === 'rejected') ||
           (sf.lrtEnabled && lrtRes.status === 'rejected') ||
-          (sf.mrtEnabled && mrtRes.status === 'rejected')
+          (sf.mrtEnabled && mrtRes.status === 'rejected') ||
+          (sf.railEnabled && trainRes.status === 'rejected')
         ) {
           setNotice('Sebagian daftar halte atau stasiun gagal dimuat.')
         }
@@ -5638,9 +5913,17 @@ export function RouteMap({
       zoom: Math.max(m.getZoom(), 16.5),
       duration,
     })
-    if (stop.type === 'lrt_station' || stop.type === 'mrt_station') {
+    if (
+      stop.type === 'lrt_station' ||
+      stop.type === 'mrt_station' ||
+      stop.type === 'train_station'
+    ) {
       const pool =
-        stop.type === 'mrt_station' ? mrtStopsRef.current : lrtStopsRef.current
+        stop.type === 'mrt_station'
+          ? mrtStopsRef.current
+          : stop.type === 'train_station'
+            ? trainStopsRef.current
+            : lrtStopsRef.current
       const matched = pool.find((s) => s.stop_id === stop.stop_id)
       if (matched) openLrtStationPopupRef.current?.(matched)
       return
@@ -5661,6 +5944,13 @@ export function RouteMap({
 
   const searchRoutes = useMemo<Array<SearchRouteItem>>(
     () => [
+      ...railRouteList.map((r) => ({
+        route_code: r.route_code,
+        route_name: r.route_name,
+        route_color: r.route_color,
+        route_text_color: r.route_text_color,
+        mode: inferRailMode(r.operator, r.route_code),
+      })),
       ...mrtRouteList.map((r) => ({
         route_code: r.route_code,
         route_name: r.route_name,
@@ -5683,11 +5973,16 @@ export function RouteMap({
         mode: 'tj' as const,
       })),
     ],
-    [mrtRouteList, lrtRouteList, routeList],
+    [railRouteList, mrtRouteList, lrtRouteList, routeList],
   )
   const searchStops = useMemo<Array<SearchStopItem>>(
-    () => [...mrtStopsRef.current, ...lrtStopsRef.current, ...stopsRef.current],
-    [routeList, lrtRouteList, mrtRouteList, stopsLoading],
+    () => [
+      ...trainStopsRef.current,
+      ...mrtStopsRef.current,
+      ...lrtStopsRef.current,
+      ...stopsRef.current,
+    ],
+    [routeList, lrtRouteList, mrtRouteList, railRouteList, stopsLoading],
   )
   const mergedPerRoute = useMemo(() => {
     const out = new Map<string, number>()
@@ -5723,10 +6018,14 @@ export function RouteMap({
   const mrtServiceNames = mrtOperatorList.length
     ? mrtOperatorList.map((o) => o.operator)
     : [...MRT_OPERATORS]
+  const trainServiceNames = railOperatorList.length
+    ? railOperatorList.map((o) => o.operator)
+    : [...RAIL_OPERATORS]
   const allServiceNames = [
     ...tjServiceNames,
     ...lrtServiceNames,
     ...mrtServiceNames,
+    ...trainServiceNames,
   ]
   const shown = types.length ? types : allServiceNames
   /** Adds or drops one service type or operator; picking every option collapses to "all". */
@@ -5737,7 +6036,8 @@ export function RouteMap({
     const allLoaded =
       typeList.length > 0 &&
       lrtOperatorList.length > 0 &&
-      mrtOperatorList.length > 0
+      mrtOperatorList.length > 0 &&
+      railOperatorList.length > 0
     onTypesChange(
       allLoaded && next.length === allServiceNames.length ? [] : next,
     )
@@ -5748,6 +6048,11 @@ export function RouteMap({
       picked.has(code)
         ? [...picked].filter((c) => c !== code)
         : [...picked, code],
+    )
+  const availableTrain = railRouteList
+    .filter((r) => lrtPerRoute.has(r.route_code) || picked.has(r.route_code))
+    .sort((a, b) =>
+      a.route_code.localeCompare(b.route_code, 'id', { numeric: true }),
     )
   const availableMrt = mrtRouteList
     .filter((r) => lrtPerRoute.has(r.route_code) || picked.has(r.route_code))
@@ -5764,21 +6069,37 @@ export function RouteMap({
     .sort((a, b) =>
       a.route_code.localeCompare(b.route_code, 'id', { numeric: true }),
     )
-  const available = [...availableMrt, ...availableLrt, ...availableTj]
+  const available = [
+    ...availableTrain,
+    ...availableMrt,
+    ...availableLrt,
+    ...availableTj,
+  ]
   const routeTotal = picked.size || count
   const pickedHasTj = [...picked].some((c) => tjRouteCodes.has(c))
   const pickedHasLrt = [...picked].some((c) => lrtRouteCodes.has(c))
   const pickedHasMrt = [...picked].some((c) => mrtRouteCodes.has(c))
+  const pickedHasTrain = [...picked].some((c) => railRouteCodes.has(c))
   const showingTj = serviceFilter.tjEnabled && (!picked.size || pickedHasTj)
   const showingLrt = serviceFilter.lrtEnabled && (!picked.size || pickedHasLrt)
   const showingMrt = serviceFilter.mrtEnabled && (!picked.size || pickedHasMrt)
-  const showingRail = showingLrt || showingMrt
+  const showingTrain =
+    serviceFilter.railEnabled && (!picked.size || pickedHasTrain)
+  const showingRail = showingLrt || showingMrt || showingTrain
   const railHasAnySnapshot =
-    (showingLrt && lrtHasSnapshot) || (showingMrt && mrtHasSnapshot)
+    (showingLrt && lrtHasSnapshot) ||
+    (showingMrt && mrtHasSnapshot) ||
+    (showingTrain && trainHasSnapshot)
   const railAnyFeedOpen =
-    (showingLrt && lrtFeed === 'open') || (showingMrt && mrtFeed === 'open')
-  const railLabel =
-    showingMrt && showingLrt ? 'MRT & LRT' : showingMrt ? 'MRT' : 'LRT'
+    (showingLrt && lrtFeed === 'open') ||
+    (showingMrt && mrtFeed === 'open') ||
+    (showingTrain && trainApiFeed === 'open')
+  const railLabels = [
+    showingTrain ? 'Kereta Api' : '',
+    showingMrt ? 'MRT' : '',
+    showingLrt ? 'LRT' : '',
+  ].filter(Boolean)
+  const railLabel = railLabels.join(' & ') || 'Kereta'
   /** Hides a panel section on phones unless tab `t` is open. */
   const onTab = (t: typeof sheet) => (sheet === t ? '' : 'max-md:hidden')
 
@@ -6001,6 +6322,7 @@ export function RouteMap({
   if (serviceFilter.tjEnabled) enabledFeedStates.push(feed)
   if (serviceFilter.lrtEnabled) enabledFeedStates.push(lrtFeed)
   if (serviceFilter.mrtEnabled) enabledFeedStates.push(mrtFeed)
+  if (serviceFilter.railEnabled) enabledFeedStates.push(trainApiFeed)
   const combinedFeed: 'connecting' | 'open' | 'closed' =
     enabledFeedStates.length > 0 && enabledFeedStates.every((s) => s === 'open')
       ? 'open'
@@ -6033,7 +6355,10 @@ export function RouteMap({
           : 'Menyambungkan…'}
     </p>
   )
-  const railEnabled = serviceFilter.lrtEnabled || serviceFilter.mrtEnabled
+  const railEnabled =
+    serviceFilter.lrtEnabled ||
+    serviceFilter.mrtEnabled ||
+    serviceFilter.railEnabled
   const attributionVariant = railEnabled ? 'combined' : 'transjakarta'
   const retry = (
     <button
@@ -6103,7 +6428,8 @@ export function RouteMap({
                 Tije
                 <span className="sr-only">
                   {' '}
-                  – Peta Live Bus Transjakarta, MRT &amp; LRT Real-Time
+                  – Peta Live Bus Transjakarta, MRT, LRT &amp; Kereta Api
+                  Real-Time
                 </span>
               </h1>
               <span
@@ -6115,7 +6441,7 @@ export function RouteMap({
               </span>
             </div>
             <p className="m-0 text-sm text-[var(--ink-soft)]">
-              Bus Transjakarta, MRT, dan LRT di peta
+              Bus Transjakarta, MRT, LRT &amp; Kereta Api di peta
             </p>
           </header>
 
@@ -6211,6 +6537,37 @@ export function RouteMap({
                   })}
                 </div>
               </div>
+              <div>
+                <p className="m-0 mb-1.5 text-xs font-semibold text-[var(--ink-soft)]">
+                  Kereta Api
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {trainServiceNames.map((opName) => {
+                    const opMeta = railOperatorList.find(
+                      (o) => o.operator === opName,
+                    )
+                    const on = shown.includes(opName)
+                    return (
+                      <label key={opName} className={chip}>
+                        <input
+                          type="checkbox"
+                          className="peer sr-only"
+                          checked={on}
+                          disabled={on && shown.length === 1}
+                          onChange={() => toggleType(opName)}
+                        />
+                        {tick}
+                        {opName}
+                        {opMeta && (
+                          <span className="font-medium tabular-nums opacity-70">
+                            {opMeta.routes}
+                          </span>
+                        )}
+                      </label>
+                    )
+                  })}
+                </div>
+              </div>
             </div>
           </fieldset>
 
@@ -6237,17 +6594,20 @@ export function RouteMap({
                 {available.map((r) => {
                   const isMrt = mrtRouteCodes.has(r.route_code)
                   const isLrt = lrtRouteCodes.has(r.route_code)
-                  const isRail = isMrt || isLrt
+                  const isTrain = railRouteCodes.has(r.route_code)
+                  const isRail = isMrt || isLrt || isTrain
                   const unitLabel = isRail ? 'kereta' : 'bus'
                   const showCount = isMrt
                     ? mrtHasSnapshot
                     : isLrt
                       ? lrtHasSnapshot
-                      : true
+                      : isTrain
+                        ? trainHasSnapshot
+                        : true
                   return (
                     <label
                       key={r.route_code}
-                      className={chip}
+                      className={`${chip} ${r.route_code.length > 4 ? 'col-span-2' : ''}`}
                       title={r.route_name}
                     >
                       <input
@@ -6258,7 +6618,7 @@ export function RouteMap({
                       />
                       {tick}
                       <span
-                        className="min-w-6 rounded-md px-1.5 text-center text-xs font-bold leading-5 tabular-nums"
+                        className="min-w-6 shrink-0 whitespace-nowrap rounded-md px-1.5 text-center text-xs font-bold leading-5 tabular-nums"
                         style={resolveRouteBadgeColors(
                           r.route_color,
                           r.route_text_color,
@@ -6353,11 +6713,13 @@ export function RouteMap({
               {railEnabled && (
                 <li>
                   Posisi kereta{' '}
-                  {serviceFilter.mrtEnabled && serviceFilter.lrtEnabled
-                    ? 'MRT dan LRT'
-                    : serviceFilter.mrtEnabled
-                      ? 'MRT'
-                      : 'LRT'}{' '}
+                  {[
+                    serviceFilter.mrtEnabled ? 'MRT' : '',
+                    serviceFilter.lrtEnabled ? 'LRT' : '',
+                    serviceFilter.railEnabled ? 'KRL/Whoosh' : '',
+                  ]
+                    .filter(Boolean)
+                    .join(', ')}{' '}
                   adalah estimasi jadwal GTFS yang dikalibrasi dengan PID
                   Kemenhub, bukan GPS langsung di kereta.
                 </li>
@@ -6369,13 +6731,20 @@ export function RouteMap({
                 Arter Tendean
               </span>
               . Bukan aplikasi resmi Transjakarta
-              {serviceFilter.mrtEnabled && serviceFilter.lrtEnabled
-                ? ', PT MRT Jakarta, PT LRT Jakarta, maupun PT KAI (LRT Jabodebek)'
-                : serviceFilter.mrtEnabled
-                  ? ' maupun PT MRT Jakarta'
-                  : serviceFilter.lrtEnabled
-                    ? ', PT LRT Jakarta, maupun PT KAI (LRT Jabodebek)'
-                    : ''}
+              {(() => {
+                const others = [
+                  serviceFilter.mrtEnabled ? 'PT MRT Jakarta' : '',
+                  serviceFilter.lrtEnabled
+                    ? 'PT LRT Jakarta, PT KAI (LRT Jabodebek)'
+                    : '',
+                  serviceFilter.railEnabled
+                    ? 'KAI Commuter, KCIC (Whoosh)'
+                    : '',
+                ].filter(Boolean)
+                if (!others.length) return ''
+                if (others.length === 1) return ` maupun ${others[0]}`
+                return `, ${others.slice(0, -1).join(', ')}, maupun ${others[others.length - 1]}`
+              })()}
               , dan tanpa dana APBN. Saran atau laporan:{' '}
               <a href="mailto:arter@tije.info" className="font-semibold">
                 arter@tije.info
@@ -6429,7 +6798,7 @@ export function RouteMap({
           // with h-full rather than absolute inset-0.
           className="h-full w-full"
           role="region"
-          aria-label="Peta rute Transjakarta, MRT, dan LRT"
+          aria-label="Peta rute Transjakarta, MRT, LRT, dan Kereta Api"
         />
         <SidebarToggleButton
           hidden={sidebarHidden}
@@ -6471,7 +6840,14 @@ export function RouteMap({
         {selectedVehicle?.kind === 'train' && (
           <LrtTrainInfo
             trainId={selectedVehicle.id}
-            apiPrefix={selectedVehicle.mode === 'mrt' ? '/mrt' : '/lrt'}
+            apiPrefix={
+              selectedVehicle.mode === 'mrt'
+                ? '/mrt'
+                : selectedVehicle.mode === 'krl' ||
+                    selectedVehicle.mode === 'whoosh'
+                  ? '/rail'
+                  : '/lrt'
+            }
             dark={palette.uiTone === 'dark'}
             following={followVehicle}
             onToggleFollow={toggleFollowVehicle}

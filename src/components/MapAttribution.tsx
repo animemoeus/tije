@@ -14,7 +14,7 @@ export function AttributionLinks({
   if (variant === 'lrt' || variant === 'combined') {
     return (
       <>
-        Data jadwal MRT &amp; LRT oleh{' '}
+        Data jadwal MRT, LRT &amp; Kereta Api oleh{' '}
         <a
           target="_blank"
           rel="noopener noreferrer"

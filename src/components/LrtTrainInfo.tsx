@@ -86,7 +86,7 @@ export function LrtTrainInfo({
   onExpand,
 }: {
   trainId: string
-  apiPrefix?: '/lrt' | '/mrt'
+  apiPrefix?: '/lrt' | '/mrt' | '/rail'
   dark?: boolean
   onClose: () => void
   following?: boolean
@@ -486,25 +486,52 @@ export function LrtTrainInfo({
           className="h-1 w-9 rounded-full bg-[var(--line)]"
         />
       </button>
-      <div className="flex shrink-0 items-start gap-3">
-        {train?.route_code && (
-          <span
-            className="flex h-9 min-w-12 shrink-0 items-center justify-center rounded-lg px-2.5 text-sm font-bold tabular-nums"
-            style={badgeStyle}
-          >
-            {train.route_code}
-          </span>
-        )}
-        <div className="min-w-0 flex-1 pt-0.5">
-          <h2 id={titleId} className="m-0 text-lg font-bold leading-snug">
-            {train?.route_name || `Kereta ${trainId}`}
-          </h2>
-          {train?.trip_headsign && (
-            <p className="m-0 mt-0.5 text-sm text-[var(--ink-soft)]">
-              Menuju {train.trip_headsign}
-            </p>
-          )}
-          {train && (
+      {train?.route_code && train.route_code.length >= 5 ? (
+        <div className="flex shrink-0 flex-col gap-2">
+          <div className="flex items-start justify-between gap-2">
+            <span
+              className="flex h-8 min-w-12 shrink-0 items-center justify-center rounded-lg px-2.5 text-xs font-bold tabular-nums"
+              style={badgeStyle}
+            >
+              {train.route_code}
+            </span>
+            <button
+              type="button"
+              onClick={canMinimize ? onMinimize : onClose}
+              aria-label={
+                canMinimize
+                  ? 'Perkecil detail kereta'
+                  : 'Tutup informasi kereta'
+              }
+              className={`-mr-1.5 -mt-1 flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--ink-soft)] transition-colors duration-150 hover:bg-[var(--field)] hover:text-[var(--ink)] ${focus}`}
+            >
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 24 24"
+                className="h-5 w-5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                {canMinimize ? (
+                  <path d="m6 9 6 6 6-6" />
+                ) : (
+                  <path d="M6 6l12 12M18 6 6 18" />
+                )}
+              </svg>
+            </button>
+          </div>
+          <div className="min-w-0">
+            <h2 id={titleId} className="m-0 text-base font-bold leading-snug">
+              {train.route_name || `Kereta ${trainId}`}
+            </h2>
+            {train.trip_headsign && (
+              <p className="m-0 mt-0.5 text-sm text-[var(--ink-soft)]">
+                Menuju {train.trip_headsign}
+              </p>
+            )}
             <span
               className={`mt-2 inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ${
                 isStopped
@@ -514,34 +541,66 @@ export function LrtTrainInfo({
             >
               {isStopped ? 'Berhenti di stasiun' : 'Sedang berjalan'}
             </span>
-          )}
+          </div>
         </div>
-        <button
-          type="button"
-          onClick={canMinimize ? onMinimize : onClose}
-          aria-label={
-            canMinimize ? 'Perkecil detail kereta' : 'Tutup informasi kereta'
-          }
-          className={`-mr-1.5 -mt-1 flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--ink-soft)] transition-colors duration-150 hover:bg-[var(--field)] hover:text-[var(--ink)] ${focus}`}
-        >
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 24 24"
-            className="h-5 w-5"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={2}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            {canMinimize ? (
-              <path d="m6 9 6 6 6-6" />
-            ) : (
-              <path d="M6 6l12 12M18 6 6 18" />
+      ) : (
+        <div className="flex shrink-0 items-start gap-3">
+          {train?.route_code && (
+            <span
+              className="flex h-9 min-w-12 shrink-0 items-center justify-center rounded-lg px-2.5 text-sm font-bold tabular-nums"
+              style={badgeStyle}
+            >
+              {train.route_code}
+            </span>
+          )}
+          <div className="min-w-0 flex-1 pt-0.5">
+            <h2 id={titleId} className="m-0 text-lg font-bold leading-snug">
+              {train?.route_name || `Kereta ${trainId}`}
+            </h2>
+            {train?.trip_headsign && (
+              <p className="m-0 mt-0.5 text-sm text-[var(--ink-soft)]">
+                Menuju {train.trip_headsign}
+              </p>
             )}
-          </svg>
-        </button>
-      </div>
+            {train && (
+              <span
+                className={`mt-2 inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                  isStopped
+                    ? 'bg-[#e6f4ea] text-[#137333]'
+                    : 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]'
+                }`}
+              >
+                {isStopped ? 'Berhenti di stasiun' : 'Sedang berjalan'}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={canMinimize ? onMinimize : onClose}
+            aria-label={
+              canMinimize ? 'Perkecil detail kereta' : 'Tutup informasi kereta'
+            }
+            className={`-mr-1.5 -mt-1 flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--ink-soft)] transition-colors duration-150 hover:bg-[var(--field)] hover:text-[var(--ink)] ${focus}`}
+          >
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              className="h-5 w-5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              {canMinimize ? (
+                <path d="m6 9 6 6 6-6" />
+              ) : (
+                <path d="M6 6l12 12M18 6 6 18" />
+              )}
+            </svg>
+          </button>
+        </div>
+      )}
 
       <div
         aria-live="polite"
