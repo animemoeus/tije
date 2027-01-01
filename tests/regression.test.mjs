@@ -652,3 +652,32 @@ test('TransJakarta search sits top-left inline on desktop without colliding with
   const busInfoSrc = readSource('src/components/BusInfo.tsx')
   assert.match(busInfoSrc, /md:top-\[5\.25rem\]/)
 })
+
+test('mobile compass sits bottom-right above locate button', () => {
+  const compassSrc = readSource('src/components/CompassControl.tsx')
+  assert.ok(
+    compassSrc.includes(
+      'bottom-[calc(4rem+env(safe-area-inset-bottom)+4.75rem)] right-3 z-[5]',
+    ),
+    'CompassControl.tsx should sit above mobile locate button with z-[5]',
+  )
+  assert.ok(
+    compassSrc.includes('md:bottom-[12rem] md:right-6'),
+    'CompassControl.tsx should keep desktop positioning',
+  )
+
+  for (const file of [
+    'src/components/RouteMap.tsx',
+    'src/components/LrtMap.tsx',
+  ]) {
+    const src = readSource(file)
+    assert.ok(
+      src.includes('max-w-[calc(100%-1.5rem)]'),
+      `${file} should expand mobile top chip row after moving compass down`,
+    )
+    assert.ok(
+      !src.includes('max-w-[calc(100%-4.75rem)]'),
+      `${file} still reserves top-right space for the mobile compass`,
+    )
+  }
+})

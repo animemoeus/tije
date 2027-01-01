@@ -4587,7 +4587,7 @@ export function RouteMap({
       </div>
 
       {/* Search, stop layer toggle, and map time mode selector under the top bar. */}
-      <div className="fade-in absolute left-3 top-[calc(env(safe-area-inset-top)+4.5rem)] z-10 flex max-w-[calc(100%-4.75rem)] flex-wrap items-center gap-2 md:left-auto md:right-6 md:top-[5.25rem] md:max-w-none md:flex-nowrap">
+      <div className="fade-in absolute left-3 top-[calc(env(safe-area-inset-top)+4.5rem)] z-10 flex max-w-[calc(100%-1.5rem)] flex-wrap items-center gap-2 md:left-auto md:right-6 md:top-[5.25rem] md:max-w-none md:flex-nowrap">
         <div className="order-last md:order-first">
           <MapModeControl
             mode={mapMode}
@@ -4829,11 +4829,7 @@ export function RouteMap({
           phones, left of the bottom-right buttons from md up. */}
       <p
         role="status"
-        className={`pointer-events-none absolute inset-x-3 z-20 m-0 flex justify-center md:bottom-6 md:left-auto md:right-[9.25rem] md:max-w-sm md:justify-end ${
-          !wide && selectedBus && !busSheetOpen && tab === 'map'
-            ? 'bottom-[calc(4rem+env(safe-area-inset-bottom)+8.5rem)]'
-            : 'bottom-[calc(4rem+env(safe-area-inset-bottom)+4.5rem)]'
-        }`}
+        className="pointer-events-none absolute inset-x-3 bottom-[calc(4rem+env(safe-area-inset-bottom)+8.5rem)] z-20 m-0 flex justify-center md:bottom-6 md:left-auto md:right-[9.25rem] md:max-w-sm md:justify-end"
       >
         {notice && (
           <span className="fade-in rounded-lg bg-[#303134] px-4 py-3 text-sm font-medium text-white shadow-[var(--shadow)]">
