@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { registerHooks } from 'node:module'
 import path from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { CLARITY_TAG_URL, initClarity } from '../src/clarity.ts'
 import {
   MAP_MODE_STORAGE_KEY,
@@ -11,7 +12,7 @@ import {
   evaluateMapTimePalette,
   resolveRouteBadgeColors,
 } from '../src/mapTime.ts'
-import { buildLrtSeo, buildLrtStructuredData } from '../src/seo.ts'
+import { buildMapSeo, buildStructuredData } from '../src/seo.ts'
 import {
   LRT_CAR_LENGTH_M,
   LRT_CAR_PITCH_M,
@@ -33,6 +34,54 @@ import {
 } from '../src/components/mapPopup.ts'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+// Resolve extensionless TypeScript imports and the #/ alias under Node's test runner.
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('#/')) {
+      const target = path.join(ROOT, 'src', `${specifier.slice(2)}.ts`)
+      if (fs.existsSync(target)) {
+        return { url: pathToFileURL(target).href, shortCircuit: true }
+      }
+    }
+    if (
+      (specifier.startsWith('./') || specifier.startsWith('../')) &&
+      context.parentURL?.startsWith('file://') &&
+      !path.extname(specifier)
+    ) {
+      const base = path.resolve(
+        path.dirname(fileURLToPath(context.parentURL)),
+        specifier,
+      )
+      const target = `${base}.ts`
+      if (fs.existsSync(target)) {
+        return { url: pathToFileURL(target).href, shortCircuit: true }
+      }
+    }
+    return nextResolve(specifier, context)
+  },
+  load(url, context, nextLoad) {
+    if (url.endsWith('/src/api.ts')) {
+      const src = fs
+        .readFileSync(fileURLToPath(url), 'utf8')
+        .replace(
+          'import.meta.env.VITE_API_URL',
+          'globalThis.process?.env?.VITE_API_URL',
+        )
+      return { format: 'module-typescript', source: src, shortCircuit: true }
+    }
+    return nextLoad(url, context)
+  },
+})
+
+const { splitServiceTypes } = await import('../src/api.ts')
+const {
+  buildViaductGeoJSON,
+  lrtStopsToGeoJSON,
+  sampleArticulatedCars,
+  sampleRearTrail,
+  trainFeature,
+} = await import('../src/components/lrtLayer.ts')
 
 /** Reads a workspace source file as UTF-8 text. */
 function readSource(relPath) {
@@ -81,16 +130,12 @@ test('dark, light, and neon glow palette contracts', () => {
     )
   }
 
-  for (const file of [
-    'src/components/RouteMap.tsx',
-    'src/components/LrtMap.tsx',
-  ]) {
-    const src = readSource(file)
-    assert.match(src, /<MapModeControl\b/)
-    assert.match(src, /\bapplyMapTimePalette\(/)
-    assert.match(src, /\bapplyDocumentTheme\(/)
-    assert.match(src, /\.setLighting\(/)
-  }
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  assert.match(routeMapSrc, /<MapModeControl\b/)
+  assert.match(routeMapSrc, /\bapplyMapTimePalette\(/)
+  assert.match(routeMapSrc, /\bapplyLrtLayerPalette\(/)
+  assert.match(routeMapSrc, /\bapplyDocumentTheme\(/)
+  assert.match(routeMapSrc, /\.setLighting\(/)
 
   const layoutCalls = []
   const existingLayers = new Set([...ROAD_SHIELD_LAYERS, 'highway-name-major'])
@@ -225,39 +270,150 @@ test('3D vehicle meshes, classification, and balloon anchors cover lrt', () => {
   assert.match(layerSrc, /\bVehicleCarPose\b/)
   assert.match(layerSrc, /\bi_carRole\b/)
 
-  const lrtMapSrc = readSource('src/components/LrtMap.tsx')
-  assert.match(lrtMapSrc, /'lrt-viaduct-piers'/)
-  assert.match(lrtMapSrc, /'lrt-viaduct-deck'/)
-  assert.match(lrtMapSrc, /'train-trails'/)
-  assert.match(lrtMapSrc, /'train-trails-glow'/)
-  assert.match(lrtMapSrc, /\bsuppressMapClickRef\b/)
-  assert.match(lrtMapSrc, /whitespace-nowrap[^>]*>\s*Eksperimental/)
-  assert.match(lrtMapSrc, /\bfunction sampleArticulatedCars\(/)
-  assert.match(lrtMapSrc, /visit\([\s\S]*?,\s*cars,\s*trail,?\s*\)/)
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  const lrtLayerSrc = readSource('src/components/lrtLayer.ts')
+  assert.match(routeMapSrc, /'lrt-viaduct-piers'/)
+  assert.match(routeMapSrc, /'lrt-viaduct-deck'/)
+  assert.match(routeMapSrc, /'train-trails'/)
+  assert.match(routeMapSrc, /'train-trails-glow'/)
+  assert.match(routeMapSrc, /\bsuppressMapClickRef\b/)
+  assert.match(lrtLayerSrc, /\bexport function sampleArticulatedCars\(/)
+  assert.match(routeMapSrc, /visit\([\s\S]*?,\s*cars,\s*trail,?\s*\)/)
 })
 
-test('TransJakarta and LRT endpoints remain isolated and popups avoid innerHTML', () => {
-  const routeMapSrc = readSource('src/components/RouteMap.tsx')
-  assert.doesNotMatch(routeMapSrc, /\/lrt\//)
-  assert.match(routeMapSrc, /to="\/lrt"/)
+test('LRT is merged into RouteMap, /lrt redirects without filter, and LRT popups avoid innerHTML', () => {
+  assert.equal(
+    fs.existsSync(path.join(ROOT, 'src/components/LrtMap.tsx')),
+    false,
+    'obsolete LrtMap.tsx should be deleted after merging into RouteMap.tsx',
+  )
 
-  const lrtMapSrc = readSource('src/components/LrtMap.tsx')
+  const lrtRouteSrc = readSource('src/routes/lrt.tsx')
+  assert.match(
+    lrtRouteSrc,
+    /redirect\(\{\s*to:\s*'\/',\s*replace:\s*true\s*\}\)/,
+  )
+
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  assert.match(routeMapSrc, /\/lrt\/operators/)
+  assert.match(routeMapSrc, /\/lrt\/routes/)
+  assert.match(routeMapSrc, /\/lrt\/stops/)
+  assert.match(routeMapSrc, /\/lrt\/trains/)
+  assert.match(routeMapSrc, /<LrtTrainInfo\b/)
+  assert.doesNotMatch(routeMapSrc, /to="\/lrt"/)
+
+  const lrtLayerSrc = readSource('src/components/lrtLayer.ts')
   const lrtInfoSrc = readSource('src/components/LrtTrainInfo.tsx')
-  for (const [name, src] of [
-    ['LrtMap.tsx', lrtMapSrc],
-    ['LrtTrainInfo.tsx', lrtInfoSrc],
-  ]) {
-    assert.doesNotMatch(src, /\/buses\b/, `${name} must not call /buses`)
-    assert.doesNotMatch(
-      src,
-      /\/route-types\b/,
-      `${name} must not call /route-types`,
-    )
-    assert.doesNotMatch(src, /\/routes\?/, `${name} must not call /routes?`)
-    assert.doesNotMatch(src, /\/stops\?/, `${name} must not call /stops?`)
-    assert.match(src, /\/lrt\//, `${name} should use /lrt/* endpoints`)
+  assert.doesNotMatch(lrtLayerSrc, /\binnerHTML\b/)
+  assert.match(lrtInfoSrc, /\/lrt\/trains\//)
+  assert.match(lrtInfoSrc, /md:top-\[5\.25rem\]/)
+})
+
+test('splitServiceTypes and lrtLayer pure helpers handle mixed services and viaduct geometry', () => {
+  assert.deepEqual(splitServiceTypes([]), {
+    all: true,
+    tjTypes: [],
+    lrtOperators: [],
+    tjEnabled: true,
+    lrtEnabled: true,
+    tjAll: true,
+    lrtAll: true,
+  })
+  assert.deepEqual(splitServiceTypes(['BRT', 'LRT Jakarta']), {
+    all: false,
+    tjTypes: ['BRT'],
+    lrtOperators: ['LRT Jakarta'],
+    tjEnabled: true,
+    lrtEnabled: true,
+    tjAll: false,
+    lrtAll: false,
+  })
+  assert.deepEqual(splitServiceTypes(['LRT Jabodebek']), {
+    all: false,
+    tjTypes: [],
+    lrtOperators: ['LRT Jabodebek'],
+    tjEnabled: false,
+    lrtEnabled: true,
+    tjAll: false,
+    lrtAll: false,
+  })
+  assert.deepEqual(splitServiceTypes(['BRT', 'Mikrotrans']), {
+    all: false,
+    tjTypes: ['BRT', 'Mikrotrans'],
+    lrtOperators: [],
+    tjEnabled: true,
+    lrtEnabled: false,
+    tjAll: false,
+    lrtAll: false,
+  })
+
+  const sampleRoute = {
+    route_code: 'BK',
+    route_name: 'Bekasi Line',
+    operator: 'LRT Jabodebek',
+    route_color: '006838',
+    route_text_color: 'FFFFFF',
+    directions: [
+      {
+        direction: 0,
+        trip_id: 't1',
+        headsign: 'Jatimulya',
+        path: [
+          [-6.24588, 106.8873],
+          [-6.24688, 106.8903],
+          [-6.24788, 106.8933],
+        ],
+      },
+    ],
   }
-  assert.doesNotMatch(lrtMapSrc, /\binnerHTML\b/)
+  const viaduct = buildViaductGeoJSON([sampleRoute])
+  assert.equal(viaduct.deck.features.length, 1)
+  assert.equal(viaduct.deck.features[0].geometry.type, 'Polygon')
+  assert.ok(viaduct.piers.features.length > 0)
+
+  const cars = sampleArticulatedCars([106.8903, -6.24688], 90, null, 6, 1)
+  assert.equal(cars.length, 6)
+  assert.equal(cars[0].role, 'front')
+  assert.equal(cars[5].role, 'rear')
+  assert.equal(cars[2].role, 'mid')
+
+  const trail = sampleRearTrail([106.8903, -6.24688], 90, null, 2, 1, 5, 40)
+  assert.equal(trail.length, 5)
+  assert.ok(trail[4].lng < trail[0].lng)
+
+  const feature = trainFeature({
+    train_id: 'BK-1',
+    operator: 'LRT Jabodebek',
+    route_code: 'BK',
+    trip_id: 't1',
+    trip_headsign: 'Jatimulya',
+    route_color: '006838',
+    route_text_color: 'FFFFFF',
+    latitude: -6.24688,
+    longitude: 106.8903,
+    bearing: 90,
+    next_stop_name: 'Halim',
+    vehicle_status: 'in_transit',
+    estimated_time_next_stops: 60,
+    position_source: 'schedule+pid',
+  })
+  assert.equal(feature.properties.kind, 'lrt_jabodebek')
+  assert.equal(feature.properties.color, '#006838')
+
+  const stopsFc = lrtStopsToGeoJSON([
+    {
+      stop_id: 'VEL',
+      name: 'Velodrome',
+      lat: -6.19213,
+      lon: 106.8912,
+      type: 'lrt_station',
+      operator: 'LRT Jakarta',
+      routes: ['LRTJ'],
+      has_pid: true,
+    },
+  ])
+  assert.equal(stopsFc.features.length, 1)
+  assert.equal(stopsFc.features[0].properties?.stop_id, 'VEL')
 })
 
 test('follow camera, drag safety, and dark-mode polish contracts', () => {
@@ -265,14 +421,14 @@ test('follow camera, drag safety, and dark-mode polish contracts', () => {
   assert.match(compassSrc, /\bonResetNorth\b/)
   assert.match(compassSrc, /data-keep-bus-info/)
 
-  const lrtMapSrc = readSource('src/components/LrtMap.tsx')
-  assert.match(lrtMapSrc, /\bmaxPitch\s*:/)
-  assert.match(lrtMapSrc, /\bCHASE_PITCH\b/)
-  assert.match(lrtMapSrc, /\bpointerDownRef\b/)
-  assert.match(lrtMapSrc, /\bhasSnapshotRef\b/)
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  assert.match(routeMapSrc, /\bmaxPitch\s*:/)
+  assert.match(routeMapSrc, /\bCHASE_PITCH\b/)
+  assert.match(routeMapSrc, /\bpointerDownRef\b/)
+  assert.match(routeMapSrc, /\blrtHasSnapshotRef\b/)
   assert.match(
-    lrtMapSrc,
-    /const locate = \(\) => \{[\s\S]*?stopFollowTrain\(\)[\s\S]*?else if \(lastFix\.current\) \{[\s\S]*?stopFollowTrain\(\)/,
+    routeMapSrc,
+    /const locate = \(\) => \{[\s\S]*?stopFollowVehicle\(\)[\s\S]*?else if \(lastFix\.current\) \{[\s\S]*?stopFollowVehicle\(\)/,
   )
 
   const lrtInfoSrc = readSource('src/components/LrtTrainInfo.tsx')
@@ -285,80 +441,43 @@ test('follow camera, drag safety, and dark-mode polish contracts', () => {
     lrtInfoSrc,
     /window\.removeEventListener\('pointercancel', onPointerUp, true\)\s*\}\s*\}, \[\]\)/,
   )
-  assert.match(lrtMapSrc, /DRAG_CLICK_SUPPRESS_MS = 400/)
+  assert.match(routeMapSrc, /DRAG_CLICK_SUPPRESS_MS = 400/)
 })
 
-test('LRT Open Graph, SEO metadata, and sitemap contracts', () => {
-  const def = buildLrtSeo()
-  assert.match(def.title, /LRT Live \(Beta\)/)
-  assert.match(def.description, /GTFS/)
-  assert.match(def.description, /PID Kemenhub/)
+test('homepage SEO metadata and sitemap reflect merged Transjakarta and LRT map', () => {
+  const def = buildMapSeo()
+  assert.match(def.title, /Transjakarta & LRT Live/)
+  assert.match(def.description, /LRT Jakarta/)
+  assert.match(def.description, /LRT Jabodebek/)
 
-  const op = buildLrtSeo({ operator: 'LRT Jakarta' })
-  assert.match(op.title, /LRT Jakarta/)
+  const filtered = buildMapSeo({ rute: '1,BK' })
+  assert.match(filtered.title, /1, BK/)
 
-  const kor = buildLrtSeo({ rute: 'BK,CB' })
-  assert.match(kor.title, /BK, CB/)
-
-  const ld = JSON.parse(buildLrtStructuredData())
+  const ld = JSON.parse(buildStructuredData())
   assert.equal(ld['@context'], 'https://schema.org')
   assert.ok(Array.isArray(ld['@graph']) && ld['@graph'].length >= 2)
-  const ldText = JSON.stringify(ld)
-  assert.match(ldText, /https:\/\/tije\.info\/lrt/)
-  assert.match(ldText, /og-image-lrt\.png/)
-
-  const lrtRouteSrc = readSource('src/routes/lrt.tsx')
-  for (const tag of [
-    'og:type',
-    'og:site_name',
-    'og:locale',
-    'og:url',
-    'og:title',
-    'og:description',
-    'og:image',
-    'og:image:secure_url',
-    'og:image:type',
-    'og:image:width',
-    'og:image:height',
-    'og:image:alt',
-    'twitter:card',
-    'twitter:title',
-    'twitter:description',
-    'twitter:image',
-    'twitter:image:alt',
-    'canonical',
-    'application/ld+json',
-  ]) {
-    assert.ok(lrtRouteSrc.includes(tag), `lrt.tsx missing meta tag ${tag}`)
-  }
+  assert.match(JSON.stringify(ld), /LRT Jakarta/)
 
   const sitemap = readSource('public/sitemap.xml')
   assert.match(sitemap, /https:\/\/tije\.info\//)
-  assert.match(sitemap, /https:\/\/tije\.info\/lrt/)
+  assert.doesNotMatch(sitemap, /https:\/\/tije\.info\/lrt/)
 
   const apiSrc = readSource('src/api.ts')
   const seoSrc = readSource('src/seo.ts')
-  const defaultTypesMatch = apiSrc.match(/DEFAULT_TYPES\s*=\s*(\[[^\]]+\])/)
-  assert.ok(defaultTypesMatch, 'missing DEFAULT_TYPES in src/api.ts')
-  const expectedTypes = defaultTypesMatch[1]
-    .match(/'([^']+)'/g)
-    ?.map((s) => s.slice(1, -1))
-    .join(',')
+  const defaultTjMatch = apiSrc.match(/DEFAULT_TJ_TYPES\s*=\s*(\[[^\]]+\])/)
+  const defaultOpsMatch = apiSrc.match(/LRT_OPERATORS\s*=\s*(\[[^\]]+\])/)
+  assert.ok(defaultTjMatch, 'missing DEFAULT_TJ_TYPES in src/api.ts')
+  assert.ok(defaultOpsMatch, 'missing LRT_OPERATORS in src/api.ts')
+  const expectedTypes = [
+    ...(defaultTjMatch[1].match(/'([^']+)'/g)?.map((s) => s.slice(1, -1)) ??
+      []),
+    ...(defaultOpsMatch[1].match(/'([^']+)'/g)?.map((s) => s.slice(1, -1)) ??
+      []),
+  ].join(',')
   assert.ok(
-    seoSrc.includes(`DEFAULT_TYPE_PARAM = '${expectedTypes}'`),
+    seoSrc.includes(`DEFAULT_TYPE_PARAM =\n  '${expectedTypes}'`) ||
+      seoSrc.includes(`DEFAULT_TYPE_PARAM = '${expectedTypes}'`),
     `src/seo.ts DEFAULT_TYPE_PARAM out of sync with src/api.ts (${expectedTypes})`,
-  )
-  const defaultOpsMatch = apiSrc.match(
-    /DEFAULT_LRT_OPERATORS\s*=\s*(\[[^\]]+\])/,
-  )
-  assert.ok(defaultOpsMatch, 'missing DEFAULT_LRT_OPERATORS in src/api.ts')
-  const expectedOps = defaultOpsMatch[1]
-    .match(/'([^']+)'/g)
-    ?.map((s) => s.slice(1, -1))
-    .join(',')
-  assert.ok(
-    seoSrc.includes(`DEFAULT_LRT_OPERATOR_PARAM = '${expectedOps}'`),
-    `src/seo.ts DEFAULT_LRT_OPERATOR_PARAM out of sync with src/api.ts (${expectedOps})`,
   )
 })
 
@@ -383,20 +502,12 @@ test('static follow skybox layer contract and map wiring', () => {
   assert.equal(handle.layer.type, 'custom')
   assert.equal(handle.layer.renderingMode, '2d')
 
-  for (const [file, followVar] of [
-    ['src/components/RouteMap.tsx', 'followBus'],
-    ['src/components/LrtMap.tsx', 'followTrain'],
-  ]) {
-    const src = readSource(file)
-    assert.match(src, /\bcreateSkyboxLayer\(/)
-    assert.match(src, /m\.addLayer\(skybox\.layer,\s*firstLayerId\)/)
-    assert.match(src, /skyboxPaletteFromMapTime\(/)
-    assert.match(src, /skyboxRef\.current\?\.setPalette\(/)
-    assert.match(
-      src,
-      new RegExp(`skyboxRef\\.current\\?\\.setEnabled\\(${followVar}\\)`),
-    )
-  }
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  assert.match(routeMapSrc, /\bcreateSkyboxLayer\(/)
+  assert.match(routeMapSrc, /m\.addLayer\(skybox\.layer,\s*firstLayerId\)/)
+  assert.match(routeMapSrc, /skyboxPaletteFromMapTime\(/)
+  assert.match(routeMapSrc, /skyboxRef\.current\?\.setPalette\(/)
+  assert.match(routeMapSrc, /skyboxRef\.current\?\.setEnabled\(followVehicle\)/)
 
   const daySky = skyboxPaletteFromMapTime(evaluateMapTimePalette(12 * 60))
   assert.equal(daySky.darkness, 0)
@@ -587,30 +698,19 @@ test('map attribution sits outside sidebar scroll on desktop and adapts cleanly'
   }
   assert.doesNotMatch(attrSrc, /<button\b/)
 
-  for (const [file, variant] of [
-    ['src/components/RouteMap.tsx', 'transjakarta'],
-    ['src/components/LrtMap.tsx', 'lrt'],
-  ]) {
-    const src = readSource(file)
-    assert.match(
-      src,
-      new RegExp(
-        `\\{sidebarHidden && <MapAttribution variant="${variant}" />\\}`,
-      ),
-    )
-    assert.match(
-      src,
-      new RegExp(
-        `className="hidden shrink-0 border-t border-\\[var\\(--line\\)\\] bg-\\[var\\(--surface\\)\\] px-6 py-2\\.5 md:block"[\\s\\S]*?<AttributionLinks variant="${variant}" />`,
-      ),
-    )
-    assert.match(
-      src,
-      new RegExp(
-        `<p className="[^"]*md:hidden[^"]*">\\s*<AttributionLinks variant="${variant}" />\\s*</p>`,
-      ),
-    )
-  }
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  assert.match(
+    routeMapSrc,
+    /\{sidebarHidden && <MapAttribution variant=\{attributionVariant\} \/>\}/,
+  )
+  assert.match(
+    routeMapSrc,
+    /className="hidden shrink-0 border-t border-\[var\(--line\)\] bg-\[var\(--surface\)\] px-6 py-2\.5 md:block"[\s\S]*?<AttributionLinks variant=\{attributionVariant\} \/>/,
+  )
+  assert.match(
+    routeMapSrc,
+    /<p className="[^"]*md:hidden[^"]*">\s*<AttributionLinks variant=\{attributionVariant\} \/>\s*<\/p>/,
+  )
 })
 
 test('TransJakarta search sits top-left inline on desktop without colliding with BusInfo', () => {
@@ -651,8 +751,10 @@ test('TransJakarta search sits top-left inline on desktop without colliding with
   assert.doesNotMatch(routeMapSrc, /<MapSearch\b[^>]*key=\{stopsVersion\}/)
   assert.match(
     routeMapSrc,
-    /aria-label="Cari halte atau rute"[\s\S]*?className=\{`[^`]*md:hidden[^`]*`\}/,
+    /aria-label="Cari halte, stasiun, atau rute"[\s\S]*?className=\{`[^`]*md:hidden[^`]*`\}/,
   )
+  assert.match(searchSrc, /Stasiun LRT/)
+  assert.match(searchSrc, /route\.mode === 'lrt' \? 'kereta' : 'bus'/)
 
   const busInfoSrc = readSource('src/components/BusInfo.tsx')
   assert.match(busInfoSrc, /md:top-\[5\.25rem\]/)
@@ -671,20 +773,15 @@ test('mobile compass sits bottom-right above locate button', () => {
     'CompassControl.tsx should keep desktop positioning',
   )
 
-  for (const [file, expectedToken] of [
-    ['src/components/RouteMap.tsx', 'inset-x-3'],
-    ['src/components/LrtMap.tsx', 'max-w-[calc(100%-1.5rem)]'],
-  ]) {
-    const src = readSource(file)
-    assert.ok(
-      src.includes(expectedToken),
-      `${file} should expand mobile top chip row after moving compass down`,
-    )
-    assert.ok(
-      !src.includes('max-w-[calc(100%-4.75rem)]'),
-      `${file} still reserves top-right space for the mobile compass`,
-    )
-  }
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  assert.ok(
+    routeMapSrc.includes('inset-x-3'),
+    'RouteMap.tsx should expand mobile top chip row after moving compass down',
+  )
+  assert.ok(
+    !routeMapSrc.includes('max-w-[calc(100%-4.75rem)]'),
+    'RouteMap.tsx still reserves top-right space for the mobile compass',
+  )
 })
 
 test('TransJakarta Halte toggle button is icon-only with accessible labels', () => {
@@ -695,10 +792,9 @@ test('TransJakarta Halte toggle button is icon-only with accessible labels', () 
   assert.ok(match, 'missing showStops toggle button in RouteMap.tsx')
   const btn = match[0]
   assert.ok(
-    btn.includes(
-      "aria-label={showStops ? 'Sembunyikan halte' : 'Tampilkan halte'}",
-    ),
-    'Halte toggle button must expose an accessible aria-label',
+    btn.includes('Sembunyikan halte & stasiun') &&
+      btn.includes('Tampilkan halte & stasiun'),
+    'stop toggle button must expose accessible aria-label for halte and stasiun',
   )
   assert.ok(btn.includes('h-11 w-11'), 'missing mobile circular size h-11 w-11')
   assert.ok(
@@ -779,8 +875,6 @@ test('3D bus layer supports CS-style occluded X-ray outlines behind buildings', 
 
   const routeMapSrc = readSource('src/components/RouteMap.tsx')
   assert.match(routeMapSrc, /occludedOutline:\s*true/)
-  const lrtMapSrc = readSource('src/components/LrtMap.tsx')
-  assert.match(lrtMapSrc, /occludedOutline:\s*true/)
 })
 
 test('map popups snap percentage transforms to crisp pixel coordinates', () => {
@@ -840,10 +934,9 @@ test('map popups snap percentage transforms to crisp pixel coordinates', () => {
     /button\.stop-route-chip\s*\{[\s\S]*?cursor:\s*pointer;/,
   )
 
-  const lrtMapSrc = readSource('src/components/LrtMap.tsx')
+  const lrtLayerSrc = readSource('src/components/lrtLayer.ts')
   const routeMapSrc = readSource('src/components/RouteMap.tsx')
-  assert.match(lrtMapSrc, /\battachCrispPopup\(/)
   assert.match(routeMapSrc, /\battachCrispPopup\(/)
-  assert.match(lrtMapSrc, /chip\.className = 'stop-route-chip'/)
-  assert.doesNotMatch(lrtMapSrc, /\binnerHTML\b/)
+  assert.match(lrtLayerSrc, /chip\.className = 'stop-route-chip'/)
+  assert.doesNotMatch(lrtLayerSrc, /\binnerHTML\b/)
 })

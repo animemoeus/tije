@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
-import { Link } from '@tanstack/react-router'
 import type {
   ExpressionSpecification,
   GeoJSONFeatureDiff,
@@ -13,7 +12,7 @@ import 'maplibre-gl/dist/maplibre-gl.css'
 // maplibre resolves its worker next to its own module, which breaks once Vite
 // pre-bundles it; let Vite bundle the worker and hand maplibre the URL.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
-import { API } from '#/api'
+import { API, LRT_OPERATORS, splitServiceTypes } from '#/api'
 import {
   DAY_MINUTES,
   DEFAULT_MAP_MODE,
@@ -37,9 +36,48 @@ import { applyDocumentTheme, isChristmasSeason } from '#/season'
 import { DiscussionEmbed } from 'disqus-react'
 import { BusInfo } from './BusInfo'
 import type { FollowCameraMode } from './BusInfo'
+import { LrtTrainInfo } from './LrtTrainInfo'
 import { attachCrispPopup } from './mapPopup'
-import { VEHICLE_3D_ZOOM, createBus3DLayer } from './Bus3DLayer'
+import {
+  LRT_VIADUCT_DECK_BASE_M,
+  LRT_VIADUCT_ZOOM_FULL,
+  LRT_VIADUCT_ZOOM_START,
+  VEHICLE_3D_ZOOM,
+  createBus3DLayer,
+} from './Bus3DLayer'
 import type { Bus3DLayerHandle } from './Bus3DLayer'
+import {
+  ETA_REFRESH_MS,
+  LRT_ARROW_ZOOM,
+  LRT_LABEL_FADE,
+  LRT_STATION_LABEL_ZOOM,
+  TRAIL_3D_BASE_LENGTH_M,
+  TRAIL_3D_POINTS,
+  applyLrtLayerPalette,
+  buildTrackMetricMap,
+  buildTrailsGeoJSON,
+  buildViaductGeoJSON,
+  hexColor,
+  lrtBadgeMetrics,
+  lrtRoutesToGeoJSON,
+  lrtStopsToGeoJSON,
+  renderStationEta,
+  resolveTrainTrack,
+  sampleArticulatedCars,
+  sampleRearTrail,
+  stationCard,
+  trainFeature,
+  trainsToGeoJSON,
+} from './lrtLayer'
+import type {
+  LrtOperator,
+  LrtRoute,
+  LrtStop,
+  LrtTrain,
+  StopEtaResponse,
+  TrackMetric,
+  TrainFeature,
+} from './lrtLayer'
 import { createSkyboxLayer, skyboxPaletteFromMapTime } from './SkyboxLayer'
 import type { SkyboxLayerHandle } from './SkyboxLayer'
 import { ChristmasSnow } from './ChristmasSnow'
@@ -47,6 +85,7 @@ import { CompassControl } from './CompassControl'
 import { FullscreenControl } from './FullscreenControl'
 import { AttributionLinks, MapAttribution } from './MapAttribution'
 import { MapSearch } from './MapSearch'
+import type { SearchRouteItem, SearchStopItem } from './MapSearch'
 import { DevTimeSlider, MapModeControl } from './MapTimeControls'
 import { classifyVehicle } from './vehicleMeshes'
 import type { VehicleKind } from './vehicleMeshes'
@@ -79,6 +118,28 @@ type Route = {
     path: Array<[number, number]>
     stops?: Array<RouteStop>
   }>
+}
+type RouteLike = {
+  route_code: string
+  route_name: string
+  route_color: string
+  route_text_color: string
+  directions: Array<{
+    trip_id: string | null
+    headsign: string | null
+    path: Array<[number, number]>
+    stops?: Array<RouteStop>
+  }>
+}
+type SelectedVehicle =
+  { kind: 'bus'; id: string } | { kind: 'train'; id: string }
+type VehiclePickerItem = {
+  kind: 'bus' | 'train'
+  no: string
+  code: string
+  headsign: string
+  color: string
+  textColor: string
 }
 type RouteType = { type: string; routes: number }
 type Stop = {
@@ -197,6 +258,30 @@ const SHEET_DISMISS_RATIO = 0.3
 const SHEET_FLICK_MIN_Y = 24
 const SHEET_FLICK_VELOCITY = 0.5
 const SHEET_VELOCITY_STALE_MS = 100
+// Suppress synthetic clicks that fire shortly after dragging the map.
+const DRAG_CLICK_SUPPRESS_MS = 400
+// LRT gliding reacts faster because backend estimates tick every second.
+const LRT_GLIDE_MS = 1200
+const LRT_GLIDE_MIN_MS = 600
+const LRT_GLIDE_MAX_MS = 3000
+const LRT_SNAP_M = 60
+const LRT_JUMP_SPEED = 45
+
+/** Formats a SelectedVehicle as its namespaced Bus3DLayer identifier. */
+function selected3DId(v: SelectedVehicle | null): string | null {
+  return v ? `${v.kind}:${v.id}` : null
+}
+
+/** Parses a namespaced Bus3DLayer identifier back into a SelectedVehicle. */
+function parse3DId(raw: string): SelectedVehicle | null {
+  const sep = raw.indexOf(':')
+  if (sep <= 0) return null
+  const kind = raw.slice(0, sep)
+  const id = raw.slice(sep + 1)
+  if (!id) return null
+  if (kind === 'bus' || kind === 'train') return { kind, id }
+  return null
+}
 
 /** Shortest signed angle delta from `from` to `to` in degrees, in [-180, 180). */
 function shortestAngleDelta(from: number, to: number): number {
@@ -405,16 +490,23 @@ function project(line: Array<Vec>, p: Vec, k: number) {
  * The way from `at` to `to`: along the route `line` when both sit on it and
  * `to` is a believable distance ahead, otherwise straight.
  */
-function glidePath(at: Vec, to: Vec, line: Array<Vec> | null, k: number) {
+function glidePath(
+  at: Vec,
+  to: Vec,
+  line: Array<Vec> | null,
+  k: number,
+  snapM = SNAP_M,
+  slackM = 120,
+) {
   if (line && line.length > 1) {
     const a = project(line, at, k)
     const b = project(line, to, k)
     const ahead = b.along - a.along
     if (
-      a.off < SNAP_M &&
-      b.off < SNAP_M &&
+      a.off < snapM &&
+      b.off < snapM &&
       ahead >= -10 &&
-      ahead <= 3 * metres(at, to, k) + 120
+      ahead <= 3 * metres(at, to, k) + slackM
     )
       return [at, ...line.slice(a.i + 1, b.i + 1), to]
   }
@@ -584,6 +676,7 @@ function toGeoJSON(routes: Array<Route>): FeatureCollection {
           name: r.route_name,
           color,
           darkColor,
+          mode: 'tj',
         },
         geometry: {
           type: 'LineString' as const,
@@ -690,45 +783,46 @@ function stopCard(
 }
 
 /**
- * Popup content listing stacked buses at one tap point so the rider can pick
- * which bus to inspect. Built with textContent so API values never become markup.
+ * Popup content listing stacked buses and/or LRT trains at one tap point so
+ * the rider can pick which vehicle to inspect. Built with textContent so API
+ * values never become markup.
  */
-function busPickerCard(
-  buses: Array<{
-    no: string
-    code: string
-    headsign: string
-    color: string
-    textColor: string
-  }>,
-  onPick: (no: string) => void,
+function vehiclePickerCard(
+  items: Array<VehiclePickerItem>,
+  onPick: (item: VehiclePickerItem) => void,
 ) {
   const el = document.createElement('div')
   const count = document.createElement('small')
   count.className = 'stop-kind'
-  count.textContent = `${buses.length} bus di sini`
+  const allBuses = items.every((i) => i.kind === 'bus')
+  const allTrains = items.every((i) => i.kind === 'train')
+  count.textContent = allBuses
+    ? `${items.length} bus di sini`
+    : allTrains
+      ? `${items.length} kereta di sini`
+      : `${items.length} kendaraan di sini`
   const list = document.createElement('div')
   list.className = 'bus-picker'
-  for (const b of buses) {
+  for (const item of items) {
     const btn = document.createElement('button')
     btn.type = 'button'
     btn.className = 'bus-picker-item'
     const code = document.createElement('span')
     code.className = 'bus-picker-code'
-    code.textContent = b.code
-    code.style.background = b.color
-    code.style.color = b.textColor
+    code.textContent = item.code
+    code.style.background = item.color
+    code.style.color = item.textColor
     const headsign = document.createElement('span')
     headsign.className = 'bus-picker-headsign'
-    headsign.textContent = b.headsign || b.no
+    headsign.textContent = item.headsign || item.no
     const no = document.createElement('span')
     no.className = 'bus-picker-no'
-    no.textContent = b.no
+    no.textContent = item.no
     btn.append(code, headsign, no)
     btn.addEventListener('click', (e) => {
-      // Detaching the popup before bubble would make BusInfo see a target outside .maplibregl-map.
+      // Detaching the popup before bubble would make detail cards see a target outside .maplibregl-map.
       e.stopPropagation()
-      onPick(b.no)
+      onPick(item)
     })
     list.append(btn)
   }
@@ -746,13 +840,24 @@ type FocusTrip = {
 
 /**
  * Returns the remaining route polyline tail, upcoming stops, and matched next
- * stop for the selected bus so the map keeps its corridor stops clear.
+ * stop for the selected bus or train so the map keeps its corridor stops clear.
  */
-function focusTrip(bus: Bus, routes: Array<Route>): FocusTrip {
-  const dir = busDirection(bus, routes)
+function focusTrip(
+  vehicle: {
+    route_code: string
+    trip_id: string | null
+    trip_headsign: string
+    latitude: number
+    longitude: number
+    bearing: number
+    next_stop_name: string
+  },
+  routes: Array<RouteLike>,
+): FocusTrip {
+  const dir = vehicleDirection(vehicle, routes)
   if (!dir) return { tail: [], upcomingStops: [], nextStop: null }
   const dirStops = dir.stops ?? []
-  const nextName = normalizeStopName(bus.next_stop_name)
+  const nextName = normalizeStopName(vehicle.next_stop_name)
   const nextStopIdx = nextName
     ? dirStops.findIndex((s) => normalizeStopName(s.name) === nextName)
     : -1
@@ -765,8 +870,8 @@ function focusTrip(bus: Bus, routes: Array<Route>): FocusTrip {
         longitude: nextStop.lon,
       }).i
     : -1
-  const bearing = Number.isFinite(bus.bearing) ? bus.bearing : undefined
-  const { i } = nearestPoint(dir.path, bus, bearing, stopAnchorIndex)
+  const bearing = Number.isFinite(vehicle.bearing) ? vehicle.bearing : undefined
+  const { i } = nearestPoint(dir.path, vehicle, bearing, stopAnchorIndex)
   const tail = dir.path
     .slice(i + 1)
     .map(([lat, lon]): [number, number] => [lon, lat])
@@ -861,17 +966,28 @@ function nearestPoint(
 }
 
 /**
- * The direction of its route a bus is driving: the one with the bus's
- * trip_id; short trips have their own trip_id, so then the one with its
- * headsign, and failing that the one passing closest to the bus.
+ * The direction of its route a vehicle is driving: the one with its trip_id;
+ * short trips have their own trip_id, so then the one with its headsign, and
+ * failing that the one passing closest to the vehicle.
  */
-function busDirection(bus: Bus, routes: Array<Route>) {
+function vehicleDirection(
+  vehicle: {
+    route_code: string
+    trip_id: string | null
+    trip_headsign: string
+    latitude: number
+    longitude: number
+  },
+  routes: Array<RouteLike>,
+) {
   const dirs =
-    routes.find((r) => r.route_code === bus.route_code)?.directions ?? []
-  const nearest = (path: Array<[number, number]>) => nearestPoint(path, bus)
+    routes.find((r) => r.route_code === vehicle.route_code)?.directions ?? []
+  const nearest = (path: Array<[number, number]>) => nearestPoint(path, vehicle)
   return (
-    dirs.find((d) => bus.trip_id && d.trip_id === bus.trip_id) ??
-    dirs.find((d) => bus.trip_headsign && d.headsign === bus.trip_headsign) ??
+    dirs.find((d) => vehicle.trip_id && d.trip_id === vehicle.trip_id) ??
+    dirs.find(
+      (d) => vehicle.trip_headsign && d.headsign === vehicle.trip_headsign,
+    ) ??
     dirs.reduce<(typeof dirs)[number] | undefined>(
       (a, d) => (!a || nearest(d.path).d < nearest(a.path).d ? d : a),
       undefined,
@@ -906,7 +1022,7 @@ function pathBounds(
 
 /** Box around every path point, widened by `km` on each side, as [[w, s], [e, n]]. */
 function boundsAround(
-  routes: Array<Route>,
+  routes: Array<{ directions: Array<{ path: Array<[number, number]> }> }>,
   km: number,
 ): [[number, number], [number, number]] | null {
   const box: Box = { w: Infinity, s: Infinity, e: -Infinity, n: -Infinity }
@@ -1101,28 +1217,58 @@ export function RouteMap({
 }) {
   // Effects depend on this string; the array is new on every render.
   const typeKey = types.join(',')
+  const serviceFilter = useMemo(() => splitServiceTypes(types), [typeKey])
+  const serviceFilterRef = useRef(serviceFilter)
+  serviceFilterRef.current = serviceFilter
   const container = useRef<HTMLDivElement>(null)
   const map = useRef<MlMap | null>(null)
   const data = useRef(toGeoJSON([]))
   const routesRef = useRef<Array<Route>>([])
+  const lrtRoutesRef = useRef<Array<LrtRoute>>([])
+  const trackMetricsRef = useRef(new Map<string, TrackMetric>())
+  const viaductRef = useRef<{
+    deck: FeatureCollection
+    piers: FeatureCollection
+  }>({
+    deck: { type: 'FeatureCollection', features: [] },
+    piers: { type: 'FeatureCollection', features: [] },
+  })
   const busData = useRef(busesToGeoJSON([]))
+  const trainData = useRef(trainsToGeoJSON([]))
   // Body number -> performance.now() of its last new GPS report.
   const pings = useRef(new Map<string, number>())
-  // Body number -> the glide from where it was drawn to its latest position.
+  const ringsRef = useRef<
+    FeatureCollection<Point, BusProperties & { t0: number }>
+  >({ type: 'FeatureCollection', features: [] })
+  // Vehicle id -> the glide from where it was drawn to its latest position.
   const glides = useRef(new Map<string, Glide>())
+  const trainGlides = useRef(new Map<string, Glide>())
+  const busBearingsRef = useRef(new Map<string, number>())
+  const trainBearingsRef = useRef(new Map<string, number>())
   // The running animation frame for glides and rings, 0 when idle.
   const frame = useRef(0)
   // Time of the last frame drawn, for turning the heading arrows.
   const lastFrame = useRef(0)
   const [ready, setReady] = useState(false)
   const [typeList, setTypeList] = useState<Array<RouteType>>([])
+  const [lrtOperatorList, setLrtOperatorList] = useState<Array<LrtOperator>>([])
   const [status, setStatus] = useState<'loading' | 'error' | 'done'>('loading')
   const [attempt, setAttempt] = useState(0)
   const [count, setCount] = useState(0)
-  const [routeCodes, setRouteCodes] = useState<Set<string>>(new Set())
+  const [tjRouteCodes, setTjRouteCodes] = useState<Set<string>>(new Set())
+  const [lrtRouteCodes, setLrtRouteCodes] = useState<Set<string>>(new Set())
+  const allRouteCodes = useMemo(() => {
+    const combined = new Set<string>(tjRouteCodes)
+    for (const code of lrtRouteCodes) combined.add(code)
+    return combined
+  }, [tjRouteCodes, lrtRouteCodes])
   const fleetRef = useRef(new Map<string, Bus>())
+  const trainFleetRef = useRef(new Map<string, LrtTrain>())
   const busFeatures = useRef(
     new Map<string, { feature: BusFeature; bus: Bus }>(),
+  )
+  const trainFeatures = useRef(
+    new Map<string, { feature: TrainFeature; train: LrtTrain }>(),
   )
   const bus3DRef = useRef<Bus3DLayerHandle | null>(null)
   const skyboxRef = useRef<SkyboxLayerHandle | null>(null)
@@ -1131,16 +1277,32 @@ export function RouteMap({
     shown: number
   }>(() => ({ perRoute: new Map(), shown: 0 }))
   const busCountsRef = useRef(busCounts)
+  const [trainCounts, setTrainCounts] = useState<{
+    perRoute: Map<string, number>
+    shown: number
+  }>(() => ({ perRoute: new Map(), shown: 0 }))
+  const trainCountsRef = useRef(trainCounts)
   const [feed, setFeed] = useState<'connecting' | 'open' | 'closed'>(
     'connecting',
   )
-  const [selectedBus, setSelectedBus] = useState<string | null>(null)
-  const [busSheetOpen, setBusSheetOpen] = useState(true)
-  const busSheetOpenRef = useRef(true)
-  busSheetOpenRef.current = busSheetOpen
-  const [followBus, setFollowBus] = useState(false)
-  const followBusRef = useRef(false)
-  followBusRef.current = followBus
+  const [lrtFeed, setLrtFeed] = useState<'connecting' | 'open' | 'closed'>(
+    'connecting',
+  )
+  // Gate live train counts until the first LRT SSE snapshot arrives.
+  const [lrtHasSnapshot, setLrtHasSnapshot] = useState(false)
+  const lrtHasSnapshotRef = useRef(false)
+  lrtHasSnapshotRef.current = lrtHasSnapshot
+  const [selectedVehicle, setSelectedVehicle] =
+    useState<SelectedVehicle | null>(null)
+  const selectedVehicleRef = useRef<SelectedVehicle | null>(null)
+  selectedVehicleRef.current = selectedVehicle
+  const selectedKey = selected3DId(selectedVehicle) ?? ''
+  const [vehicleSheetOpen, setVehicleSheetOpen] = useState(true)
+  const vehicleSheetOpenRef = useRef(true)
+  vehicleSheetOpenRef.current = vehicleSheetOpen
+  const [followVehicle, setFollowVehicle] = useState(false)
+  const followVehicleRef = useRef(false)
+  followVehicleRef.current = followVehicle
   const [followCamera, setFollowCamera] = useState<FollowCameraMode>('chase')
   const followCameraRef = useRef<FollowCameraMode>('chase')
   followCameraRef.current = followCamera
@@ -1149,6 +1311,12 @@ export function RouteMap({
   const followTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const zoomingRef = useRef(false)
   const rotatingRef = useRef(false)
+  const pointerDownRef = useRef(false)
+  const draggingRef = useRef(false)
+  const suppressMapClickRef = useRef(false)
+  const suppressClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  )
   const pitchAnimatingRef = useRef(false)
   const pendingPitchResetRef = useRef(false)
   const pitchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -1157,6 +1325,7 @@ export function RouteMap({
   const [, setStopsVersion] = useState(0)
   const [stopsLoading, setStopsLoading] = useState(false)
   const openStopPopupRef = useRef<((stop: Stop) => void) | null>(null)
+  const openLrtStationPopupRef = useRef<((stop: LrtStop) => void) | null>(null)
   const onRoutesChangeRef = useRef(onRoutesChange)
   onRoutesChangeRef.current = onRoutesChange
   const showStopsRef = useRef(showStops)
@@ -1167,10 +1336,11 @@ export function RouteMap({
     at: [number, number]
     accuracy: number
   } | null>(null)
-  // Every route of the chosen types, and every stop of them, before the
-  // route pick narrows what's drawn.
+  // Every route and stop of the chosen services before the route pick narrows what's drawn.
   const [routeList, setRouteList] = useState<Array<Route>>([])
+  const [lrtRouteList, setLrtRouteList] = useState<Array<LrtRoute>>([])
   const stopsRef = useRef<Array<Stop>>([])
+  const lrtStopsRef = useRef<Array<LrtStop>>([])
   // Phone tab bar: 'map' leaves the map clear, the others open their sheet.
   const [tab, setTab] = useState<'map' | 'filter' | 'info' | 'chat'>('map')
   // The sheet's last tab, still shown while the sheet slides away to the map.
@@ -1262,15 +1432,22 @@ export function RouteMap({
       timeApplyRafRef.current = 0
       const m = map.current
       if (!m) return
+      const sel = selectedVehicleRef.current
+      const dimOpacity = followVehicleRef.current
+        ? FOLLOW_DIM_BUS_OPACITY
+        : DIM_BUS_OPACITY
       applyMapTimePalette(m, palette, {
-        hasSelectedBus: selectedBusRef.current !== null,
-        selectedBusId: selectedBusRef.current,
+        hasSelectedBus: sel !== null,
+        selectedBusId: sel?.kind === 'bus' ? sel.id : '__none__',
         hasPickedRoutes: pickedRef.current.size > 0,
         pickedRouteOpacity: PICKED_ROUTE_OPACITY,
-        dimBusOpacity: followBusRef.current
-          ? FOLLOW_DIM_BUS_OPACITY
-          : DIM_BUS_OPACITY,
+        dimBusOpacity: dimOpacity,
         bus3DZoom: VEHICLE_3D_ZOOM,
+      })
+      applyLrtLayerPalette(m, palette, {
+        hasSelection: sel !== null,
+        selectedTrainId: sel?.kind === 'train' ? sel.id : null,
+        dimOpacity,
       })
       bus3DRef.current?.setLighting(palette.bus3d)
       skyboxRef.current?.setPalette(skyboxPaletteFromMapTime(palette))
@@ -1611,15 +1788,35 @@ export function RouteMap({
     const timer = setTimeout(() => setNotice(null), 5000)
     return () => clearTimeout(timer)
   }, [notice])
-  // The server sends only the buses of the drawn routes, or all buses when
-  // every type is chosen. Wait until routes load so an empty map opens no feed.
-  const allTypes = types.length === 0
-  const feedUrl = useMemo(() => {
-    if (!routeCodes.size) return ''
-    if (allTypes) return `${API}/buses`
-    const codes = [...routeCodes].sort().join(',')
+  // The servers send only the vehicles of the drawn routes, or every vehicle
+  // when all types/operators are chosen. Wait until routes load before opening feeds.
+  const busFeedUrl = useMemo(() => {
+    if (!serviceFilter.tjEnabled || !tjRouteCodes.size) return ''
+    if (serviceFilter.tjAll) return `${API}/buses`
+    const codes = [...tjRouteCodes].sort().join(',')
     return `${API}/buses?routes=${encodeURIComponent(codes)}`
-  }, [routeCodes, allTypes])
+  }, [serviceFilter.tjEnabled, serviceFilter.tjAll, tjRouteCodes])
+  const lrtFeedUrl = useMemo(() => {
+    if (!serviceFilter.lrtEnabled || !lrtRouteCodes.size) return ''
+    if (serviceFilter.lrtAll) return `${API}/lrt/trains`
+    const codes = [...lrtRouteCodes].sort().join(',')
+    return `${API}/lrt/trains?routes=${encodeURIComponent(codes)}`
+  }, [serviceFilter.lrtEnabled, serviceFilter.lrtAll, lrtRouteCodes])
+
+  /** Suppresses synthetic map click events fired right after dragging ends. */
+  const markDragClickSuppressed = useCallback((scheduleClear = false) => {
+    suppressMapClickRef.current = true
+    if (suppressClickTimerRef.current) {
+      clearTimeout(suppressClickTimerRef.current)
+      suppressClickTimerRef.current = null
+    }
+    if (scheduleClear) {
+      suppressClickTimerRef.current = setTimeout(() => {
+        suppressClickTimerRef.current = null
+        suppressMapClickRef.current = false
+      }, DRAG_CLICK_SUPPRESS_MS)
+    }
+  }, [])
 
   /** Eases camera pitch, zoom, and padding back from chase mode. */
   const releaseFollowCamera = useCallback(
@@ -1653,16 +1850,16 @@ export function RouteMap({
     [],
   )
 
-  /** Stops following the selected bus while keeping the chosen camera mode preference. */
-  const stopFollowBus = useCallback(
+  /** Stops following the selected vehicle while keeping the chosen camera mode preference. */
+  const stopFollowVehicle = useCallback(
     (options?: { easeOut?: boolean; deferReset?: boolean }) => {
-      followBusRef.current = false
+      followVehicleRef.current = false
       followSettledRef.current = false
       if (followTimerRef.current) {
         clearTimeout(followTimerRef.current)
         followTimerRef.current = null
       }
-      setFollowBus(false)
+      setFollowVehicle(false)
       if (activeCameraModeRef.current === 'free') return
       if (options?.deferReset) {
         // Wait until dragend finishes before restoring pitch/zoom so panning does not jolt.
@@ -1689,10 +1886,10 @@ export function RouteMap({
     setFollowCamera('free')
   }, [])
 
-  /** Animates follow camera padding when the mobile bus sheet collapses or expands. */
+  /** Animates follow camera padding when the mobile detail sheet collapses or expands. */
   const updateFollowPadding = useCallback((expanded: boolean) => {
     const m = map.current
-    if (!m || !followBusRef.current) return
+    if (!m || !followVehicleRef.current) return
     if (followTimerRef.current) {
       clearTimeout(followTimerRef.current)
       followTimerRef.current = null
@@ -1705,41 +1902,49 @@ export function RouteMap({
     if (duration === 0) {
       m.setPadding(padding)
       followSettledRef.current = true
-      syncBuses.current()
+      ensureAnimLoop.current()
       return
     }
     // Pause follow loop updates while MapLibre interpolates padding.
     m.easeTo({ padding, duration })
     followTimerRef.current = setTimeout(() => {
       followTimerRef.current = null
-      if (followBusRef.current) {
+      if (followVehicleRef.current) {
         followSettledRef.current = true
-        syncBuses.current()
+        ensureAnimLoop.current()
       }
     }, duration + 50)
   }, [])
 
-  /** Minimizes the mobile bus sheet to the compact follow bar without stopping follow. */
-  const minimizeBusSheet = useCallback(() => {
-    busSheetOpenRef.current = false
-    setBusSheetOpen(false)
-    if (followBusRef.current) updateFollowPadding(false)
+  /** Minimizes the mobile vehicle sheet to the compact follow bar without stopping follow. */
+  const minimizeVehicleSheet = useCallback(() => {
+    vehicleSheetOpenRef.current = false
+    setVehicleSheetOpen(false)
+    if (followVehicleRef.current) updateFollowPadding(false)
   }, [updateFollowPadding])
 
-  /** Expands the mobile bus sheet back to full bus details. */
-  const expandBusSheet = useCallback(() => {
-    busSheetOpenRef.current = true
-    setBusSheetOpen(true)
-    if (followBusRef.current) updateFollowPadding(true)
+  /** Expands the mobile vehicle sheet back to full details. */
+  const expandVehicleSheet = useCallback(() => {
+    vehicleSheetOpenRef.current = true
+    setVehicleSheetOpen(true)
+    if (followVehicleRef.current) updateFollowPadding(true)
   }, [updateFollowPadding])
 
-  // A new route filter may hide the selected bus, so close its card.
+  /** Selects or clears the active bus or train while resetting follow state. */
+  const selectVehicle = useCallback(
+    (next: SelectedVehicle | null, options?: { easeOut?: boolean }) => {
+      stopFollowVehicle(options)
+      vehicleSheetOpenRef.current = true
+      setVehicleSheetOpen(true)
+      setSelectedVehicle(next)
+    },
+    [stopFollowVehicle],
+  )
+
+  // A new service filter may hide the selected vehicle, so close its card.
   useEffect(() => {
-    stopFollowBus()
-    busSheetOpenRef.current = true
-    setBusSheetOpen(true)
-    setSelectedBus(null)
-  }, [typeKey, stopFollowBus])
+    selectVehicle(null)
+  }, [typeKey, selectVehicle])
 
   /** Opens MapSearch with / or Cmd/Ctrl+K shortcuts outside text inputs. */
   useEffect(() => {
@@ -1859,7 +2064,7 @@ export function RouteMap({
 
         const skybox = createSkyboxLayer()
         skybox.setPalette(skyboxPaletteFromMapTime(initialPalette))
-        skybox.setEnabled(followBusRef.current)
+        skybox.setEnabled(followVehicleRef.current)
         skyboxRef.current = skybox
         m.addLayer(skybox.layer, firstLayerId)
 
@@ -1975,6 +2180,87 @@ export function RouteMap({
             labels,
           )
         }
+
+        // Elevated LRT viaduct deck and piers rise above 3D ground level starting at zoom 16.5.
+        m.addSource('lrt-viaduct-piers', {
+          type: 'geojson',
+          data: viaductRef.current.piers,
+        })
+        m.addLayer(
+          {
+            id: 'lrt-viaduct-piers',
+            type: 'fill-extrusion',
+            source: 'lrt-viaduct-piers',
+            minzoom: ZOOM_3D_MIN_LAYER,
+            paint: {
+              'fill-extrusion-color': dark ? '#1e2532' : '#c3cad3',
+              'fill-extrusion-base': 0,
+              'fill-extrusion-height': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                LRT_VIADUCT_ZOOM_START,
+                0,
+                LRT_VIADUCT_ZOOM_FULL,
+                LRT_VIADUCT_DECK_BASE_M,
+              ],
+              'fill-extrusion-opacity': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                LRT_VIADUCT_ZOOM_START,
+                0,
+                LRT_VIADUCT_ZOOM_START + 0.5,
+                0.95,
+              ],
+            },
+          },
+          labels,
+        )
+        m.addSource('lrt-viaduct-deck', {
+          type: 'geojson',
+          data: viaductRef.current.deck,
+        })
+        m.addLayer(
+          {
+            id: 'lrt-viaduct-deck',
+            type: 'fill-extrusion',
+            source: 'lrt-viaduct-deck',
+            minzoom: ZOOM_3D_MIN_LAYER,
+            paint: {
+              'fill-extrusion-color': dark ? '#2d3748' : '#dce1e8',
+              'fill-extrusion-base': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                LRT_VIADUCT_ZOOM_START,
+                0,
+                LRT_VIADUCT_ZOOM_FULL,
+                ['get', 'base'],
+              ],
+              'fill-extrusion-height': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                LRT_VIADUCT_ZOOM_START,
+                0,
+                LRT_VIADUCT_ZOOM_FULL,
+                ['get', 'height'],
+              ],
+              'fill-extrusion-opacity': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                LRT_VIADUCT_ZOOM_START,
+                0,
+                LRT_VIADUCT_ZOOM_START + 0.5,
+                0.95,
+              ],
+              'fill-extrusion-vertical-gradient': true,
+            },
+          },
+          labels,
+        )
 
         const motionMs = matchMedia('(prefers-reduced-motion: reduce)').matches
           ? 0
@@ -2314,6 +2600,73 @@ export function RouteMap({
           },
         })
 
+        // LRT stations keep a distinct rail marker style above Transjakarta stops.
+        m.addSource('lrt-stops', {
+          type: 'geojson',
+          data: lrtStopsToGeoJSON([]),
+        })
+        const lrtStationStroke = dark ? '#e2e8f0' : '#1f2937'
+        m.addLayer(
+          {
+            id: 'lrt-stops',
+            type: 'circle',
+            source: 'lrt-stops',
+            layout: { visibility: stopVis },
+            paint: {
+              'circle-radius': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                10,
+                4,
+                13,
+                5.5,
+                16,
+                7.5,
+              ],
+              'circle-color': initialPalette.stopFill,
+              'circle-stroke-color': lrtStationStroke,
+              'circle-stroke-width': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                10,
+                2,
+                15,
+                3,
+              ],
+            },
+          },
+          labels,
+        )
+        m.addLayer({
+          id: 'lrt-stops-hit',
+          type: 'circle',
+          source: 'lrt-stops',
+          layout: { visibility: stopVis },
+          paint: { 'circle-radius': 18, 'circle-opacity': 0 },
+        })
+        m.addLayer({
+          id: 'lrt-stop-label',
+          type: 'symbol',
+          source: 'lrt-stops',
+          minzoom: LRT_STATION_LABEL_ZOOM,
+          layout: {
+            visibility: stopVis,
+            'text-field': ['get', 'name'],
+            'text-font': ['Noto Sans Bold'],
+            'text-size': 12,
+            'text-max-width': 9,
+            'text-variable-anchor': ['top', 'bottom', 'left', 'right'],
+            'text-radial-offset': 0.9,
+          },
+          paint: {
+            'text-color': initialPalette.stopText,
+            'text-halo-color': initialPalette.labelHalo,
+            'text-halo-width': 1.75,
+          },
+        })
+
         // Upcoming stops along the selected bus's route stay bright while others dim.
         m.addSource('focus-stops', { type: 'geojson', data: toGeoJSON([]) })
         m.addLayer({
@@ -2454,6 +2807,52 @@ export function RouteMap({
             'circle-pitch-alignment': 'map',
           },
         })
+        // 2D moving trail ribbons behind LRT trains fade out across VEHICLE_3D_ZOOM.
+        m.addSource('train-trails', {
+          type: 'geojson',
+          data: { type: 'FeatureCollection', features: [] },
+        })
+        m.addLayer({
+          id: 'train-trails-glow',
+          type: 'line',
+          source: 'train-trails',
+          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
+          paint: {
+            'line-color': ['get', 'darkColor'],
+            'line-width': [
+              'interpolate',
+              ['linear'],
+              ['get', 't'],
+              0,
+              9,
+              1,
+              2.5,
+            ],
+            'line-blur': 4,
+            'line-opacity': 0,
+          },
+        })
+        m.addLayer({
+          id: 'train-trails',
+          type: 'line',
+          source: 'train-trails',
+          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
+          paint: {
+            'line-color': ['get', dark ? 'darkColor' : 'color'],
+            'line-width': [
+              'interpolate',
+              ['linear'],
+              ['get', 't'],
+              0,
+              4.5,
+              1,
+              1,
+            ],
+            'line-opacity': 0,
+          },
+        })
         m.addSource('buses', {
           type: 'geojson',
           data: busData.current,
@@ -2523,9 +2922,60 @@ export function RouteMap({
             'circle-stroke-color': initialPalette.busRim,
           },
         })
+        m.addSource('trains', {
+          type: 'geojson',
+          data: trainData.current,
+          promoteId: 'no',
+        })
+        m.addLayer({
+          id: 'train-glow',
+          type: 'circle',
+          source: 'trains',
+          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
+          layout: { 'circle-sort-key': ['get', 'sortKey'] },
+          paint: {
+            'circle-radius': [
+              'interpolate',
+              ['linear'],
+              ['zoom'],
+              10,
+              9,
+              11.5,
+              14,
+              12.8,
+              ['+', ['get', 'radius'], 9],
+            ],
+            'circle-color': ['get', 'darkColor'],
+            'circle-blur': 0.85,
+            'circle-opacity': initialPalette.busGlowOpacity,
+          },
+        })
+        m.addLayer({
+          id: 'trains',
+          type: 'circle',
+          source: 'trains',
+          maxzoom: 12.8,
+          layout: { 'circle-sort-key': ['get', 'sortKey'] },
+          paint: {
+            'circle-radius': [
+              'interpolate',
+              ['linear'],
+              ['zoom'],
+              10,
+              4,
+              11.5,
+              6,
+              12.8,
+              ['get', 'radius'],
+            ],
+            'circle-color': ['get', dark ? 'darkColor' : 'color'],
+            'circle-stroke-width': 2,
+            'circle-stroke-color': initialPalette.busRim,
+          },
+        })
         const bus3D = createBus3DLayer(
           {
-            forEachVehicle: (visit) => {
+            forEachVehicle: (visit, visualScale) => {
               const now = performance.now()
               for (const entry of busFeatures.current.values()) {
                 const p = entry.feature.properties
@@ -2536,7 +2986,7 @@ export function RouteMap({
                     ? Math.max(0, (now - t0) / PING_MS)
                     : 0
                 visit(
-                  p.no,
+                  `bus:${p.no}`,
                   c[0],
                   c[1],
                   p.bearing,
@@ -2547,16 +2997,56 @@ export function RouteMap({
                   pingProgress,
                 )
               }
+              const metrics = trackMetricsRef.current
+              for (const entry of trainFeatures.current.values()) {
+                const p = entry.feature.properties
+                const t = entry.train
+                const c = entry.feature.geometry.coordinates
+                const track = resolveTrainTrack(t, metrics)
+                const carCount = p.kind === 'lrt_jabodebek' ? 6 : 2
+                const cars = sampleArticulatedCars(
+                  [c[0], c[1]],
+                  p.bearing,
+                  track,
+                  carCount,
+                  visualScale,
+                )
+                const trail =
+                  t.vehicle_status === 'in_transit'
+                    ? sampleRearTrail(
+                        [c[0], c[1]],
+                        p.bearing,
+                        track,
+                        carCount,
+                        visualScale,
+                        TRAIL_3D_POINTS,
+                        TRAIL_3D_BASE_LENGTH_M * visualScale,
+                      )
+                    : undefined
+                visit(
+                  `train:${p.no}`,
+                  c[0],
+                  c[1],
+                  p.bearing,
+                  p.color,
+                  p.textColor,
+                  p.label,
+                  p.kind,
+                  0,
+                  cars,
+                  trail,
+                )
+              }
             },
           },
           {
-            dimOpacity: followBusRef.current
+            dimOpacity: followVehicleRef.current
               ? FOLLOW_DIM_BUS_3D_OPACITY
               : DIM_BUS_3D_OPACITY,
             occludedOutline: true,
           },
         )
-        bus3D.setSelected(selectedBusRef.current)
+        bus3D.setSelected(selected3DId(selectedVehicleRef.current))
         bus3D.setLighting(initialPalette.bus3d)
         bus3DRef.current = bus3D
         m.addLayer(bus3D.layer)
@@ -2637,6 +3127,86 @@ export function RouteMap({
             'circle-opacity': 0,
           },
         })
+        // LRT badges and hit targets sit above street buses at transit interchanges.
+        m.addLayer({
+          id: 'train-heading',
+          type: 'symbol',
+          source: 'trains',
+          minzoom: LRT_ARROW_ZOOM[0],
+          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
+          layout: {
+            'icon-image': busHeadingIconExpr(initialPalette.uiTone),
+            'icon-rotate': ['get', 'bearing'],
+            'icon-rotation-alignment': 'map',
+            'icon-pitch-alignment': 'viewport',
+            'icon-offset': [
+              'interpolate',
+              ['linear'],
+              ['+', ['get', 'radius'], 5],
+              0,
+              ['literal', [0, 0]],
+              100,
+              ['literal', [0, -100]],
+            ],
+            'icon-allow-overlap': true,
+            'icon-ignore-placement': true,
+            'symbol-z-order': 'source',
+            'symbol-sort-key': ['get', 'sortKey'],
+          },
+          paint: {
+            'icon-opacity': fadeInOut(LRT_ARROW_ZOOM, VEHICLE_3D_ZOOM),
+          },
+        })
+        m.addLayer({
+          id: 'train-badge',
+          type: 'symbol',
+          source: 'trains',
+          minzoom: LRT_LABEL_FADE[0],
+          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
+          layout: {
+            'icon-image': busBadgeIconExpr(initialPalette.uiTone),
+            'icon-size': [
+              'interpolate',
+              ['linear'],
+              ['zoom'],
+              LRT_LABEL_FADE[0],
+              0.78,
+              LRT_LABEL_FADE[1],
+              1,
+            ],
+            'icon-allow-overlap': true,
+            'icon-ignore-placement': true,
+            'symbol-z-order': 'source',
+            'symbol-sort-key': ['get', 'sortKey'],
+          },
+          paint: {
+            'icon-opacity': fadeInOut(LRT_LABEL_FADE, VEHICLE_3D_ZOOM),
+          },
+        })
+        m.addLayer({
+          id: 'trains-hit',
+          type: 'circle',
+          source: 'trains',
+          layout: {
+            'circle-sort-key': ['get', 'sortKey'],
+          },
+          paint: {
+            'circle-radius': [
+              'interpolate',
+              ['linear'],
+              ['zoom'],
+              12,
+              14,
+              16,
+              18,
+              18,
+              24,
+              19,
+              28,
+            ],
+            'circle-opacity': 0,
+          },
+        })
         // The city names sit where every route meets, so they go back on
         // top of the buses. Positron uses label_city*, dark uses place_city*.
         for (const id of [
@@ -2646,15 +3216,22 @@ export function RouteMap({
           'place_city_large',
         ])
           if (m.getLayer(id)) m.moveLayer(id)
+        const sel = selectedVehicleRef.current
+        const initDim = followVehicleRef.current
+          ? FOLLOW_DIM_BUS_OPACITY
+          : DIM_BUS_OPACITY
         applyMapTimePalette(m, initialPalette, {
-          hasSelectedBus: selectedBusRef.current !== null,
-          selectedBusId: selectedBusRef.current,
+          hasSelectedBus: sel !== null,
+          selectedBusId: sel?.kind === 'bus' ? sel.id : '__none__',
           hasPickedRoutes: pickedRef.current.size > 0,
           pickedRouteOpacity: PICKED_ROUTE_OPACITY,
-          dimBusOpacity: followBusRef.current
-            ? FOLLOW_DIM_BUS_OPACITY
-            : DIM_BUS_OPACITY,
+          dimBusOpacity: initDim,
           bus3DZoom: VEHICLE_3D_ZOOM,
+        })
+        applyLrtLayerPalette(m, initialPalette, {
+          hasSelection: sel !== null,
+          selectedTrainId: sel?.kind === 'train' ? sel.id : null,
+          dimOpacity: initDim,
         })
         setReady(true)
       }
@@ -2673,44 +3250,97 @@ export function RouteMap({
             .setDOMContent(el)
             .addTo(m),
         )
-      /** Collects unique buses hit by a 3D balloon or the invisible buses-hit circle. */
-      const busItemsAtPoint = (point: { x: number; y: number }) => {
+      let stopPopup: InstanceType<typeof Popup> | null = null
+      let vehiclePopup: InstanceType<typeof Popup> | null = null
+      let etaTimer: ReturnType<typeof setInterval> | null = null
+      let etaCtrl: AbortController | null = null
+
+      /** Cancels any active LRT station ETA fetch and periodic refresh timer. */
+      const clearEtaRefresh = () => {
+        if (etaTimer) {
+          clearInterval(etaTimer)
+          etaTimer = null
+        }
+        etaCtrl?.abort()
+        etaCtrl = null
+      }
+
+      /** Collects unique buses and trains hit by a 3D balloon or hit-target circle. */
+      const vehicleItemsAtPoint = (point: { x: number; y: number }) => {
         const seen = new Set<string>()
-        const items: Array<{
-          no: string
-          code: string
-          headsign: string
-          color: string
-          textColor: string
-        }> = []
-        for (const no of bus3DRef.current?.hitTestBalloon(point.x, point.y) ??
-          []) {
-          if (!no || seen.has(no)) continue
-          const entry = busFeatures.current.get(no)
-          if (!entry) continue
-          const p = entry.feature.properties
-          seen.add(no)
-          const isDark = paletteRef.current.uiTone === 'dark'
+        const items: Array<VehiclePickerItem> = []
+        const isDark = paletteRef.current.uiTone === 'dark'
+        for (const rawId of bus3DRef.current?.hitTestBalloon(
+          point.x,
+          point.y,
+        ) ?? []) {
+          const parsed = parse3DId(rawId)
+          if (!parsed) continue
+          const key = `${parsed.kind}:${parsed.id}`
+          if (seen.has(key)) continue
+          if (parsed.kind === 'bus') {
+            const entry = busFeatures.current.get(parsed.id)
+            if (!entry) continue
+            const p = entry.feature.properties
+            seen.add(key)
+            items.push({
+              kind: 'bus',
+              no: parsed.id,
+              code: p.code,
+              headsign: p.headsign,
+              color: isDark ? p.darkColor : p.color,
+              textColor: isDark ? p.darkTextColor : p.textColor,
+            })
+          } else {
+            const entry = trainFeatures.current.get(parsed.id)
+            if (!entry) continue
+            const p = entry.feature.properties
+            seen.add(key)
+            items.push({
+              kind: 'train',
+              no: parsed.id,
+              code: p.code,
+              headsign: p.headsign,
+              color: isDark ? p.darkColor : p.color,
+              textColor: isDark ? p.darkTextColor : p.textColor,
+            })
+          }
+        }
+        const trainHits = m.getLayer('trains-hit')
+          ? m.queryRenderedFeatures([point.x, point.y], {
+              layers: ['trains-hit'],
+            })
+          : []
+        for (const f of trainHits) {
+          const p = f.properties
+          const no = String(p.no ?? '')
+          const key = `train:${no}`
+          if (!no || seen.has(key)) continue
+          seen.add(key)
           items.push({
+            kind: 'train',
             no,
-            code: p.code,
-            headsign: p.headsign,
-            color: isDark ? p.darkColor : p.color,
-            textColor: isDark ? p.darkTextColor : p.textColor,
+            code: String(p.code ?? ''),
+            headsign: String(p.headsign ?? ''),
+            color: String((isDark ? p.darkColor : p.color) ?? '#555555'),
+            textColor: String(
+              (isDark ? p.darkTextColor : p.textColor) ?? '#ffffff',
+            ),
           })
         }
-        const hits = m.getLayer('buses-hit')
+        const busHits = m.getLayer('buses-hit')
           ? m.queryRenderedFeatures([point.x, point.y], {
               layers: ['buses-hit'],
             })
           : []
-        for (const f of hits) {
+        for (const f of busHits) {
           const p = f.properties
           const no = String(p.no ?? '')
-          if (!no || seen.has(no)) continue
-          seen.add(no)
-          const isDark = paletteRef.current.uiTone === 'dark'
+          const key = `bus:${no}`
+          if (!no || seen.has(key)) continue
+          seen.add(key)
           items.push({
+            kind: 'bus',
             no,
             code: String(p.code ?? ''),
             headsign: String(p.headsign ?? ''),
@@ -2723,8 +3353,14 @@ export function RouteMap({
         return items
       }
       m.on('click', 'routes', (e) => {
-        // A click on a bus or stop over a route goes to the bus or stop.
-        if (busItemsAtPoint(e.point).length) return
+        if (suppressMapClickRef.current) return
+        // A click on a vehicle, stop, or station over a route goes to it.
+        if (vehicleItemsAtPoint(e.point).length) return
+        if (
+          m.getLayer('lrt-stops-hit') &&
+          m.queryRenderedFeatures(e.point, { layers: ['lrt-stops-hit'] }).length
+        )
+          return
         if (
           m.getLayer('stops-hit') &&
           m.queryRenderedFeatures(e.point, { layers: ['stops-hit'] }).length
@@ -2733,17 +3369,16 @@ export function RouteMap({
         const p = e.features?.[0]?.properties
         if (p) popup(e.lngLat, textCard(String(p.code), String(p.name)))
       })
-      let stopPopup: InstanceType<typeof Popup> | null = null
-      let busPopup: InstanceType<typeof Popup> | null = null
-      /** Highlights a stop on the map and opens its interactive route card popup. */
+      /** Highlights a Transjakarta stop on the map and opens its interactive route card popup. */
       const showStopPopup = (
         at: [number, number],
         name: string,
         halte: boolean,
         codes: Array<string>,
       ) => {
-        busPopup?.remove()
-        busPopup = null
+        vehiclePopup?.remove()
+        vehiclePopup = null
+        clearEtaRefresh()
         const focus = m.getSource<GeoJSONSource>('stop-focus')
         focus?.setData({
           type: 'Feature',
@@ -2768,20 +3403,99 @@ export function RouteMap({
             paletteRef.current.uiTone === 'dark',
             (code) => {
               opened.remove()
-              stopFollowBus()
-              busSheetOpenRef.current = true
-              setBusSheetOpen(true)
-              setSelectedBus(null)
+              stopFollowVehicle()
+              vehicleSheetOpenRef.current = true
+              setVehicleSheetOpen(true)
+              setSelectedVehicle(null)
               onRoutesChangeRef.current([code])
             },
           ),
           14,
         )
         stopPopup = opened
-        // The previous popup closes after this handler runs when another
-        // stop is tapped, so only the latest one clears the ring.
         opened.on('close', () => {
           if (stopPopup === opened) focus?.setData(toGeoJSON([]))
+        })
+      }
+      /** Highlights an LRT station and opens its live ETA card refreshed every 30s. */
+      const showLrtStationPopup = (
+        at: [number, number],
+        stopId: string,
+        name: string,
+        operator: string,
+        hasPid: boolean,
+        codes: Array<string>,
+      ) => {
+        vehiclePopup?.remove()
+        vehiclePopup = null
+        clearEtaRefresh()
+        const focusSource = m.getSource<GeoJSONSource>('stop-focus')
+        focusSource?.setData({
+          type: 'Feature',
+          properties: {},
+          geometry: { type: 'Point', coordinates: at },
+        })
+        const { el, etaBox } = stationCard(
+          name,
+          operator,
+          hasPid,
+          codes,
+          lrtRoutesRef.current,
+          paletteRef.current.uiTone === 'dark',
+          (code) => {
+            opened.remove()
+            stopFollowVehicle()
+            vehicleSheetOpenRef.current = true
+            setVehicleSheetOpen(true)
+            setSelectedVehicle(null)
+            onRoutesChangeRef.current([code])
+          },
+        )
+        const opened = popup(at, el, 14)
+        stopPopup = opened
+
+        /** Fetches live station ETA and renders arrival rows inside the popup. */
+        const loadEta = () => {
+          etaCtrl?.abort()
+          const ctrl = new AbortController()
+          etaCtrl = ctrl
+          fetch(`${API}/lrt/stops/${encodeURIComponent(stopId)}/eta`, {
+            signal: ctrl.signal,
+          })
+            .then((r) => (r.ok ? r.json() : Promise.reject(r)))
+            .then((eta: StopEtaResponse) => {
+              if (ctrl.signal.aborted || stopPopup !== opened) return
+              renderStationEta(
+                etaBox,
+                eta,
+                paletteRef.current.uiTone === 'dark',
+                (trainId) => {
+                  opened.remove()
+                  focusSource?.setData(toGeoJSON([]))
+                  stopFollowVehicle()
+                  vehicleSheetOpenRef.current = true
+                  setVehicleSheetOpen(true)
+                  setSelectedVehicle({ kind: 'train', id: trainId })
+                },
+              )
+            })
+            .catch(() => {
+              if (ctrl.signal.aborted || stopPopup !== opened) return
+              etaBox.replaceChildren()
+              const err = document.createElement('p')
+              err.className = 'stop-eta-status'
+              err.textContent = 'Gagal memuat jadwal kedatangan.'
+              etaBox.append(err)
+            })
+        }
+
+        loadEta()
+        etaTimer = setInterval(loadEta, ETA_REFRESH_MS)
+        opened.on('close', () => {
+          if (stopPopup === opened) {
+            clearEtaRefresh()
+            focusSource?.setData(toGeoJSON([]))
+          }
         })
       }
       openStopPopupRef.current = (stop) => {
@@ -2792,8 +3506,42 @@ export function RouteMap({
           stop.routes,
         )
       }
+      openLrtStationPopupRef.current = (stop) => {
+        showLrtStationPopup(
+          [stop.lon, stop.lat],
+          stop.stop_id,
+          stop.name,
+          stop.operator,
+          stop.has_pid,
+          stop.routes,
+        )
+      }
+      m.on('click', 'lrt-stops-hit', (e) => {
+        if (suppressMapClickRef.current) return
+        if (vehicleItemsAtPoint(e.point).length) return
+        const f = e.features?.[0]
+        if (f?.geometry.type !== 'Point') return
+        const stopId = String(f.properties.stop_id ?? '')
+        if (!stopId) return
+        showLrtStationPopup(
+          f.geometry.coordinates as [number, number],
+          stopId,
+          String(f.properties.name ?? ''),
+          String(f.properties.operator ?? 'LRT'),
+          Boolean(f.properties.has_pid),
+          String(f.properties.routes ?? '')
+            .split(',')
+            .filter(Boolean),
+        )
+      })
       m.on('click', 'stops-hit', (e) => {
-        if (busItemsAtPoint(e.point).length) return
+        if (suppressMapClickRef.current) return
+        if (vehicleItemsAtPoint(e.point).length) return
+        if (
+          m.getLayer('lrt-stops-hit') &&
+          m.queryRenderedFeatures(e.point, { layers: ['lrt-stops-hit'] }).length
+        )
+          return
         const f = e.features?.[0]
         if (f?.geometry.type !== 'Point') return
         showStopPopup(
@@ -2803,56 +3551,56 @@ export function RouteMap({
           String(f.properties.routes).split(',').filter(Boolean),
         )
       })
-      // Handle bus body and 3D balloon clicks together so overlapping hits fire once.
+      // Handle bus, train, and 3D balloon clicks together so overlapping hits fire once.
       m.on('click', (e) => {
+        if (suppressMapClickRef.current) return
         setTab('map')
-        const items = busItemsAtPoint(e.point)
+        const items = vehicleItemsAtPoint(e.point)
         if (!items.length) {
-          busPopup?.remove()
-          busPopup = null
+          vehiclePopup?.remove()
+          vehiclePopup = null
           // On mobile while following, an empty map tap collapses the detail
           // sheet or leaves the compact follow bar active instead of exiting.
-          if (!wideRef.current && followBusRef.current) {
-            if (busSheetOpenRef.current) minimizeBusSheet()
+          if (!wideRef.current && followVehicleRef.current) {
+            if (vehicleSheetOpenRef.current) minimizeVehicleSheet()
             return
           }
-          stopFollowBus()
-          busSheetOpenRef.current = true
-          setBusSheetOpen(true)
-          setSelectedBus(null)
+          stopFollowVehicle()
+          vehicleSheetOpenRef.current = true
+          setVehicleSheetOpen(true)
+          setSelectedVehicle(null)
           return
         }
-        busPopup?.remove()
-        busPopup = null
-        if (items.length === 1) {
-          if (items[0].no === selectedBusRef.current) {
-            if (!wideRef.current && !busSheetOpenRef.current) expandBusSheet()
+        vehiclePopup?.remove()
+        vehiclePopup = null
+        const pickItem = (item: { kind: 'bus' | 'train'; no: string }) => {
+          const cur = selectedVehicleRef.current
+          if (cur && cur.kind === item.kind && cur.id === item.no) {
+            if (!wideRef.current && !vehicleSheetOpenRef.current) {
+              expandVehicleSheet()
+            }
             return
           }
-          stopFollowBus()
-          busSheetOpenRef.current = true
-          setBusSheetOpen(true)
-          setSelectedBus(items[0].no)
+          stopFollowVehicle()
+          vehicleSheetOpenRef.current = true
+          setVehicleSheetOpen(true)
+          setSelectedVehicle({ kind: item.kind, id: item.no })
+        }
+        if (items.length === 1) {
+          pickItem(items[0])
           return
         }
         const opened = popup(
           e.lngLat,
-          busPickerCard(items, (no) => {
+          vehiclePickerCard(items, (item) => {
             opened.remove()
-            if (no === selectedBusRef.current) {
-              if (!wideRef.current && !busSheetOpenRef.current) expandBusSheet()
-              return
-            }
-            stopFollowBus()
-            busSheetOpenRef.current = true
-            setBusSheetOpen(true)
-            setSelectedBus(no)
+            pickItem(item)
           }),
           12,
         )
-        busPopup = opened
+        vehiclePopup = opened
         opened.on('close', () => {
-          if (busPopup === opened) busPopup = null
+          if (vehiclePopup === opened) vehiclePopup = null
         })
       })
       m.on('zoomstart', () => {
@@ -2862,12 +3610,14 @@ export function RouteMap({
         zoomingRef.current = false
       })
       m.on('moveend', () => {
-        if (followBusRef.current && !pitchAnimatingRef.current) {
+        if (followVehicleRef.current && !pitchAnimatingRef.current) {
           followSettledRef.current = true
         }
         // Flush buses that entered the viewport after pan/zoom finishes.
         const busSource = m.getSource<GeoJSONSource>('buses')
         if (!busSource || !busFeatures.current.size) return
+        const curSel = selectedVehicleRef.current
+        const selBusId = curSel?.kind === 'bus' ? curSel.id : null
         const b = m.getBounds()
         const minLng = b.getWest() - VIEWPORT_PAD_DEG
         const maxLng = b.getEast() + VIEWPORT_PAD_DEG
@@ -2877,7 +3627,7 @@ export function RouteMap({
         for (const [no, entry] of busFeatures.current) {
           const c = entry.feature.geometry.coordinates
           if (
-            no !== selectedBusRef.current &&
+            no !== selBusId &&
             (c[0] < minLng || c[0] > maxLng || c[1] < minLat || c[1] > maxLat)
           ) {
             continue
@@ -2892,7 +3642,13 @@ export function RouteMap({
         }
         if (updates.length) void busSource.updateData({ update: updates })
       })
-      const interactiveLayers = ['routes', 'stops-hit', 'buses-hit']
+      const interactiveLayers = [
+        'routes',
+        'stops-hit',
+        'lrt-stops-hit',
+        'buses-hit',
+        'trains-hit',
+      ]
       m.on('mousemove', (e) => {
         const layers = interactiveLayers.filter((id) => m.getLayer(id))
         const hitBalloon =
@@ -2904,6 +3660,22 @@ export function RouteMap({
         m.getCanvas().style.cursor = hitBalloon || hitLayer ? 'pointer' : ''
       })
       const canvas = m.getCanvas()
+      /** Tracks pointer gestures so drags never jump follow cameras or trigger clicks. */
+      const onPointerDown = () => {
+        pointerDownRef.current = true
+        if (suppressClickTimerRef.current) {
+          clearTimeout(suppressClickTimerRef.current)
+          suppressClickTimerRef.current = null
+        }
+        suppressMapClickRef.current = false
+      }
+      /** Resumes follow camera updates once the pointer gesture finishes. */
+      const onPointerUp = () => {
+        pointerDownRef.current = false
+        if (draggingRef.current || suppressMapClickRef.current) {
+          markDragClickSuppressed(true)
+        }
+      }
       /** Lets the browser restore a dropped WebGL context and warns the user. */
       const onContextLost = (e: Event) => {
         e.preventDefault()
@@ -2916,9 +3688,20 @@ export function RouteMap({
         setNotice(null)
         m.triggerRepaint()
       }
+      canvas.addEventListener('pointerdown', onPointerDown)
+      window.addEventListener('pointerup', onPointerUp)
+      window.addEventListener('pointercancel', onPointerUp)
+      window.addEventListener('blur', onPointerUp)
       canvas.addEventListener('webglcontextlost', onContextLost)
       canvas.addEventListener('webglcontextrestored', onContextRestored)
       cleanupCanvas = () => {
+        clearEtaRefresh()
+        stopPopup?.remove()
+        vehiclePopup?.remove()
+        canvas.removeEventListener('pointerdown', onPointerDown)
+        window.removeEventListener('pointerup', onPointerUp)
+        window.removeEventListener('pointercancel', onPointerUp)
+        window.removeEventListener('blur', onPointerUp)
         canvas.removeEventListener('webglcontextlost', onContextLost)
         canvas.removeEventListener('webglcontextrestored', onContextRestored)
       }
@@ -2927,6 +3710,7 @@ export function RouteMap({
     return () => {
       cancelled = true
       cancelAnimationFrame(frame.current)
+      frame.current = 0
       cleanupCanvas?.()
       bus3DRef.current = null
       skyboxRef.current = null
@@ -2937,24 +3721,41 @@ export function RouteMap({
 
   useEffect(() => {
     if (!ready) return
-    skyboxRef.current?.setEnabled(followBus)
-  }, [followBus, ready])
+    skyboxRef.current?.setEnabled(followVehicle)
+  }, [followVehicle, ready])
 
   useEffect(() => {
-    if (!feedUrl) return
+    if (!busFeedUrl) {
+      fleetRef.current = new Map()
+      glides.current.clear()
+      busFeatures.current.clear()
+      busBearingsRef.current.clear()
+      pings.current.clear()
+      ringsRef.current = { type: 'FeatureCollection', features: [] }
+      busData.current = busesToGeoJSON([])
+      const empty = { perRoute: new Map<string, number>(), shown: 0 }
+      busCountsRef.current = empty
+      setBusCounts(empty)
+      setFeed('connecting')
+      map.current?.getSource<GeoJSONSource>('buses')?.setData(busData.current)
+      map.current?.getSource<GeoJSONSource>('pings')?.setData(busData.current)
+      if (selectedVehicleRef.current?.kind === 'bus') {
+        selectVehicle(null)
+      }
+      bus3DRef.current?.repaint()
+      return
+    }
     let es: EventSource | undefined
     let retry: ReturnType<typeof setTimeout> | undefined
     let closed = false
-    /** Opens an EventSource for the feed URL and resets the connection fleet. */
+    /** Opens an EventSource for the Transjakarta bus feed and resets the connection fleet. */
     const connect = () => {
       clearTimeout(retry)
       retry = undefined
       es?.close()
-      // Buses by body number for this connection only, so a reconnect
-      // starts clean from the server's first snapshot.
       const fleet = new Map<string, Bus>()
       setFeed('connecting')
-      const source = new EventSource(feedUrl)
+      const source = new EventSource(busFeedUrl)
       es = source
       source.onopen = () => {
         if (!closed && es === source) setFeed('open')
@@ -2973,14 +3774,10 @@ export function RouteMap({
           return
         }
         if (msg.type === 'snapshot' && msg.buses) {
-          // The first message of each connection.
           fleet.clear()
           for (const b of msg.buses) fleet.set(b.bus_body_no, b)
         } else if (msg.type === 'delta') {
           for (const no of msg.remove ?? []) fleet.delete(no)
-          // New buses come whole; known ones only with the fields that changed.
-          // latitude/longitude can move when the route snap changes;
-          // raw_* change only when the bus itself reports a new position.
           for (const u of msg.upsert ?? []) {
             if (
               fleet.has(u.bus_body_no) &&
@@ -2996,7 +3793,6 @@ export function RouteMap({
         fleetRef.current = fleet
         syncBuses.current()
       }
-      // While CONNECTING, EventSource retries natively; CLOSED needs a fallback timer.
       source.onerror = () => {
         if (closed || es !== source) return
         setFeed('closed')
@@ -3030,43 +3826,494 @@ export function RouteMap({
       document.removeEventListener('visibilitychange', onVisibility)
       es?.close()
     }
-  }, [feedUrl])
+  }, [busFeedUrl, selectVehicle])
 
-  // The picked routes that are among those loaded; a pick left over from
-  // other types waits in the URL until its type comes back.
-  const pickKey = routes.filter((c) => routeCodes.has(c)).join(',')
+  useEffect(() => {
+    if (!lrtFeedUrl) {
+      trainFleetRef.current = new Map()
+      trainGlides.current.clear()
+      trainFeatures.current.clear()
+      trainBearingsRef.current.clear()
+      trainData.current = trainsToGeoJSON([])
+      const empty = { perRoute: new Map<string, number>(), shown: 0 }
+      trainCountsRef.current = empty
+      setTrainCounts(empty)
+      lrtHasSnapshotRef.current = false
+      setLrtHasSnapshot(false)
+      setLrtFeed('connecting')
+      map.current
+        ?.getSource<GeoJSONSource>('trains')
+        ?.setData(trainData.current)
+      map.current?.getSource<GeoJSONSource>('train-trails')?.setData({
+        type: 'FeatureCollection',
+        features: [],
+      })
+      if (selectedVehicleRef.current?.kind === 'train') {
+        selectVehicle(null)
+      }
+      bus3DRef.current?.repaint()
+      return
+    }
+    let es: EventSource | undefined
+    let retry: ReturnType<typeof setTimeout> | undefined
+    let closed = false
+    /** Opens an EventSource for /lrt/trains and starts from a clean snapshot map. */
+    const connect = () => {
+      clearTimeout(retry)
+      retry = undefined
+      es?.close()
+      const fleet = new Map<string, LrtTrain>()
+      setLrtFeed('connecting')
+      lrtHasSnapshotRef.current = false
+      setLrtHasSnapshot(false)
+      const source = new EventSource(lrtFeedUrl)
+      es = source
+      source.onopen = () => {
+        if (!closed && es === source) setLrtFeed('open')
+      }
+      source.onmessage = (e) => {
+        if (closed || es !== source) return
+        let msg: {
+          type: string
+          trains?: Array<LrtTrain>
+          upsert?: Array<Partial<LrtTrain> & { train_id: string }>
+          remove?: Array<string>
+        }
+        try {
+          msg = JSON.parse(String(e.data)) as typeof msg
+        } catch {
+          return
+        }
+        if (msg.type === 'snapshot' && msg.trains) {
+          fleet.clear()
+          for (const t of msg.trains) fleet.set(t.train_id, t)
+          lrtHasSnapshotRef.current = true
+          setLrtHasSnapshot(true)
+        } else if (msg.type === 'delta') {
+          for (const id of msg.remove ?? []) fleet.delete(id)
+          for (const u of msg.upsert ?? []) {
+            fleet.set(u.train_id, {
+              ...fleet.get(u.train_id),
+              ...u,
+            } as LrtTrain)
+          }
+        } else return
+        trainFleetRef.current = fleet
+        syncTrains.current()
+      }
+      source.onerror = () => {
+        if (closed || es !== source) return
+        setLrtFeed('closed')
+        if (source.readyState === EventSource.CLOSED) {
+          source.close()
+          clearTimeout(retry)
+          retry = setTimeout(connect, 3000)
+        }
+      }
+    }
+    /** Reconnects when the browser regains network connectivity. */
+    const onOnline = () => {
+      if (!closed && es?.readyState !== EventSource.OPEN) connect()
+    }
+    /** Reconnects when a hidden tab becomes visible again after a drop. */
+    const onVisibility = () => {
+      if (
+        !closed &&
+        document.visibilityState === 'visible' &&
+        es?.readyState !== EventSource.OPEN
+      )
+        connect()
+    }
+    connect()
+    window.addEventListener('online', onOnline)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      closed = true
+      clearTimeout(retry)
+      window.removeEventListener('online', onOnline)
+      document.removeEventListener('visibilitychange', onVisibility)
+      es?.close()
+    }
+  }, [lrtFeedUrl, selectVehicle])
+
+  // Picked routes currently loaded; picks from disabled services stay in the URL until re-enabled.
+  const pickKey = routes.filter((c) => allRouteCodes.has(c)).join(',')
   const picked = useMemo(
     () => new Set(pickKey.split(',').filter(Boolean)),
     [pickKey],
   )
   const pickedRef = useRef(picked)
   pickedRef.current = picked
-  const routeCodesRef = useRef(routeCodes)
-  routeCodesRef.current = routeCodes
-  const selectedBusRef = useRef(selectedBus)
-  selectedBusRef.current = selectedBus
+  const tjRouteCodesRef = useRef(tjRouteCodes)
+  tjRouteCodesRef.current = tjRouteCodes
+  const lrtRouteCodesRef = useRef(lrtRouteCodes)
+  lrtRouteCodesRef.current = lrtRouteCodes
   const focusRef = useRef<{
-    bus: Bus | undefined
+    vehicle: SelectedVehicle | null
     color: string
     darkColor: string
     path: Array<[number, number]>
     tail: Array<[number, number]>
     upcomingStops: Array<RouteStop>
     nextStop: RouteStop | null
+    lat: number
+    lon: number
   }>({
-    bus: undefined,
+    vehicle: null,
     color: '#555555',
     darkColor: liftColorForDark('#555555'),
     path: [],
     tail: [],
     upcomingStops: [],
     nextStop: null,
+    lat: NaN,
+    lon: NaN,
   })
+  const ensureAnimLoop = useRef<() => void>(() => {})
   const syncBuses = useRef<() => void>(() => {})
+  const syncTrains = useRef<() => void>(() => {})
 
-  /** Syncs the live fleet to React counts, the focus line, and MapLibre via updateData. */
+  /** Returns the current coordinates and bearing for the selected bus or train. */
+  const getSelectedEntry = useCallback((): {
+    coords: [number, number]
+    bearing: number
+  } | null => {
+    const sel = selectedVehicleRef.current
+    if (!sel) return null
+    if (sel.kind === 'bus') {
+      const entry = busFeatures.current.get(sel.id)
+      if (!entry) return null
+      return {
+        coords: entry.feature.geometry.coordinates as [number, number],
+        bearing: entry.feature.properties.bearing,
+      }
+    }
+    const entry = trainFeatures.current.get(sel.id)
+    if (!entry) return null
+    return {
+      coords: entry.feature.geometry.coordinates as [number, number],
+      bearing: entry.feature.properties.bearing,
+    }
+  }, [])
+
+  /** Writes focus line, upcoming stops, and next stop sources for the active vehicle. */
+  const applyFocusTripSources = useCallback(
+    (
+      vehicle: SelectedVehicle,
+      lon: number,
+      lat: number,
+      color: string,
+      darkColor: string,
+      trip: FocusTrip,
+      drawnCoords?: [number, number],
+    ) => {
+      const focusPath: Array<[number, number]> = [[lon, lat], ...trip.tail]
+      focusRef.current = {
+        vehicle,
+        color,
+        darkColor,
+        path: focusPath,
+        tail: trip.tail,
+        upcomingStops: trip.upcomingStops,
+        nextStop: trip.nextStop,
+        lat,
+        lon,
+      }
+      const m = map.current
+      m?.getSource<GeoJSONSource>('focus-stops')?.setData(
+        focusStopsToGeoJSON(
+          trip.upcomingStops,
+          color,
+          darkColor,
+          trip.nextStop?.name ?? '',
+        ),
+      )
+      m?.getSource<GeoJSONSource>('next-stop')?.setData(
+        nextStopToGeoJSON(trip.nextStop, color, darkColor),
+      )
+      const initialFocusPath: Array<[number, number]> =
+        drawnCoords && trip.tail.length > 0
+          ? [drawnCoords, ...trip.tail]
+          : focusPath
+      m?.getSource<GeoJSONSource>('focus')?.setData({
+        type: 'FeatureCollection',
+        features:
+          initialFocusPath.length > 1
+            ? [
+                {
+                  type: 'Feature',
+                  properties: { color, darkColor },
+                  geometry: {
+                    type: 'LineString',
+                    coordinates: initialFocusPath,
+                  },
+                },
+              ]
+            : [],
+      })
+    },
+    [],
+  )
+
+  /** Clears the focus line, upcoming stops, and next stop ring when nothing is selected. */
+  const clearFocusSources = useCallback(() => {
+    focusRef.current = {
+      vehicle: null,
+      color: '#555555',
+      darkColor: liftColorForDark('#555555'),
+      path: [],
+      tail: [],
+      upcomingStops: [],
+      nextStop: null,
+      lat: NaN,
+      lon: NaN,
+    }
+    const m = map.current
+    m?.getSource<GeoJSONSource>('focus')?.setData(toGeoJSON([]))
+    m?.getSource<GeoJSONSource>('focus-stops')?.setData(toGeoJSON([]))
+    m?.getSource<GeoJSONSource>('next-stop')?.setData(toGeoJSON([]))
+  }, [])
+
+  /** Starts the shared animation loop when idle so buses and trains advance together. */
+  ensureAnimLoop.current = () => {
+    const m = map.current
+    if (!m || frame.current !== 0) return
+    /** Advances active bus and LRT glides, trails, pings, and follow cameras in one frame. */
+    function draw(t: number) {
+      let busy = false
+      const mm = map.current
+      if (!mm) {
+        frame.current = 0
+        return
+      }
+      const still = matchMedia('(prefers-reduced-motion: reduce)').matches
+      const zoom = mm.getZoom()
+      const in3D = zoom > VEHICLE_3D_ZOOM[1] + 0.05
+      const allowGeoJsonFlush =
+        !in3D || t - lastGeoJson3DRef.current >= GEOJSON_3D_THROTTLE_MS
+      const bounds = mm.getBounds()
+      const minLng = bounds.getWest() - VIEWPORT_PAD_DEG
+      const maxLng = bounds.getEast() + VIEWPORT_PAD_DEG
+      const minLat = bounds.getSouth() - VIEWPORT_PAD_DEG
+      const maxLat = bounds.getNorth() + VIEWPORT_PAD_DEG
+      const dt = Math.min(1000, Math.max(0, t - lastFrame.current))
+      const turn = 1 - Math.exp(-dt / TURN_MS)
+      lastFrame.current = t
+      const sel = selectedVehicleRef.current
+      const selBusId = sel?.kind === 'bus' ? sel.id : null
+      const selTrainId = sel?.kind === 'train' ? sel.id : null
+      const busUpdates: Array<GeoJSONFeatureDiff> = []
+      const trainUpdates: Array<GeoJSONFeatureDiff> = []
+      let anyMoved = false
+      let trainsMoved = false
+      let selectedMovedAt: Vec | null = null
+      let selectedBearing: number | null = null
+
+      for (const [no, entry] of busFeatures.current) {
+        const g = glides.current.get(no)
+        if (!g) continue
+        const { at, heading } = glideAt(g, t)
+        const prevCoords = entry.feature.geometry.coordinates
+        const coordChanged =
+          Math.abs(prevCoords[0] - at[0]) > 1e-7 ||
+          Math.abs(prevCoords[1] - at[1]) > 1e-7
+        const aim =
+          heading ?? (g.moved ? g.h : (busBearingsRef.current.get(no) ?? g.h))
+        const diff = ((aim - g.h + 540) % 360) - 180
+        g.h = still ? aim : (g.h + diff * turn + 360) % 360
+        const bearingChanged =
+          Math.abs(entry.feature.properties.bearing - g.h) > 0.1
+        if (coordChanged) {
+          entry.feature.geometry.coordinates = at
+          anyMoved = true
+          if (no === selBusId) selectedMovedAt = at
+        }
+        if (bearingChanged) {
+          entry.feature.properties.bearing = g.h
+          anyMoved = true
+        }
+        if (no === selBusId) selectedBearing = g.h
+        if (allowGeoJsonFlush && (coordChanged || bearingChanged)) {
+          const inViewport =
+            no === selBusId ||
+            (at[0] >= minLng &&
+              at[0] <= maxLng &&
+              at[1] >= minLat &&
+              at[1] <= maxLat)
+          if (inViewport) {
+            busUpdates.push({
+              id: no,
+              ...(coordChanged
+                ? { newGeometry: { type: 'Point', coordinates: at } }
+                : {}),
+              ...(bearingChanged
+                ? { addOrUpdateProperties: [{ key: 'bearing', value: g.h }] }
+                : {}),
+            })
+          }
+        }
+        busy ||= heading !== null || Math.abs(diff) > 0.5
+      }
+
+      for (const [id, entry] of trainFeatures.current) {
+        const g = trainGlides.current.get(id)
+        if (!g) continue
+        const { at, heading } = glideAt(g, t)
+        const prevCoords = entry.feature.geometry.coordinates
+        const coordChanged =
+          Math.abs(prevCoords[0] - at[0]) > 1e-7 ||
+          Math.abs(prevCoords[1] - at[1]) > 1e-7
+        const aim =
+          heading ?? (g.moved ? g.h : (trainBearingsRef.current.get(id) ?? g.h))
+        const diff = ((aim - g.h + 540) % 360) - 180
+        g.h = still ? aim : (g.h + diff * turn + 360) % 360
+        const bearingChanged =
+          Math.abs(entry.feature.properties.bearing - g.h) > 0.1
+        if (coordChanged) {
+          entry.feature.geometry.coordinates = at
+          anyMoved = true
+          trainsMoved = true
+          if (id === selTrainId) selectedMovedAt = at
+        }
+        if (bearingChanged) {
+          entry.feature.properties.bearing = g.h
+          anyMoved = true
+          trainsMoved = true
+        }
+        if (id === selTrainId) selectedBearing = g.h
+        if (coordChanged || bearingChanged) {
+          trainUpdates.push({
+            id,
+            ...(coordChanged
+              ? { newGeometry: { type: 'Point', coordinates: at } }
+              : {}),
+            ...(bearingChanged
+              ? { addOrUpdateProperties: [{ key: 'bearing', value: g.h }] }
+              : {}),
+          })
+        }
+        busy ||= heading !== null || Math.abs(diff) > 0.5
+      }
+
+      if (anyMoved) bus3DRef.current?.repaint()
+      if (busUpdates.length) {
+        if (in3D) lastGeoJson3DRef.current = t
+        void mm.getSource<GeoJSONSource>('buses')?.updateData({
+          update: busUpdates,
+        })
+      }
+      if (trainUpdates.length) {
+        void mm.getSource<GeoJSONSource>('trains')?.updateData({
+          update: trainUpdates,
+        })
+        if (trainsMoved && zoom < VEHICLE_3D_ZOOM[1] + 0.05) {
+          mm.getSource<GeoJSONSource>('train-trails')?.setData(
+            buildTrailsGeoJSON(
+              trainFeatures.current.values(),
+              trackMetricsRef.current,
+            ),
+          )
+        }
+      }
+      if (selectedMovedAt && focusRef.current.tail.length > 0) {
+        mm.getSource<GeoJSONSource>('focus')?.setData({
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              properties: {
+                color: focusRef.current.color,
+                darkColor: focusRef.current.darkColor,
+              },
+              geometry: {
+                type: 'LineString',
+                coordinates: [selectedMovedAt, ...focusRef.current.tail],
+              },
+            },
+          ],
+        })
+      }
+      if (
+        sel &&
+        followVehicleRef.current &&
+        followSettledRef.current &&
+        !zoomingRef.current &&
+        !rotatingRef.current &&
+        !pointerDownRef.current &&
+        !draggingRef.current
+      ) {
+        const coords =
+          selectedMovedAt ??
+          (sel.kind === 'bus'
+            ? busFeatures.current.get(sel.id)?.feature.geometry.coordinates
+            : trainFeatures.current.get(sel.id)?.feature.geometry.coordinates)
+        const targetBearing =
+          selectedBearing ??
+          (sel.kind === 'bus'
+            ? busFeatures.current.get(sel.id)?.feature.properties.bearing
+            : trainFeatures.current.get(sel.id)?.feature.properties.bearing)
+        if (coords && typeof targetBearing === 'number') {
+          const selAt = coords as [number, number]
+          if (followCameraRef.current === 'chase') {
+            const curBearing = mm.getBearing()
+            const bDiff = shortestAngleDelta(curBearing, targetBearing)
+            const camTurn = still
+              ? 1
+              : 1 - Math.exp(-Math.min(64, dt) / CAMERA_TURN_MS)
+            const nextBearing =
+              Math.abs(bDiff) < 0.05
+                ? targetBearing
+                : curBearing + bDiff * camTurn
+            if (selectedMovedAt || Math.abs(bDiff) >= 0.05) {
+              mm.jumpTo({ center: selAt, bearing: nextBearing })
+            }
+            busy ||= Math.abs(bDiff) > FOLLOW_HEADING_STOP_EPS
+          } else if (selectedMovedAt) {
+            mm.jumpTo({ center: selAt })
+          }
+        }
+      }
+      const rings = ringsRef.current
+      if (rings.features.length) {
+        if (zoom < VEHICLE_3D_ZOOM[1]) {
+          const ringUpdates: Array<GeoJSONFeatureDiff> = []
+          for (const rf of rings.features) {
+            const bf = busFeatures.current.get(rf.properties.no)?.feature
+            if (!bf) continue
+            const c = bf.geometry.coordinates
+            if (
+              rf.geometry.coordinates[0] !== c[0] ||
+              rf.geometry.coordinates[1] !== c[1]
+            ) {
+              rf.geometry.coordinates = c
+              ringUpdates.push({
+                id: rf.properties.no,
+                newGeometry: { type: 'Point', coordinates: c },
+              })
+            }
+          }
+          if (ringUpdates.length) {
+            void mm.getSource<GeoJSONSource>('pings')?.updateData({
+              update: ringUpdates,
+            })
+          }
+          const { radius, opacity } = pingPaint(t)
+          if (mm.getLayer('bus-ping')) {
+            mm.setPaintProperty('bus-ping', 'circle-radius', radius)
+            mm.setPaintProperty('bus-ping', 'circle-opacity', opacity)
+          }
+        }
+        busy ||= [...pings.current.values()].some((t0) => t - t0 < PING_MS)
+      }
+      frame.current = busy ? requestAnimationFrame(draw) : 0
+    }
+    lastFrame.current = performance.now()
+    frame.current = requestAnimationFrame(draw)
+  }
+
+  /** Syncs the live Transjakarta fleet to counts, the focus line, and MapLibre via updateData. */
   syncBuses.current = () => {
-    const codes = routeCodesRef.current
+    const codes = tjRouteCodesRef.current
     const pick = pickedRef.current
     const perRoute = new Map<string, number>()
     const shown: Array<Bus> = []
@@ -3078,7 +4325,6 @@ export function RouteMap({
       perRoute.set(b.route_code, (perRoute.get(b.route_code) ?? 0) + 1)
       if (!pick.size || pick.has(b.route_code)) shown.push(b)
     }
-    // Skip React state updates when only bus positions changed, avoiding full JSX re-renders.
     if (
       shown.length !== busCountsRef.current.shown ||
       !sameCounts(perRoute, busCountsRef.current.perRoute)
@@ -3088,43 +4334,14 @@ export function RouteMap({
       setBusCounts(next)
     }
 
-    const sel = selectedBusRef.current
-    const focusBus = sel ? shown.find((b) => b.bus_body_no === sel) : undefined
-    const focusColor = focusBus
-      ? `#${focusBus.route_color || '555555'}`
-      : '#555555'
-    const focusDarkColor = liftColorForDark(focusColor)
-    const trip = focusBus
+    const sel = selectedVehicleRef.current
+    const selBusId = sel?.kind === 'bus' ? sel.id : null
+    const focusBus = selBusId
+      ? shown.find((b) => b.bus_body_no === selBusId)
+      : undefined
+    const focusTripData = focusBus
       ? focusTrip(focusBus, routesRef.current)
-      : { tail: [], upcomingStops: [], nextStop: null }
-    const focusPath: Array<[number, number]> = focusBus
-      ? [[focusBus.longitude, focusBus.latitude], ...trip.tail]
-      : []
-    focusRef.current = {
-      bus: focusBus,
-      color: focusColor,
-      darkColor: focusDarkColor,
-      path: focusPath,
-      tail: trip.tail,
-      upcomingStops: trip.upcomingStops,
-      nextStop: trip.nextStop,
-    }
-    const m = map.current
-    m?.getSource<GeoJSONSource>('focus-stops')?.setData(
-      focusBus
-        ? focusStopsToGeoJSON(
-            trip.upcomingStops,
-            focusColor,
-            focusDarkColor,
-            trip.nextStop?.name ?? '',
-          )
-        : toGeoJSON([]),
-    )
-    m?.getSource<GeoJSONSource>('next-stop')?.setData(
-      focusBus
-        ? nextStopToGeoJSON(trip.nextStop, focusColor, focusDarkColor)
-        : toGeoJSON([]),
-    )
+      : null
 
     const still = matchMedia('(prefers-reduced-motion: reduce)').matches
     const now = performance.now()
@@ -3134,8 +4351,6 @@ export function RouteMap({
     const remove: Array<string> = []
     const bearings = new Map<string, number>()
 
-    // Each bus glides from where it's drawn now to its new position, along
-    // its route line when it's on one. Far or implausibly fast moves jump.
     for (const bus of shown) {
       const no = bus.bus_body_no
       seen.add(no)
@@ -3159,7 +4374,7 @@ export function RouteMap({
           still ||
           d > JUMP_M ||
           (d > 250 && d / Math.max(1, gap / 1000) > JUMP_SPEED)
-        const dir = jump ? undefined : busDirection(bus, routesRef.current)
+        const dir = jump ? undefined : vehicleDirection(bus, routesRef.current)
         const line = dir?.path.map(([lat, lon]): Vec => [lon, lat]) ?? null
         glides.current.set(
           no,
@@ -3174,7 +4389,6 @@ export function RouteMap({
           }),
         )
       }
-      // Start from where it's drawn, so nothing flashes at the new spot.
       const g2 = glides.current.get(no)!
       const at = glideAt(g2, now).at
       const existing = busFeatures.current.get(no)
@@ -3258,6 +4472,7 @@ export function RouteMap({
       }
     }
 
+    busBearingsRef.current = bearings
     for (const no of glides.current.keys())
       if (!seen.has(no)) glides.current.delete(no)
     for (const no of busFeatures.current.keys()) {
@@ -3266,12 +4481,17 @@ export function RouteMap({
         remove.push(no)
       }
     }
-    if (followBusRef.current && (!sel || !busFeatures.current.has(sel))) {
-      stopFollowBus()
+    if (
+      followVehicleRef.current &&
+      selBusId &&
+      !busFeatures.current.has(selBusId)
+    ) {
+      stopFollowVehicle()
     }
     busData.current.features = [...busFeatures.current.values()].map(
       (x) => x.feature,
     )
+    const m = map.current
     const busSource = m?.getSource<GeoJSONSource>('buses')
     if (busSource && (add.length || remove.length || update.length)) {
       void busSource.updateData({
@@ -3281,32 +4501,27 @@ export function RouteMap({
       })
       bus3DRef.current?.repaint()
     }
-    // Sync focus line to the selected bus's glided position immediately.
-    const focusEntry = sel ? busFeatures.current.get(sel) : undefined
-    const initialFocusPath: Array<[number, number]> =
-      focusBus && focusEntry && trip.tail.length > 0
-        ? [
-            focusEntry.feature.geometry.coordinates as [number, number],
-            ...trip.tail,
-          ]
-        : focusPath
-    m?.getSource<GeoJSONSource>('focus')?.setData({
-      type: 'FeatureCollection',
-      features:
-        focusBus && initialFocusPath.length > 1
-          ? [
-              {
-                type: 'Feature',
-                properties: { color: focusColor, darkColor: focusDarkColor },
-                geometry: { type: 'LineString', coordinates: initialFocusPath },
-              },
-            ]
-          : [],
-    })
+    if (selBusId && focusBus && focusTripData) {
+      const focusColor = `#${focusBus.route_color || '555555'}`
+      const focusEntry = busFeatures.current.get(selBusId)
+      applyFocusTripSources(
+        { kind: 'bus', id: selBusId },
+        focusBus.longitude,
+        focusBus.latitude,
+        focusColor,
+        liftColorForDark(focusColor),
+        focusTripData,
+        focusEntry?.feature.geometry.coordinates as
+          [number, number] | undefined,
+      )
+    } else if (selBusId) {
+      clearFocusSources()
+    } else if (!sel) {
+      clearFocusSources()
+    }
 
     for (const [no, t0] of pings.current)
       if (now - t0 >= PING_MS || still) pings.current.delete(no)
-    // Rings share their bus's geometry, so they glide along with it.
     const rings: FeatureCollection<Point, BusProperties & { t0: number }> = {
       type: 'FeatureCollection',
       features: [...pings.current.entries()]
@@ -3323,258 +4538,376 @@ export function RouteMap({
           }
         }),
     }
+    ringsRef.current = rings
     m?.getSource<GeoJSONSource>('pings')?.setData(rings)
-    // The new frame loop reads this message's rings, so drop the old one.
-    cancelAnimationFrame(frame.current)
-    if (!m || !busSource) return
-    /** Draws one frame and keeps going while a bus or a ring still moves. */
-    function draw(t: number) {
-      let busy = false
-      const mm = map.current
-      const zoom = mm ? mm.getZoom() : 11
-      const in3D = zoom > VEHICLE_3D_ZOOM[1] + 0.05
-      const allowGeoJsonFlush =
-        !in3D || t - lastGeoJson3DRef.current >= GEOJSON_3D_THROTTLE_MS
-      const bounds = mm?.getBounds()
-      const minLng = bounds ? bounds.getWest() - VIEWPORT_PAD_DEG : -180
-      const maxLng = bounds ? bounds.getEast() + VIEWPORT_PAD_DEG : 180
-      const minLat = bounds ? bounds.getSouth() - VIEWPORT_PAD_DEG : -90
-      const maxLat = bounds ? bounds.getNorth() + VIEWPORT_PAD_DEG : 90
-      const dt = Math.min(1000, Math.max(0, t - lastFrame.current))
-      const turn = 1 - Math.exp(-dt / TURN_MS)
-      lastFrame.current = t
-      const selNo = selectedBusRef.current
-      const frameUpdates: Array<GeoJSONFeatureDiff> = []
-      let anyMoved = false
-      let selectedMovedAt: Vec | null = null
-      for (const [no, entry] of busFeatures.current) {
-        const g = glides.current.get(no)
-        if (!g) continue
-        const { at, heading } = glideAt(g, t)
-        const prevCoords = entry.feature.geometry.coordinates
+    ensureAnimLoop.current()
+  }
+
+  /** Syncs the live LRT fleet to counts, trails, the focus line, and MapLibre via updateData. */
+  syncTrains.current = () => {
+    const codes = lrtRouteCodesRef.current
+    const pick = pickedRef.current
+    const perRoute = new Map<string, number>()
+    const shown: Array<LrtTrain> = []
+    for (const t of trainFleetRef.current.values()) {
+      if (!codes.has(t.route_code)) continue
+      if (!Number.isFinite(t.latitude) || !Number.isFinite(t.longitude)) {
+        continue
+      }
+      perRoute.set(t.route_code, (perRoute.get(t.route_code) ?? 0) + 1)
+      if (!pick.size || pick.has(t.route_code)) shown.push(t)
+    }
+    if (
+      shown.length !== trainCountsRef.current.shown ||
+      !sameCounts(perRoute, trainCountsRef.current.perRoute)
+    ) {
+      const next = { perRoute, shown: shown.length }
+      trainCountsRef.current = next
+      setTrainCounts(next)
+    }
+
+    const sel = selectedVehicleRef.current
+    const selTrainId = sel?.kind === 'train' ? sel.id : null
+    const focusTrain = selTrainId
+      ? shown.find((t) => t.train_id === selTrainId)
+      : undefined
+    if (
+      selTrainId &&
+      lrtHasSnapshotRef.current &&
+      !focusTrain &&
+      followVehicleRef.current
+    ) {
+      stopFollowVehicle()
+    }
+    const focusTripData = focusTrain
+      ? focusTrip(focusTrain, lrtRoutesRef.current)
+      : null
+
+    const still = matchMedia('(prefers-reduced-motion: reduce)').matches
+    const now = performance.now()
+    const seen = new Set<string>()
+    const add: Array<TrainFeature> = []
+    const update: Array<GeoJSONFeatureDiff> = []
+    const remove: Array<string> = []
+    const bearings = new Map<string, number>()
+
+    for (const train of shown) {
+      const id = train.train_id
+      seen.add(id)
+      const bearing = Number.isFinite(train.bearing) ? train.bearing : 0
+      bearings.set(id, bearing)
+      const to: Vec = [train.longitude, train.latitude]
+      const k = Math.cos((train.latitude * Math.PI) / 180)
+      const g = trainGlides.current.get(id)
+      const last = g?.path[g.path.length - 1]
+      if (!g || last![0] !== to[0] || last![1] !== to[1]) {
+        const at = g ? glideAt(g, now).at : to
+        const gap = g ? now - g.t0 : 0
+        const iv =
+          gap >= GAP_RANGE[0] && gap <= 10_000
+            ? g!.iv
+              ? g!.iv * 0.65 + gap * 0.35
+              : gap
+            : (g?.iv ?? 0)
+        const d = metres(at, to, k)
+        const jump =
+          still ||
+          d > JUMP_M ||
+          (d > 250 && d / Math.max(1, gap / 1000) > LRT_JUMP_SPEED)
+        const dir = jump
+          ? undefined
+          : vehicleDirection(train, lrtRoutesRef.current)
+        const line = dir?.path.map(([lat, lon]): Vec => [lon, lat]) ?? null
+        trainGlides.current.set(
+          id,
+          makeGlide(
+            jump ? [to] : glidePath(at, to, line, k, LRT_SNAP_M, 160),
+            k,
+            {
+              t0: now,
+              ms: jump
+                ? 0
+                : Math.min(
+                    LRT_GLIDE_MAX_MS,
+                    Math.max(LRT_GLIDE_MIN_MS, iv || LRT_GLIDE_MS),
+                  ),
+              iv,
+              h: g?.h ?? bearing,
+              moved: (g?.moved ?? false) || (!jump && d > 3),
+            },
+          ),
+        )
+      }
+      const g2 = trainGlides.current.get(id)!
+      const at = glideAt(g2, now).at
+      const existing = trainFeatures.current.get(id)
+      if (!existing) {
+        const feature = trainFeature(train)
+        feature.geometry.coordinates = at
+        feature.properties.bearing = g2.h
+        trainFeatures.current.set(id, { feature, train })
+        add.push(feature)
+      } else {
+        const prev = existing.train
+        const prevCoords = existing.feature.geometry.coordinates
         const coordChanged =
           Math.abs(prevCoords[0] - at[0]) > 1e-7 ||
           Math.abs(prevCoords[1] - at[1]) > 1e-7
-        // Point where the bus is going while it moves; once it stops, keep
-        // that heading, or the reported one if it has never moved.
-        const aim = heading ?? (g.moved ? g.h : (bearings.get(no) ?? g.h))
-        const diff = ((aim - g.h + 540) % 360) - 180
-        g.h = still ? aim : (g.h + diff * turn + 360) % 360
-        const bearingChanged =
-          Math.abs(entry.feature.properties.bearing - g.h) > 0.1
-        if (coordChanged) {
-          entry.feature.geometry.coordinates = at
-          anyMoved = true
-          if (no === selNo) selectedMovedAt = at
+        if (coordChanged) existing.feature.geometry.coordinates = at
+        const propDiffs: Array<{ key: string; value: unknown }> = []
+        if (prev.route_code !== train.route_code) {
+          const metrics = lrtBadgeMetrics(train.route_code)
+          const nextKind = classifyVehicle('LRT', train.route_code)
+          Object.assign(existing.feature.properties, {
+            code: train.route_code,
+            label: train.route_code,
+            kind: nextKind,
+            ...metrics,
+          })
+          propDiffs.push(
+            { key: 'code', value: train.route_code },
+            { key: 'label', value: train.route_code },
+            { key: 'kind', value: nextKind },
+            { key: 'textSize', value: metrics.textSize },
+            { key: 'radius', value: metrics.radius },
+          )
         }
-        if (bearingChanged) {
-          entry.feature.properties.bearing = g.h
-          anyMoved = true
+        if (prev.trip_headsign !== train.trip_headsign) {
+          existing.feature.properties.headsign = train.trip_headsign
+          propDiffs.push({ key: 'headsign', value: train.trip_headsign })
         }
-        if (allowGeoJsonFlush && (coordChanged || bearingChanged)) {
-          const inViewport =
-            no === selNo ||
-            (at[0] >= minLng &&
-              at[0] <= maxLng &&
-              at[1] >= minLat &&
-              at[1] <= maxLat)
-          if (inViewport) {
-            frameUpdates.push({
-              id: no,
-              ...(coordChanged
-                ? { newGeometry: { type: 'Point', coordinates: at } }
-                : {}),
-              ...(bearingChanged
-                ? { addOrUpdateProperties: [{ key: 'bearing', value: g.h }] }
-                : {}),
-            })
-          }
+        if (prev.next_stop_name !== train.next_stop_name) {
+          existing.feature.properties.next = train.next_stop_name
+          propDiffs.push({ key: 'next', value: train.next_stop_name })
         }
-        busy ||= heading !== null || Math.abs(diff) > 0.5
-      }
-      if (anyMoved) bus3DRef.current?.repaint()
-      if (frameUpdates.length) {
-        if (in3D) lastGeoJson3DRef.current = t
-        void mm?.getSource<GeoJSONSource>('buses')?.updateData({
-          update: frameUpdates,
-        })
-      }
-      // Keep the route-ahead line attached to the gliding selected bus.
-      if (mm && selectedMovedAt && focusRef.current.tail.length > 0) {
-        mm.getSource<GeoJSONSource>('focus')?.setData({
-          type: 'FeatureCollection',
-          features: [
-            {
-              type: 'Feature',
-              properties: {
-                color: focusRef.current.color,
-                darkColor: focusRef.current.darkColor,
-              },
-              geometry: {
-                type: 'LineString',
-                coordinates: [selectedMovedAt, ...focusRef.current.tail],
-              },
-            },
-          ],
-        })
-      }
-      if (
-        mm &&
-        selNo &&
-        followBusRef.current &&
-        followSettledRef.current &&
-        !zoomingRef.current &&
-        !rotatingRef.current
-      ) {
-        const selEntry = busFeatures.current.get(selNo)
-        if (selEntry) {
-          const selAt = selEntry.feature.geometry.coordinates as [
-            number,
-            number,
-          ]
-          const mode = followCameraRef.current
-          if (mode === 'chase') {
-            const targetBearing = selEntry.feature.properties.bearing
-            const curBearing = mm.getBearing()
-            const bDiff = shortestAngleDelta(curBearing, targetBearing)
-            // Clamp camera dt so the first frame after a pause never snaps abruptly.
-            const camTurn = still
-              ? 1
-              : 1 - Math.exp(-Math.min(64, dt) / CAMERA_TURN_MS)
-            const nextBearing =
-              Math.abs(bDiff) < 0.05
-                ? targetBearing
-                : curBearing + bDiff * camTurn
-            if (selectedMovedAt || Math.abs(bDiff) >= 0.05) {
-              mm.jumpTo({ center: selAt, bearing: nextBearing })
-            }
-            busy ||= Math.abs(bDiff) > FOLLOW_HEADING_STOP_EPS
-          } else if (selectedMovedAt) {
-            mm.jumpTo({ center: selAt })
-          }
+        if (prev.route_color !== train.route_color) {
+          const color = hexColor(train.route_color, '555555')
+          const darkColor = liftColorForDark(color)
+          const darkTextColor = contrastTextForHex(darkColor)
+          existing.feature.properties.color = color
+          existing.feature.properties.darkColor = darkColor
+          existing.feature.properties.darkTextColor = darkTextColor
+          propDiffs.push(
+            { key: 'color', value: color },
+            { key: 'darkColor', value: darkColor },
+            { key: 'darkTextColor', value: darkTextColor },
+          )
+        }
+        if (prev.route_text_color !== train.route_text_color) {
+          const textColor = hexColor(train.route_text_color, 'ffffff')
+          existing.feature.properties.textColor = textColor
+          propDiffs.push({ key: 'textColor', value: textColor })
+        }
+        if (Math.abs(existing.feature.properties.bearing - g2.h) > 0.1) {
+          existing.feature.properties.bearing = g2.h
+          propDiffs.push({ key: 'bearing', value: g2.h })
+        }
+        existing.train = train
+        if (coordChanged || propDiffs.length) {
+          update.push({
+            id,
+            ...(coordChanged
+              ? { newGeometry: { type: 'Point', coordinates: at } }
+              : {}),
+            ...(propDiffs.length ? { addOrUpdateProperties: propDiffs } : {}),
+          })
         }
       }
-      if (mm && rings.features.length) {
-        if (zoom < VEHICLE_3D_ZOOM[1]) {
-          const ringUpdates: Array<GeoJSONFeatureDiff> = []
-          for (const rf of rings.features) {
-            const bf = busFeatures.current.get(rf.properties.no)?.feature
-            if (!bf) continue
-            const c = bf.geometry.coordinates
-            if (
-              rf.geometry.coordinates[0] !== c[0] ||
-              rf.geometry.coordinates[1] !== c[1]
-            ) {
-              rf.geometry.coordinates = c
-              ringUpdates.push({
-                id: rf.properties.no,
-                newGeometry: { type: 'Point', coordinates: c },
-              })
-            }
-          }
-          if (ringUpdates.length) {
-            void mm.getSource<GeoJSONSource>('pings')?.updateData({
-              update: ringUpdates,
-            })
-          }
-          const { radius, opacity } = pingPaint(t)
-          if (mm.getLayer('bus-ping')) {
-            mm.setPaintProperty('bus-ping', 'circle-radius', radius)
-            mm.setPaintProperty('bus-ping', 'circle-opacity', opacity)
-          }
-        }
-        busy ||= [...pings.current.values()].some((t0) => t - t0 < PING_MS)
-      }
-      frame.current = busy && mm ? requestAnimationFrame(draw) : 0
     }
-    lastFrame.current = performance.now()
-    frame.current = requestAnimationFrame(draw)
+
+    trainBearingsRef.current = bearings
+    for (const id of trainGlides.current.keys())
+      if (!seen.has(id)) trainGlides.current.delete(id)
+    for (const id of trainFeatures.current.keys()) {
+      if (!seen.has(id)) {
+        trainFeatures.current.delete(id)
+        remove.push(id)
+      }
+    }
+    trainData.current.features = [...trainFeatures.current.values()].map(
+      (x) => x.feature,
+    )
+    const m = map.current
+    const trainSource = m?.getSource<GeoJSONSource>('trains')
+    if (trainSource && (add.length || remove.length || update.length)) {
+      void trainSource.updateData({
+        ...(add.length ? { add } : {}),
+        ...(remove.length ? { remove } : {}),
+        ...(update.length ? { update } : {}),
+      })
+      bus3DRef.current?.repaint()
+    }
+    if (m && m.getZoom() < VEHICLE_3D_ZOOM[1] + 0.05) {
+      m.getSource<GeoJSONSource>('train-trails')?.setData(
+        buildTrailsGeoJSON(
+          trainFeatures.current.values(),
+          trackMetricsRef.current,
+        ),
+      )
+    }
+    if (selTrainId && focusTrain && focusTripData) {
+      const focusColor = hexColor(focusTrain.route_color, '555555')
+      const focusEntry = trainFeatures.current.get(selTrainId)
+      applyFocusTripSources(
+        { kind: 'train', id: selTrainId },
+        focusTrain.longitude,
+        focusTrain.latitude,
+        focusColor,
+        liftColorForDark(focusColor),
+        focusTripData,
+        focusEntry?.feature.geometry.coordinates as
+          [number, number] | undefined,
+      )
+    } else if (selTrainId) {
+      clearFocusSources()
+    } else if (!sel) {
+      clearFocusSources()
+    }
+    ensureAnimLoop.current()
   }
 
   useEffect(() => {
     syncBuses.current()
-  }, [ready, routeCodes, pickKey, selectedBus])
+  }, [ready, tjRouteCodes, pickKey, selectedKey])
 
-  const { perRoute, shown: shownCount } = busCounts
+  useEffect(() => {
+    syncTrains.current()
+  }, [ready, lrtRouteCodes, pickKey, selectedKey])
 
-  // Fade every other route and bus while one is selected, keep its upcoming
-  // stops bright, and frame the rest of its trip.
+  const { perRoute: tjPerRoute, shown: shownBusCount } = busCounts
+  const { perRoute: lrtPerRoute, shown: shownTrainCount } = trainCounts
+
+  // Fade every other route, vehicle, and stop while one bus or train is selected.
   useEffect(() => {
     const m = map.current
     if (!m || !ready) return
-    const busDimOpacity = followBus ? FOLLOW_DIM_BUS_OPACITY : DIM_BUS_OPACITY
-    const bus3DDimOpacity = followBus
+    const hasSel = selectedVehicle !== null
+    const selBusId = selectedVehicle?.kind === 'bus' ? selectedVehicle.id : null
+    const selTrainId =
+      selectedVehicle?.kind === 'train' ? selectedVehicle.id : null
+    const dimOpacity = followVehicle ? FOLLOW_DIM_BUS_OPACITY : DIM_BUS_OPACITY
+    const dim3DOpacity = followVehicle
       ? FOLLOW_DIM_BUS_3D_OPACITY
       : DIM_BUS_3D_OPACITY
-    const on: ExpressionSpecification = ['==', ['get', 'no'], selectedBus ?? '']
-    const dim: number | ExpressionSpecification = selectedBus
-      ? ['case', on, 1, busDimOpacity]
+    const busOn: ExpressionSpecification = ['==', ['get', 'no'], selBusId ?? '']
+    const busDim: number | ExpressionSpecification = hasSel
+      ? selBusId
+        ? ['case', busOn, 1, dimOpacity]
+        : dimOpacity
+      : 1
+    const trainOn: ExpressionSpecification = [
+      '==',
+      ['get', 'no'],
+      selTrainId ?? '',
+    ]
+    const trainDim: number | ExpressionSpecification = hasSel
+      ? selTrainId
+        ? ['case', trainOn, 1, dimOpacity]
+        : dimOpacity
       : 1
     const hasPick = picked.size > 0
     applyRouteAndBusGlow(m, paletteRef.current, {
-      hasSelectedBus: selectedBus !== null,
-      selectedBusId: selectedBus,
+      hasSelectedBus: hasSel,
+      selectedBusId: selBusId ?? '__none__',
       hasPickedRoutes: hasPick,
       pickedRouteOpacity: PICKED_ROUTE_OPACITY,
-      dimBusOpacity: busDimOpacity,
+      dimBusOpacity: dimOpacity,
       bus3DZoom: VEHICLE_3D_ZOOM,
+    })
+    applyLrtLayerPalette(m, paletteRef.current, {
+      hasSelection: hasSel,
+      selectedTrainId: selTrainId,
+      dimOpacity,
     })
     if (m.getLayer('picked-route-arrows')) {
       m.setLayoutProperty(
         'picked-route-arrows',
         'visibility',
-        hasPick && picked.size <= 3 && !selectedBus ? 'visible' : 'none',
+        hasPick && picked.size <= 3 && !hasSel ? 'visible' : 'none',
       )
     }
-    m.setPaintProperty('buses', 'circle-opacity', dim)
-    m.setPaintProperty(
-      'stops',
-      'circle-opacity',
-      selectedBus ? DIM_BUS_OPACITY : 1,
-    )
+    m.setPaintProperty('buses', 'circle-opacity', busDim)
+    m.setPaintProperty('buses', 'circle-stroke-opacity', busDim)
+    m.setPaintProperty('trains', 'circle-opacity', trainDim)
+    m.setPaintProperty('trains', 'circle-stroke-opacity', trainDim)
+    m.setPaintProperty('stops', 'circle-opacity', hasSel ? DIM_BUS_OPACITY : 1)
     m.setPaintProperty(
       'stops',
       'circle-stroke-opacity',
-      selectedBus ? DIM_BUS_OPACITY : 1,
+      hasSel ? DIM_BUS_OPACITY : 1,
     )
     m.setPaintProperty(
       'stop-label',
       'text-opacity',
-      selectedBus ? DIM_BUS_OPACITY : 1,
+      hasSel ? DIM_BUS_OPACITY : 1,
     )
-    m.setFilter('bus-ping', selectedBus ? on : null)
-    bus3DRef.current?.setSelected(selectedBus)
-    bus3DRef.current?.setDimOpacity(bus3DDimOpacity)
-    m.setPaintProperty('buses', 'circle-stroke-opacity', dim)
+    m.setPaintProperty(
+      'lrt-stops',
+      'circle-opacity',
+      hasSel ? DIM_BUS_OPACITY : 1,
+    )
+    m.setPaintProperty(
+      'lrt-stops',
+      'circle-stroke-opacity',
+      hasSel ? DIM_BUS_OPACITY : 1,
+    )
+    m.setPaintProperty(
+      'lrt-stop-label',
+      'text-opacity',
+      hasSel ? DIM_BUS_OPACITY : 1,
+    )
+    m.setFilter(
+      'bus-ping',
+      hasSel ? (selBusId ? busOn : ['==', ['get', 'no'], '']) : null,
+    )
+    bus3DRef.current?.setSelected(selected3DId(selectedVehicle))
+    bus3DRef.current?.setDimOpacity(dim3DOpacity)
     m.setPaintProperty(
       'bus-badge',
       'icon-opacity',
-      fadeInOut(LABEL_FADE, VEHICLE_3D_ZOOM, dim),
+      fadeInOut(LABEL_FADE, VEHICLE_3D_ZOOM, busDim),
     )
     m.setPaintProperty(
       'bus-heading',
       'icon-opacity',
-      fadeInOut(ARROW_ZOOM, VEHICLE_3D_ZOOM, dim),
+      fadeInOut(ARROW_ZOOM, VEHICLE_3D_ZOOM, busDim),
     )
-    // Keep non-selected buses in deterministic body-number order under the selected one.
-    const sortKey: ExpressionSpecification = selectedBus
-      ? ['case', on, SELECTED_SORT_KEY, ['get', 'sortKey']]
+    m.setPaintProperty(
+      'train-badge',
+      'icon-opacity',
+      fadeInOut(LRT_LABEL_FADE, VEHICLE_3D_ZOOM, trainDim),
+    )
+    m.setPaintProperty(
+      'train-heading',
+      'icon-opacity',
+      fadeInOut(LRT_ARROW_ZOOM, VEHICLE_3D_ZOOM, trainDim),
+    )
+    const busSortKeyExpr: ExpressionSpecification = selBusId
+      ? ['case', busOn, SELECTED_SORT_KEY, ['get', 'sortKey']]
       : ['get', 'sortKey']
-    m.setLayoutProperty('buses', 'circle-sort-key', sortKey)
-    m.setLayoutProperty('bus-glow', 'circle-sort-key', sortKey)
-    m.setLayoutProperty('buses-hit', 'circle-sort-key', sortKey)
-    m.setLayoutProperty('bus-heading', 'symbol-sort-key', sortKey)
-    m.setLayoutProperty('bus-badge', 'symbol-sort-key', sortKey)
-  }, [selectedBus, followBus, picked.size, ready])
+    m.setLayoutProperty('buses', 'circle-sort-key', busSortKeyExpr)
+    m.setLayoutProperty('bus-glow', 'circle-sort-key', busSortKeyExpr)
+    m.setLayoutProperty('buses-hit', 'circle-sort-key', busSortKeyExpr)
+    m.setLayoutProperty('bus-heading', 'symbol-sort-key', busSortKeyExpr)
+    m.setLayoutProperty('bus-badge', 'symbol-sort-key', busSortKeyExpr)
 
-  // Frame the newly selected bus and its route ahead once per selection change.
+    const trainSortKeyExpr: ExpressionSpecification = selTrainId
+      ? ['case', trainOn, SELECTED_SORT_KEY, ['get', 'sortKey']]
+      : ['get', 'sortKey']
+    m.setLayoutProperty('trains', 'circle-sort-key', trainSortKeyExpr)
+    m.setLayoutProperty('train-glow', 'circle-sort-key', trainSortKeyExpr)
+    m.setLayoutProperty('trains-hit', 'circle-sort-key', trainSortKeyExpr)
+    m.setLayoutProperty('train-heading', 'symbol-sort-key', trainSortKeyExpr)
+    m.setLayoutProperty('train-badge', 'symbol-sort-key', trainSortKeyExpr)
+  }, [selectedKey, followVehicle, picked.size, ready])
+
+  // Frame the newly selected vehicle and its route ahead once per selection change.
   useEffect(() => {
     const m = map.current
-    if (!m || !ready || !selectedBus) return
-    const { bus, path } = focusRef.current
-    if (!bus) return
+    if (!m || !ready || !selectedVehicle) return
+    const { vehicle, path, lat, lon } = focusRef.current
+    if (!vehicle) return
     if (locMode.current === 'follow') setLocMode('free')
-    // Keep clear of the BusInfo card: top left on desktop, bottom on phones.
     const desktop = matchMedia('(min-width: 768px)').matches
     const padding = desktop
       ? { top: 60, right: 60, bottom: 60, left: 380 }
@@ -3588,24 +4921,19 @@ export function RouteMap({
         m.fitBounds(b, {
           padding,
           duration,
-          maxZoom: 16,
+          maxZoom: selectedVehicle.kind === 'train' ? 15.5 : 16,
           bearing: m.getBearing(),
         })
-    } else if (
-      Number.isFinite(bus.longitude) &&
-      Number.isFinite(bus.latitude)
-    ) {
-      m.easeTo({ center: [bus.longitude, bus.latitude], padding, duration })
+    } else if (Number.isFinite(lon) && Number.isFinite(lat)) {
+      m.easeTo({ center: [lon, lat], padding, duration })
     }
-  }, [selectedBus, ready])
+  }, [selectedKey, ready])
 
   /** Animates the map camera into free or chase follow mode. */
   const applyFollowCamera = (mode: FollowCameraMode, durationMs: number) => {
     const m = map.current
-    const sel = selectedBusRef.current
-    if (!m || !sel) return
-    const entry = busFeatures.current.get(sel)
-    if (!entry) return
+    const entry = getSelectedEntry()
+    if (!m || !entry) return
     if (pitchTimerRef.current) {
       clearTimeout(pitchTimerRef.current)
       pitchTimerRef.current = null
@@ -3618,8 +4946,8 @@ export function RouteMap({
     activeCameraModeRef.current = mode
     pitchAnimatingRef.current = true
     followSettledRef.current = false
-    const at = entry.feature.geometry.coordinates as [number, number]
-    const targetBearing = entry.feature.properties.bearing
+    const at = entry.coords
+    const targetBearing = entry.bearing
     const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
       ? 0
       : durationMs
@@ -3630,7 +4958,7 @@ export function RouteMap({
         pitch: CHASE_PITCH,
         bearing:
           m.getBearing() + shortestAngleDelta(m.getBearing(), targetBearing),
-        padding: followPadding(m, 'chase', busSheetOpenRef.current),
+        padding: followPadding(m, 'chase', vehicleSheetOpenRef.current),
         duration,
       })
     } else {
@@ -3642,15 +4970,15 @@ export function RouteMap({
         center: at,
         zoom: targetZoom,
         pitch: autoPitchForZoom(targetZoom),
-        padding: followPadding(m, 'free', busSheetOpenRef.current),
+        padding: followPadding(m, 'free', vehicleSheetOpenRef.current),
         duration,
       })
     }
     const settle = () => {
       pitchAnimatingRef.current = false
-      if (followBusRef.current) {
+      if (followVehicleRef.current) {
         followSettledRef.current = true
-        syncBuses.current()
+        ensureAnimLoop.current()
       }
     }
     if (duration === 0) {
@@ -3663,34 +4991,32 @@ export function RouteMap({
     }
   }
 
-  /** Toggles live 3D camera follow mode on the currently selected bus. */
-  const toggleFollowBus = () => {
+  /** Toggles live 3D camera follow mode on the currently selected vehicle. */
+  const toggleFollowVehicle = () => {
     const m = map.current
-    const sel = selectedBusRef.current
-    if (!m || !sel) return
-    if (followBusRef.current) {
-      stopFollowBus({ easeOut: true })
+    if (!m || !selectedVehicleRef.current) return
+    if (followVehicleRef.current) {
+      stopFollowVehicle({ easeOut: true })
       return
     }
-    if (!busFeatures.current.has(sel)) return
+    if (!getSelectedEntry()) return
     if (locMode.current === 'follow') setLocMode('free')
-    // Minimize before computing padding so mobile follow starts with a wide map view.
     if (!wideRef.current) {
-      busSheetOpenRef.current = false
-      setBusSheetOpen(false)
+      vehicleSheetOpenRef.current = false
+      setVehicleSheetOpen(false)
     }
-    followBusRef.current = true
-    setFollowBus(true)
+    followVehicleRef.current = true
+    setFollowVehicle(true)
     applyFollowCamera(followCameraRef.current, 650)
   }
 
-  /** Toggles third-person forward chase camera while following a bus. */
+  /** Toggles third-person forward chase camera while following a vehicle. */
   const toggleChaseCamera = () => {
     const next: FollowCameraMode =
       followCameraRef.current === 'chase' ? 'free' : 'chase'
     followCameraRef.current = next
     setFollowCamera(next)
-    if (followBusRef.current) applyFollowCamera(next, 500)
+    if (followVehicleRef.current) applyFollowCamera(next, 500)
   }
 
   /**
@@ -3699,7 +5025,7 @@ export function RouteMap({
    */
   const handleCompassResetNorth = (): boolean => {
     const m = map.current
-    if (followBusRef.current && followCameraRef.current !== 'free' && m) {
+    if (followVehicleRef.current && followCameraRef.current !== 'free' && m) {
       if (pitchTimerRef.current) {
         clearTimeout(pitchTimerRef.current)
         pitchTimerRef.current = null
@@ -3721,14 +5047,14 @@ export function RouteMap({
         bearing: 0,
         zoom: targetZoom,
         pitch: autoPitchForZoom(targetZoom),
-        padding: followPadding(m, 'free', busSheetOpenRef.current),
+        padding: followPadding(m, 'free', vehicleSheetOpenRef.current),
         duration,
       })
       const settle = () => {
         pitchAnimatingRef.current = false
-        if (followBusRef.current) {
+        if (followVehicleRef.current) {
           followSettledRef.current = true
-          syncBuses.current()
+          ensureAnimLoop.current()
         }
       }
       if (duration === 0) {
@@ -3741,7 +5067,7 @@ export function RouteMap({
       }
       return true
     }
-    if (followBusRef.current) setFreeCamera()
+    if (followVehicleRef.current) setFreeCamera()
     return false
   }
 
@@ -3749,101 +5075,172 @@ export function RouteMap({
     () => () => {
       if (followTimerRef.current) clearTimeout(followTimerRef.current)
       if (pitchTimerRef.current) clearTimeout(pitchTimerRef.current)
+      if (suppressClickTimerRef.current)
+        clearTimeout(suppressClickTimerRef.current)
     },
     [],
   )
 
   useEffect(() => {
-    fetch(`${API}/route-types`)
+    const ctrl = new AbortController()
+    fetch(`${API}/route-types`, { signal: ctrl.signal })
       .then((r) => (r.ok ? r.json() : Promise.reject(r)))
-      .then((d: { types: Array<RouteType> }) =>
-        setTypeList(d.types.filter((t) => t.routes > 0)),
-      )
+      .then((d: { types: Array<RouteType> }) => {
+        if (!ctrl.signal.aborted)
+          setTypeList(d.types.filter((t) => t.routes > 0))
+      })
       .catch(() => {})
+    fetch(`${API}/lrt/operators`, { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : Promise.reject(r)))
+      .then((d: { operators: Array<LrtOperator> }) => {
+        if (!ctrl.signal.aborted)
+          setLrtOperatorList(d.operators.filter((o) => o.routes > 0))
+      })
+      .catch(() => {})
+    return () => ctrl.abort()
   }, [attempt])
 
   useEffect(() => {
     if (!ready) return
     const ctrl = new AbortController()
+    const sf = serviceFilterRef.current
     setStatus('loading')
-    // Fade the old lines out while the new ones load.
     map.current?.setPaintProperty('routes', 'line-opacity', 0)
     if (map.current?.getLayer('routes-glow')) {
       map.current.setPaintProperty('routes-glow', 'line-opacity', 0)
     }
-    const qs = typeKey ? `?type=${encodeURIComponent(typeKey)}` : ''
-    fetch(`${API}/routes${qs}`, { signal: ctrl.signal })
-      .then((r) => (r.ok ? r.json() : Promise.reject(r)))
-      .then((d: { routes: Array<Route> }) => {
-        if (ctrl.signal.aborted) return
-        routesRef.current = d.routes
-        setRouteList(d.routes)
-        const m = map.current
-        if (m) {
-          applyRouteAndBusGlow(m, paletteRef.current, {
-            hasSelectedBus: selectedBusRef.current !== null,
-            selectedBusId: selectedBusRef.current,
-            hasPickedRoutes: pickedRef.current.size > 0,
-            pickedRouteOpacity: PICKED_ROUTE_OPACITY,
-            dimBusOpacity: followBusRef.current
-              ? FOLLOW_DIM_BUS_OPACITY
-              : DIM_BUS_OPACITY,
-            bus3DZoom: VEHICLE_3D_ZOOM,
-          })
-        }
-        // Keep the map within 5 km of the routes shown instead of the world.
-        const b = boundsAround(d.routes, 5)
-        if (m && b) {
-          m.setMaxBounds(b)
-          m.fitBounds(b, {
-            padding: 0,
-            duration: 600,
-            bearing: m.getBearing(),
-          })
-        }
-        setCount(d.routes.length)
-        setRouteCodes(new Set(d.routes.map((r) => r.route_code)))
-        setStatus('done')
-      })
-      .catch(() => {
-        if (!ctrl.signal.aborted) setStatus('error')
-      })
+
+    const tjPromise = sf.tjEnabled
+      ? fetch(
+          `${API}/routes${
+            sf.tjAll ? '' : `?type=${encodeURIComponent(sf.tjTypes.join(','))}`
+          }`,
+          { signal: ctrl.signal },
+        ).then((r) =>
+          r.ok
+            ? (r.json() as Promise<{ routes: Array<Route> }>)
+            : Promise.reject(r),
+        )
+      : Promise.resolve({ routes: [] as Array<Route> })
+
+    const lrtPromise = sf.lrtEnabled
+      ? fetch(
+          `${API}/lrt/routes${
+            sf.lrtAll
+              ? ''
+              : `?operator=${encodeURIComponent(sf.lrtOperators.join(','))}`
+          }`,
+          { signal: ctrl.signal },
+        ).then((r) =>
+          r.ok
+            ? (r.json() as Promise<{ routes: Array<LrtRoute> }>)
+            : Promise.reject(r),
+        )
+      : Promise.resolve({ routes: [] as Array<LrtRoute> })
+
+    void Promise.allSettled([tjPromise, lrtPromise]).then(([tjRes, lrtRes]) => {
+      if (ctrl.signal.aborted) return
+      const tjFailed = sf.tjEnabled && tjRes.status === 'rejected'
+      const lrtFailed = sf.lrtEnabled && lrtRes.status === 'rejected'
+      if (
+        (sf.tjEnabled && sf.lrtEnabled && tjFailed && lrtFailed) ||
+        (sf.tjEnabled && !sf.lrtEnabled && tjFailed) ||
+        (!sf.tjEnabled && sf.lrtEnabled && lrtFailed)
+      ) {
+        setStatus('error')
+        return
+      }
+      const nextTjRoutes =
+        tjRes.status === 'fulfilled' ? tjRes.value.routes : []
+      const nextLrtRoutes =
+        lrtRes.status === 'fulfilled' ? lrtRes.value.routes : []
+      if (tjFailed) {
+        setNotice('Data rute Transjakarta gagal dimuat. Menampilkan LRT saja.')
+      } else if (lrtFailed) {
+        setNotice(
+          'Data koridor LRT gagal dimuat. Menampilkan Transjakarta saja.',
+        )
+      }
+      routesRef.current = nextTjRoutes
+      lrtRoutesRef.current = nextLrtRoutes
+      trackMetricsRef.current = buildTrackMetricMap(nextLrtRoutes)
+      setRouteList(nextTjRoutes)
+      setLrtRouteList(nextLrtRoutes)
+      const m = map.current
+      if (m) {
+        const curSel = selectedVehicleRef.current
+        const curDim = followVehicleRef.current
+          ? FOLLOW_DIM_BUS_OPACITY
+          : DIM_BUS_OPACITY
+        applyRouteAndBusGlow(m, paletteRef.current, {
+          hasSelectedBus: curSel !== null,
+          selectedBusId: curSel?.kind === 'bus' ? curSel.id : '__none__',
+          hasPickedRoutes: pickedRef.current.size > 0,
+          pickedRouteOpacity: PICKED_ROUTE_OPACITY,
+          dimBusOpacity: curDim,
+          bus3DZoom: VEHICLE_3D_ZOOM,
+        })
+        applyLrtLayerPalette(m, paletteRef.current, {
+          hasSelection: curSel !== null,
+          selectedTrainId: curSel?.kind === 'train' ? curSel.id : null,
+          dimOpacity: curDim,
+        })
+      }
+      const b = boundsAround([...nextTjRoutes, ...nextLrtRoutes], 5)
+      if (m && b) {
+        m.setMaxBounds(b)
+        m.fitBounds(b, {
+          padding: 0,
+          duration: 600,
+          bearing: m.getBearing(),
+        })
+      }
+      setCount(nextTjRoutes.length + nextLrtRoutes.length)
+      setTjRouteCodes(new Set(nextTjRoutes.map((r) => r.route_code)))
+      setLrtRouteCodes(new Set(nextLrtRoutes.map((r) => r.route_code)))
+      setStatus('done')
+    })
     return () => ctrl.abort()
   }, [ready, typeKey, attempt])
 
-  /** Draws the loaded stops, only those of the picked routes if any. */
+  /** Draws loaded Transjakarta stops and LRT stations, filtered by picked routes if any. */
   const drawStops = () => {
     const pick = pickedRef.current
-    map.current
-      ?.getSource<GeoJSONSource>('stops')
-      ?.setData(
-        stopsToGeoJSON(
-          pick.size
-            ? stopsRef.current.filter((s) => s.routes.some((c) => pick.has(c)))
-            : stopsRef.current,
-        ),
-      )
+    const m = map.current
+    m?.getSource<GeoJSONSource>('stops')?.setData(
+      stopsToGeoJSON(
+        pick.size
+          ? stopsRef.current.filter((s) => s.routes.some((c) => pick.has(c)))
+          : stopsRef.current,
+      ),
+    )
+    m?.getSource<GeoJSONSource>('lrt-stops')?.setData(
+      lrtStopsToGeoJSON(
+        pick.size
+          ? lrtStopsRef.current.filter((s) => s.routes.some((c) => pick.has(c)))
+          : lrtStopsRef.current,
+      ),
+    )
   }
 
-  // A pick made while the phone's sheet covers the map is framed once the
-  // sheet closes; there's too little map left to frame it into before.
   const framePending = useRef(false)
 
-  /** Fits the map to the picked routes, clear of the floating controls. */
+  /** Fits the map to the picked routes and corridors, clear of floating controls. */
   const framePick = () => {
     const m = map.current
     const pick = pickedRef.current
     const b =
       m && pick.size
         ? boundsAround(
-            routesRef.current.filter((r) => pick.has(r.route_code)),
+            [...routesRef.current, ...lrtRoutesRef.current].filter((r) =>
+              pick.has(r.route_code),
+            ),
             0.3,
           )
         : null
     if (!m || !b) return
     const desktop = matchMedia('(min-width: 768px)').matches
     m.fitBounds(b, {
-      // Below the top bar and Halte chip, above the tab bar on phones.
       padding: desktop
         ? { top: 140, right: 60, bottom: 60, left: 60 }
         : { top: 130, right: 32, bottom: 88, left: 32 },
@@ -3854,19 +5251,33 @@ export function RouteMap({
     })
   }
 
-  // Draws the picked routes (all of them when none is picked) and their
-  // stops, and frames a new pick.
+  // Draws combined routes, viaduct decks/piers, and stops for the active filter.
   useEffect(() => {
     const m = map.current
     if (!m || !ready) return
-    data.current = toGeoJSON(
-      picked.size
-        ? routeList.filter((r) => picked.has(r.route_code))
-        : routeList,
-    )
+    const visibleTj = picked.size
+      ? routeList.filter((r) => picked.has(r.route_code))
+      : routeList
+    const visibleLrt = picked.size
+      ? lrtRouteList.filter((r) => picked.has(r.route_code))
+      : lrtRouteList
+    data.current = {
+      type: 'FeatureCollection',
+      features: [
+        ...toGeoJSON(visibleTj).features,
+        ...lrtRoutesToGeoJSON(visibleLrt).features,
+      ],
+    }
     m.getSource<GeoJSONSource>('routes')?.setData(data.current)
+    viaductRef.current = buildViaductGeoJSON(visibleLrt)
+    m.getSource<GeoJSONSource>('lrt-viaduct-piers')?.setData(
+      viaductRef.current.piers,
+    )
+    m.getSource<GeoJSONSource>('lrt-viaduct-deck')?.setData(
+      viaductRef.current.deck,
+    )
     drawStops()
-  }, [ready, routeList, pickKey])
+  }, [ready, routeList, lrtRouteList, pickKey])
 
   // Frame newly picked routes on the map without re-flying on style theme swaps.
   useEffect(() => {
@@ -3874,7 +5285,7 @@ export function RouteMap({
     if (!m || !ready || !picked.size) return
     if (tab !== 'map' && !wide) framePending.current = true
     else framePick()
-  }, [ready, routeList, pickKey])
+  }, [ready, routeList, lrtRouteList, pickKey])
 
   useEffect(() => {
     if (tab !== 'map' || !framePending.current) return
@@ -3882,30 +5293,81 @@ export function RouteMap({
     framePick()
   }, [tab])
 
-  // Stops of the chosen types, shown on the map unless the "Halte" chip is off;
-  // also loaded when MapSearch opens so stops remain searchable.
+  // Stops and LRT stations are toggled together and loaded when MapSearch opens.
   useEffect(() => {
     const m = map.current
     if (!m || !ready) return
+    const sf = serviceFilterRef.current
     const visibility = showStops ? 'visible' : 'none'
-    m.setLayoutProperty('stops', 'visibility', visibility)
-    m.setLayoutProperty('stops-hit', 'visibility', visibility)
-    m.setLayoutProperty('stop-label', 'visibility', visibility)
+    for (const id of [
+      'stops',
+      'stops-hit',
+      'stop-label',
+      'lrt-stops',
+      'lrt-stops-hit',
+      'lrt-stop-label',
+    ]) {
+      if (m.getLayer(id)) m.setLayoutProperty(id, 'visibility', visibility)
+    }
+    if (!sf.tjEnabled) {
+      stopsRef.current = []
+      m.getSource<GeoJSONSource>('stops')?.setData(stopsToGeoJSON([]))
+    }
+    if (!sf.lrtEnabled) {
+      lrtStopsRef.current = []
+      m.getSource<GeoJSONSource>('lrt-stops')?.setData(lrtStopsToGeoJSON([]))
+    }
     if (!showStops && !searchOpen) return
-    if (!showStops && stopsRef.current.length > 0) return
+    if (
+      !showStops &&
+      (!sf.tjEnabled || stopsRef.current.length > 0) &&
+      (!sf.lrtEnabled || lrtStopsRef.current.length > 0)
+    ) {
+      return
+    }
     const ctrl = new AbortController()
     setStopsLoading(true)
-    const qs = typeKey ? `?type=${encodeURIComponent(typeKey)}` : ''
-    fetch(`${API}/stops${qs}`, { signal: ctrl.signal })
-      .then((r) => (r.ok ? r.json() : Promise.reject(r)))
-      .then((d: { stops: Array<Stop> }) => {
+    const tjStopsReq = sf.tjEnabled
+      ? fetch(
+          `${API}/stops${
+            sf.tjAll ? '' : `?type=${encodeURIComponent(sf.tjTypes.join(','))}`
+          }`,
+          { signal: ctrl.signal },
+        ).then((r) =>
+          r.ok
+            ? (r.json() as Promise<{ stops: Array<Stop> }>)
+            : Promise.reject(r),
+        )
+      : Promise.resolve({ stops: [] as Array<Stop> })
+    const lrtStopsReq = sf.lrtEnabled
+      ? fetch(
+          `${API}/lrt/stops${
+            sf.lrtAll
+              ? ''
+              : `?operator=${encodeURIComponent(sf.lrtOperators.join(','))}`
+          }`,
+          { signal: ctrl.signal },
+        ).then((r) =>
+          r.ok
+            ? (r.json() as Promise<{ stops: Array<LrtStop> }>)
+            : Promise.reject(r),
+        )
+      : Promise.resolve({ stops: [] as Array<LrtStop> })
+
+    void Promise.allSettled([tjStopsReq, lrtStopsReq])
+      .then(([tjRes, lrtRes]) => {
         if (ctrl.signal.aborted) return
-        stopsRef.current = d.stops
+        if (tjRes.status === 'fulfilled') stopsRef.current = tjRes.value.stops
+        if (lrtRes.status === 'fulfilled')
+          lrtStopsRef.current = lrtRes.value.stops
+        if (
+          (sf.tjEnabled && tjRes.status === 'rejected') ||
+          (sf.lrtEnabled && lrtRes.status === 'rejected')
+        ) {
+          setNotice('Sebagian daftar halte atau stasiun gagal dimuat.')
+        }
         setStopsVersion((v) => v + 1)
         drawStops()
-      })
-      .catch(() => {
-        if (!ctrl.signal.aborted) setNotice('Gagal memuat halte.')
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setStopsLoading(false)
@@ -3913,13 +5375,10 @@ export function RouteMap({
     return () => ctrl.abort()
   }, [ready, typeKey, showStops, searchOpen, attempt])
 
-  /** Flies to a stop selected from search and opens its route popup. */
-  const handleSelectSearchStop = (stop: Stop) => {
+  /** Flies to a halte or LRT station selected from search and opens its popup. */
+  const handleSelectSearchStop = (stop: SearchStopItem) => {
     if (!showStopsRef.current) onShowStopsChangeRef.current(true)
-    stopFollowBus()
-    busSheetOpenRef.current = true
-    setBusSheetOpen(true)
-    setSelectedBus(null)
+    selectVehicle(null)
     const m = map.current
     if (!m) return
     const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -3930,15 +5389,19 @@ export function RouteMap({
       zoom: Math.max(m.getZoom(), 16.5),
       duration,
     })
+    if (stop.type === 'lrt_station') {
+      const matched = lrtStopsRef.current.find(
+        (s) => s.stop_id === stop.stop_id,
+      )
+      if (matched) openLrtStationPopupRef.current?.(matched)
+      return
+    }
     openStopPopupRef.current?.(stop)
   }
 
-  /** Filters the map to a single route selected from search. */
+  /** Filters the map to a single route or LRT corridor selected from search. */
   const handleSelectSearchRoute = (routeCode: string) => {
-    stopFollowBus()
-    busSheetOpenRef.current = true
-    setBusSheetOpen(true)
-    setSelectedBus(null)
+    selectVehicle(null)
     onRoutesChangeRef.current([routeCode])
   }
 
@@ -3947,9 +5410,39 @@ export function RouteMap({
     onRoutesChange([])
   }
 
+  const searchRoutes = useMemo<Array<SearchRouteItem>>(
+    () => [
+      ...lrtRouteList.map((r) => ({
+        route_code: r.route_code,
+        route_name: r.route_name,
+        route_color: r.route_color,
+        route_text_color: r.route_text_color,
+        mode: 'lrt' as const,
+      })),
+      ...routeList.map((r) => ({
+        route_code: r.route_code,
+        route_name: r.route_name,
+        route_color: r.route_color,
+        route_text_color: r.route_text_color,
+        mode: 'tj' as const,
+      })),
+    ],
+    [lrtRouteList, routeList],
+  )
+  const searchStops = useMemo<Array<SearchStopItem>>(
+    () => [...lrtStopsRef.current, ...stopsRef.current],
+    [routeList, lrtRouteList, stopsLoading],
+  )
+  const mergedPerRoute = useMemo(() => {
+    const out = new Map<string, number>()
+    for (const [k, v] of lrtPerRoute) out.set(k, v)
+    for (const [k, v] of tjPerRoute) out.set(k, v)
+    return out
+  }, [lrtPerRoute, tjPerRoute])
+
   const pickedRouteItems = useMemo(
-    () => routeList.filter((r) => picked.has(r.route_code)),
-    [routeList, picked],
+    () => searchRoutes.filter((r) => picked.has(r.route_code)),
+    [searchRoutes, picked],
   )
 
   const focus =
@@ -3967,45 +5460,65 @@ export function RouteMap({
       }}
     />
   )
-  // Types whose routes are on the map; none chosen means all of them.
-  const shown = types.length ? types : typeList.map((t) => t.type)
-  /** Adds or drops one type; picking every type is the same as "all". */
-  const toggleType = (t: string) => {
-    const next = shown.includes(t)
-      ? shown.filter((s) => s !== t)
-      : typeList.map((x) => x.type).filter((x) => x === t || shown.includes(x))
-    onTypesChange(next.length === typeList.length ? [] : next)
+  const tjServiceNames = typeList.map((t) => t.type)
+  const lrtServiceNames = lrtOperatorList.length
+    ? lrtOperatorList.map((o) => o.operator)
+    : [...LRT_OPERATORS]
+  const allServiceNames = [...tjServiceNames, ...lrtServiceNames]
+  const shown = types.length ? types : allServiceNames
+  /** Adds or drops one service type or operator; picking every option collapses to "all". */
+  const toggleType = (name: string) => {
+    const next = shown.includes(name)
+      ? shown.filter((s) => s !== name)
+      : allServiceNames.filter((x) => x === name || shown.includes(x))
+    const allLoaded = typeList.length > 0 && lrtOperatorList.length > 0
+    onTypesChange(
+      allLoaded && next.length === allServiceNames.length ? [] : next,
+    )
   }
-  /** Adds or drops one route from the pick. */
+  /** Adds or drops one route or corridor from the pick. */
   const toggleRoute = (code: string) =>
     onRoutesChange(
       picked.has(code)
         ? [...picked].filter((c) => c !== code)
         : [...picked, code],
     )
-  // Routes with buses on the road now, plus any picked one, in natural order.
-  const available = routeList
-    .filter((r) => perRoute.has(r.route_code) || picked.has(r.route_code))
+  const availableLrt = lrtRouteList
+    .filter((r) => lrtPerRoute.has(r.route_code) || picked.has(r.route_code))
     .sort((a, b) =>
       a.route_code.localeCompare(b.route_code, 'id', { numeric: true }),
     )
+  const availableTj = routeList
+    .filter((r) => tjPerRoute.has(r.route_code) || picked.has(r.route_code))
+    .sort((a, b) =>
+      a.route_code.localeCompare(b.route_code, 'id', { numeric: true }),
+    )
+  const available = [...availableLrt, ...availableTj]
   const routeTotal = picked.size || count
+  const pickedHasTj = [...picked].some((c) => tjRouteCodes.has(c))
+  const pickedHasLrt = [...picked].some((c) => lrtRouteCodes.has(c))
+  const showingTj = serviceFilter.tjEnabled && (!picked.size || pickedHasTj)
+  const showingLrt = serviceFilter.lrtEnabled && (!picked.size || pickedHasLrt)
   /** Hides a panel section on phones unless tab `t` is open. */
   const onTab = (t: typeof sheet) => (sheet === t ? '' : 'max-md:hidden')
 
   useEffect(() => {
     const m = map.current
     if (!m || !ready) return
-    // Dragging the map lets go of the user and any followed bus; zooming doesn't.
+    // Dragging the map lets go of the user and any followed vehicle; zooming doesn't.
     const letGo = () => {
+      draggingRef.current = true
+      markDragClickSuppressed(false)
       if (locMode.current === 'follow') {
         locMode.current = 'free'
         setLoc('free')
       }
-      if (followBusRef.current) stopFollowBus({ deferReset: true })
+      if (followVehicleRef.current) stopFollowVehicle({ deferReset: true })
     }
     /** Eases pitch, zoom, and padding back once a drag from chase mode ends. */
     const onDragEnd = () => {
+      draggingRef.current = false
+      markDragClickSuppressed(true)
       if (!pendingPitchResetRef.current) return
       pendingPitchResetRef.current = false
       releaseFollowCamera(m, ZERO_PADDING, 350)
@@ -4015,7 +5528,7 @@ export function RouteMap({
       rotatingRef.current = true
       if (
         e.originalEvent &&
-        followBusRef.current &&
+        followVehicleRef.current &&
         followCameraRef.current !== 'free'
       ) {
         setFreeCamera()
@@ -4031,8 +5544,8 @@ export function RouteMap({
       pendingPitchResetRef.current = false
       releaseFollowCamera(
         m,
-        followBusRef.current
-          ? followPadding(m, 'free', busSheetOpenRef.current)
+        followVehicleRef.current
+          ? followPadding(m, 'free', vehicleSheetOpenRef.current)
           : ZERO_PADDING,
         350,
       )
@@ -4047,7 +5560,13 @@ export function RouteMap({
       m.off('rotatestart', onRotateStart)
       m.off('rotateend', onRotateEnd)
     }
-  }, [ready, stopFollowBus, setFreeCamera, releaseFollowCamera])
+  }, [
+    ready,
+    stopFollowVehicle,
+    setFreeCamera,
+    releaseFollowCamera,
+    markDragClickSuppressed,
+  ])
 
   useEffect(
     () => () => {
@@ -4161,7 +5680,7 @@ export function RouteMap({
         setNotice('Perangkat ini tidak mendukung lokasi.')
         return
       }
-      stopFollowBus()
+      stopFollowVehicle()
       setNotice(null)
       setLocMode('searching')
       watchId.current = navigator.geolocation.watchPosition(
@@ -4170,7 +5689,7 @@ export function RouteMap({
         { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 },
       )
     } else if (lastFix.current) {
-      stopFollowBus()
+      stopFollowVehicle()
       setLocMode('follow')
       map.current?.easeTo({
         center: lastFix.current,
@@ -4196,8 +5715,20 @@ export function RouteMap({
       <path d="m5 12 5 5 9-10" />
     </svg>
   )
-  const busCount = shownCount.toLocaleString('id-ID')
-  // The live feed's state, at the end of the floating top bar.
+  const busCount = shownBusCount.toLocaleString('id-ID')
+  const trainCount = shownTrainCount.toLocaleString('id-ID')
+  const enabledFeedStates: Array<'connecting' | 'open' | 'closed'> = []
+  if (serviceFilter.tjEnabled) enabledFeedStates.push(feed)
+  if (serviceFilter.lrtEnabled) enabledFeedStates.push(lrtFeed)
+  const combinedFeed: 'connecting' | 'open' | 'closed' =
+    enabledFeedStates.length > 0 && enabledFeedStates.every((s) => s === 'open')
+      ? 'open'
+      : enabledFeedStates.some((s) => s === 'open')
+        ? 'open'
+        : enabledFeedStates.length > 0 &&
+            enabledFeedStates.every((s) => s === 'closed')
+          ? 'closed'
+          : 'connecting'
   const liveState = (
     <p
       aria-live="polite"
@@ -4206,21 +5737,24 @@ export function RouteMap({
       <span
         aria-hidden="true"
         className={`h-2 w-2 shrink-0 rounded-full ${
-          feed === 'open'
+          combinedFeed === 'open'
             ? 'bg-[#1e8e3e]'
-            : feed === 'closed'
+            : combinedFeed === 'closed'
               ? 'bg-[#d93025]'
               : 'animate-pulse bg-[#f29900] motion-reduce:animate-none'
         }`}
       />
-      <span className="sr-only">Data bus: </span>
-      {feed === 'open'
+      <span className="sr-only">Data kendaraan: </span>
+      {combinedFeed === 'open'
         ? 'Terhubung'
-        : feed === 'closed'
+        : combinedFeed === 'closed'
           ? 'Menyambung ulang…'
           : 'Menyambungkan…'}
     </p>
   )
+  const attributionVariant = serviceFilter.lrtEnabled
+    ? 'combined'
+    : 'transjakarta'
   const retry = (
     <button
       type="button"
@@ -4289,7 +5823,7 @@ export function RouteMap({
                 Tije
                 <span className="sr-only">
                   {' '}
-                  – Peta Live Bus Transjakarta Real-Time
+                  – Peta Live Bus Transjakarta &amp; LRT Real-Time
                 </span>
               </h1>
               <span
@@ -4299,49 +5833,81 @@ export function RouteMap({
               >
                 <FestivePineIcon className="h-5 w-5" />
               </span>
-              <Link
-                to="/lrt"
-                className="ml-auto inline-flex h-8 items-center rounded-full border border-[var(--line)] bg-[var(--field)] px-3 text-xs font-semibold text-[var(--ink)] no-underline transition-colors duration-150 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-on-soft)]"
-              >
-                LRT (Beta)
-              </Link>
             </div>
             <p className="m-0 text-sm text-[var(--ink-soft)]">
-              Bus Transjakarta, langsung di peta
+              Bus Transjakarta dan LRT, langsung di peta
             </p>
           </header>
 
           <fieldset className={`m-0 border-0 p-0 ${onTab('filter')}`}>
-            <legend className="mb-3 text-base font-bold">Jenis rute</legend>
-            <div className="flex flex-wrap gap-2">
-              {typeList.map((t) => {
-                const on = shown.includes(t.type)
-                return (
-                  <label key={t.type} className={chip}>
-                    <input
-                      type="checkbox"
-                      className="peer sr-only"
-                      checked={on}
-                      // The last ticked type stays; an empty choice would mean all.
-                      disabled={on && shown.length === 1}
-                      onChange={() => toggleType(t.type)}
-                    />
-                    {tick}
-                    {t.type}
-                    <span className="font-medium tabular-nums opacity-70">
-                      {t.routes}
-                    </span>
-                  </label>
-                )
-              })}
+            <legend className="mb-3 text-base font-bold">Layanan</legend>
+            <div className="flex flex-col gap-3">
+              <div>
+                <p className="m-0 mb-1.5 text-xs font-semibold text-[var(--ink-soft)]">
+                  Transjakarta
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {typeList.map((t) => {
+                    const on = shown.includes(t.type)
+                    return (
+                      <label key={t.type} className={chip}>
+                        <input
+                          type="checkbox"
+                          className="peer sr-only"
+                          checked={on}
+                          // The last ticked service stays; an empty choice would mean all.
+                          disabled={on && shown.length === 1}
+                          onChange={() => toggleType(t.type)}
+                        />
+                        {tick}
+                        {t.type}
+                        <span className="font-medium tabular-nums opacity-70">
+                          {t.routes}
+                        </span>
+                      </label>
+                    )
+                  })}
+                </div>
+              </div>
+              <div>
+                <p className="m-0 mb-1.5 text-xs font-semibold text-[var(--ink-soft)]">
+                  LRT
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {lrtServiceNames.map((opName) => {
+                    const opMeta = lrtOperatorList.find(
+                      (o) => o.operator === opName,
+                    )
+                    const on = shown.includes(opName)
+                    return (
+                      <label key={opName} className={chip}>
+                        <input
+                          type="checkbox"
+                          className="peer sr-only"
+                          checked={on}
+                          disabled={on && shown.length === 1}
+                          onChange={() => toggleType(opName)}
+                        />
+                        {tick}
+                        {opName}
+                        {opMeta && (
+                          <span className="font-medium tabular-nums opacity-70">
+                            {opMeta.routes}
+                          </span>
+                        )}
+                      </label>
+                    )
+                  })}
+                </div>
+              </div>
             </div>
           </fieldset>
 
           <fieldset className={`m-0 border-0 p-0 ${onTab('filter')}`}>
             <legend className="text-base font-bold">Rute</legend>
             <p className="mb-3 mt-1 text-sm text-[var(--ink-soft)]">
-              Rute yang sedang punya bus, dengan jumlah busnya. Pilih untuk
-              melihat rute itu saja.
+              Rute dan koridor yang sedang aktif beserta jumlah kendaraannya.
+              Pilih untuk melihat rute itu saja.
             </p>
             {available.length ? (
               // Equal cells, so the order reads left to right, then down.
@@ -4357,43 +5923,50 @@ export function RouteMap({
                   {tick}
                   Semua
                 </label>
-                {available.map((r) => (
-                  <label
-                    key={r.route_code}
-                    className={chip}
-                    title={r.route_name}
-                  >
-                    <input
-                      type="checkbox"
-                      className="peer sr-only"
-                      checked={picked.has(r.route_code)}
-                      onChange={() => toggleRoute(r.route_code)}
-                    />
-                    {tick}
-                    <span
-                      className="min-w-6 rounded-md px-1.5 text-center text-xs font-bold leading-5 tabular-nums"
-                      style={resolveRouteBadgeColors(
-                        r.route_color,
-                        r.route_text_color,
-                        palette.uiTone === 'dark',
-                        '5f6368',
-                      )}
+                {available.map((r) => {
+                  const isLrt = lrtRouteCodes.has(r.route_code)
+                  const unitLabel = isLrt ? 'kereta' : 'bus'
+                  const showCount = !isLrt || lrtHasSnapshot
+                  return (
+                    <label
+                      key={r.route_code}
+                      className={chip}
+                      title={r.route_name}
                     >
-                      {r.route_code}
-                    </span>
-                    <span className="sr-only">{r.route_name},</span>
-                    <span className="font-medium tabular-nums opacity-70">
-                      {perRoute.get(r.route_code) ?? 0}
-                      <span className="sr-only"> bus</span>
-                    </span>
-                  </label>
-                ))}
+                      <input
+                        type="checkbox"
+                        className="peer sr-only"
+                        checked={picked.has(r.route_code)}
+                        onChange={() => toggleRoute(r.route_code)}
+                      />
+                      {tick}
+                      <span
+                        className="min-w-6 rounded-md px-1.5 text-center text-xs font-bold leading-5 tabular-nums"
+                        style={resolveRouteBadgeColors(
+                          r.route_color,
+                          r.route_text_color,
+                          palette.uiTone === 'dark',
+                          '5f6368',
+                        )}
+                      >
+                        {r.route_code}
+                      </span>
+                      <span className="sr-only">{r.route_name},</span>
+                      {showCount && (
+                        <span className="font-medium tabular-nums opacity-70">
+                          {mergedPerRoute.get(r.route_code) ?? 0}
+                          <span className="sr-only"> {unitLabel}</span>
+                        </span>
+                      )}
+                    </label>
+                  )
+                })}
               </div>
             ) : (
               <p className="m-0 text-sm text-[var(--ink-soft)]">
-                {status === 'done' && feed === 'open'
-                  ? 'Belum ada bus di rute jenis ini.'
-                  : 'Menunggu data bus…'}
+                {status === 'done' && combinedFeed === 'open'
+                  ? 'Belum ada kendaraan aktif di layanan ini.'
+                  : 'Menunggu data kendaraan…'}
               </p>
             )}
           </fieldset>
@@ -4415,14 +5988,20 @@ export function RouteMap({
             ) : (
               <div className="fade-in">
                 <p className="m-0 text-lg font-bold tabular-nums">
-                  {feed === 'open'
-                    ? `${busCount} bus aktif di ${routeTotal} rute`
-                    : `${routeTotal} rute di peta`}
+                  {showingTj && showingLrt
+                    ? `${busCount} bus${lrtHasSnapshot ? ` & ${trainCount} kereta` : ''} aktif di ${routeTotal} rute`
+                    : showingLrt
+                      ? lrtFeed === 'open' && lrtHasSnapshot
+                        ? `${trainCount} kereta aktif di ${routeTotal} koridor`
+                        : `${routeTotal} koridor di peta`
+                      : feed === 'open'
+                        ? `${busCount} bus aktif di ${routeTotal} rute`
+                        : `${routeTotal} rute di peta`}
                 </p>
                 <p className="mb-0 mt-1 text-sm text-[var(--ink-soft)]">
                   {count === 0
-                    ? 'Tidak ada rute untuk jenis ini. Pilih jenis lain.'
-                    : 'Pilih bus, garis rute, atau halte di peta untuk melihat detailnya.'}
+                    ? 'Tidak ada rute untuk layanan ini. Pilih layanan lain.'
+                    : 'Pilih bus, kereta, garis rute, halte, atau stasiun di peta untuk melihat detailnya.'}
                 </p>
               </div>
             )}
@@ -4441,15 +6020,6 @@ export function RouteMap({
           <footer
             className={`flex flex-col gap-3 border-t border-[var(--line)] pt-5 md:mt-auto ${onTab('info')}`}
           >
-            <Link
-              to="/lrt"
-              className="flex min-h-11 items-center justify-between rounded-xl border border-[var(--line)] bg-[var(--field)] px-3.5 text-sm font-semibold text-[var(--ink)] no-underline transition-colors duration-150 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-on-soft)] md:hidden"
-            >
-              <span>LRT (Beta)</span>
-              <span className="text-xs font-medium text-[var(--ink-soft)]">
-                Lacak LRT Jakarta &amp; Jabodebek
-              </span>
-            </Link>
             <p className="christmas-only-block m-0 items-center gap-2 rounded-xl bg-[var(--accent-soft)] px-3 py-2 text-xs font-semibold text-[var(--accent-on-soft)]">
               <FestivePineIcon className="h-4 w-4 shrink-0" />
               <span>Edisi Natal · Selamat Natal dan Tahun Baru</span>
@@ -4463,14 +6033,23 @@ export function RouteMap({
                 Beberapa bus mungkin tidak muncul di peta karena fitur lokasi
                 pada bus tidak aktif.
               </li>
+              {serviceFilter.lrtEnabled && (
+                <li>
+                  Posisi kereta LRT adalah estimasi jadwal GTFS yang dikalibrasi
+                  dengan PID Kemenhub, bukan GPS langsung di kereta.
+                </li>
+              )}
             </ul>
             <p className="m-0 text-sm leading-snug text-[var(--ink-soft)]">
               Dibuat oleh{' '}
               <span className="font-semibold text-[var(--ink)]">
                 Arter Tendean
               </span>
-              . Bukan aplikasi resmi Transjakarta, dan tanpa dana APBN. Saran
-              atau laporan:{' '}
+              . Bukan aplikasi resmi Transjakarta
+              {serviceFilter.lrtEnabled
+                ? ', PT LRT Jakarta, maupun PT KAI (LRT Jabodebek)'
+                : ''}
+              , dan tanpa dana APBN. Saran atau laporan:{' '}
               <a href="mailto:arter@tije.info" className="font-semibold">
                 arter@tije.info
               </a>
@@ -4485,7 +6064,7 @@ export function RouteMap({
               </a>
             </p>
             <p className="m-0 text-xs leading-relaxed text-[var(--ink-soft)] md:hidden [&_a]:text-[var(--ink-soft)] [&_a:hover]:text-[var(--ink)]">
-              <AttributionLinks variant="transjakarta" />
+              <AttributionLinks variant={attributionVariant} />
             </p>
           </footer>
         </div>
@@ -4497,7 +6076,7 @@ export function RouteMap({
             aria-label="Atribusi peta dan data"
             className="m-0 text-[11px] leading-snug text-[var(--ink-soft)] [&_a]:text-[var(--ink-soft)] [&_a:hover]:text-[var(--ink)] [&_a:focus-visible]:text-[var(--ink)]"
           >
-            <AttributionLinks variant="transjakarta" />
+            <AttributionLinks variant={attributionVariant} />
           </p>
         </div>
       </aside>
@@ -4523,7 +6102,7 @@ export function RouteMap({
           // with h-full rather than absolute inset-0.
           className="h-full w-full"
           role="region"
-          aria-label="Peta rute Transjakarta"
+          aria-label="Peta rute Transjakarta dan LRT"
         />
         <SidebarToggleButton
           hidden={sidebarHidden}
@@ -4531,43 +6110,53 @@ export function RouteMap({
           onToggle={handleToggleSidebar}
         />
         {christmas && <ChristmasSnow />}
-        {sidebarHidden && <MapAttribution variant="transjakarta" />}
+        {sidebarHidden && <MapAttribution variant={attributionVariant} />}
         <MapSearch
           open={searchOpen}
           wide={wide}
           dark={palette.uiTone === 'dark'}
           onOpen={() => setSearchOpen(true)}
           onClose={() => setSearchOpen(false)}
-          routes={routeList}
-          perRoute={perRoute}
+          routes={searchRoutes}
+          perRoute={mergedPerRoute}
           pickedRoutes={pickedRouteItems}
           onClearRoutes={handleClearSearchRoutes}
-          stops={stopsRef.current}
+          stops={searchStops}
           stopsLoading={stopsLoading}
           onSelectRoute={handleSelectSearchRoute}
           onSelectStop={handleSelectSearchStop}
         />
-        {selectedBus && (
+        {selectedVehicle?.kind === 'bus' && (
           <BusInfo
-            busNo={selectedBus}
+            busNo={selectedVehicle.id}
             dark={palette.uiTone === 'dark'}
-            following={followBus}
-            onToggleFollow={toggleFollowBus}
+            following={followVehicle}
+            onToggleFollow={toggleFollowVehicle}
             cameraMode={followCamera}
             onToggleChase={toggleChaseCamera}
-            minimized={!wide && !busSheetOpen}
+            minimized={!wide && !vehicleSheetOpen}
             hidden={!wide && tab !== 'map'}
-            onMinimize={!wide ? minimizeBusSheet : undefined}
-            onExpand={!wide ? expandBusSheet : undefined}
-            onClose={() => {
-              stopFollowBus({ easeOut: true })
-              busSheetOpenRef.current = true
-              setBusSheetOpen(true)
-              setSelectedBus(null)
-            }}
+            onMinimize={!wide ? minimizeVehicleSheet : undefined}
+            onExpand={!wide ? expandVehicleSheet : undefined}
+            onClose={() => selectVehicle(null, { easeOut: true })}
           />
         )}
-        {import.meta.env.DEV && (wide || !selectedBus) && (
+        {selectedVehicle?.kind === 'train' && (
+          <LrtTrainInfo
+            trainId={selectedVehicle.id}
+            dark={palette.uiTone === 'dark'}
+            following={followVehicle}
+            onToggleFollow={toggleFollowVehicle}
+            cameraMode={followCamera}
+            onToggleChase={toggleChaseCamera}
+            minimized={!wide && !vehicleSheetOpen}
+            hidden={!wide && tab !== 'map'}
+            onMinimize={!wide ? minimizeVehicleSheet : undefined}
+            onExpand={!wide ? expandVehicleSheet : undefined}
+            onClose={() => selectVehicle(null, { easeOut: true })}
+          />
+        )}
+        {import.meta.env.DEV && (wide || !selectedVehicle) && (
           <DevTimeSlider
             minutes={effectiveMinutes}
             phaseLabel={phase.label}
@@ -4605,12 +6194,39 @@ export function RouteMap({
                 <span className="text-[var(--ink-soft)]">Memuat rute…</span>
               ) : (
                 <>
-                  {feed === 'open' && `${busCount} bus · `}
-                  <span className="text-[var(--ink-soft)]">
-                    {picked.size === 1
-                      ? `Rute ${pickKey}`
-                      : `${routeTotal} rute`}
-                  </span>
+                  {showingTj && showingLrt ? (
+                    <>
+                      {feed === 'open' ? `${busCount} bus` : 'Bus'}
+                      {' · '}
+                      {lrtHasSnapshot
+                        ? `${trainCount} kereta`
+                        : lrtFeed === 'open'
+                          ? 'memuat kereta…'
+                          : 'LRT'}
+                    </>
+                  ) : showingLrt ? (
+                    <>
+                      {lrtFeed === 'open' && lrtHasSnapshot
+                        ? `${trainCount} kereta · `
+                        : lrtFeed === 'open'
+                          ? 'Memuat kereta… · '
+                          : null}
+                      <span className="text-[var(--ink-soft)]">
+                        {picked.size === 1
+                          ? `Koridor ${pickKey}`
+                          : `${routeTotal} koridor`}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      {feed === 'open' && `${busCount} bus · `}
+                      <span className="text-[var(--ink-soft)]">
+                        {picked.size === 1
+                          ? `Rute ${pickKey}`
+                          : `${routeTotal} rute`}
+                      </span>
+                    </>
+                  )}
                 </>
               )}
             </p>
@@ -4625,7 +6241,7 @@ export function RouteMap({
           <button
             type="button"
             data-keep-bus-info=""
-            aria-label="Cari halte atau rute"
+            aria-label="Cari halte, stasiun, atau rute"
             onClick={() => setSearchOpen(true)}
             className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--surface)] px-4 text-sm font-semibold text-[var(--ink)] shadow-[var(--shadow)] transition-colors duration-150 hover:bg-[var(--field)] ${focus}`}
           >
@@ -4699,8 +6315,16 @@ export function RouteMap({
             type="button"
             data-keep-bus-info=""
             aria-pressed={showStops}
-            aria-label={showStops ? 'Sembunyikan halte' : 'Tampilkan halte'}
-            title={showStops ? 'Sembunyikan halte' : 'Tampilkan halte'}
+            aria-label={
+              showStops
+                ? 'Sembunyikan halte & stasiun'
+                : 'Tampilkan halte & stasiun'
+            }
+            title={
+              showStops
+                ? 'Sembunyikan halte & stasiun'
+                : 'Tampilkan halte & stasiun'
+            }
             onClick={() => onShowStopsChange(!showStops)}
             className={`flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full shadow-[var(--shadow)] transition-colors duration-150 md:h-10 md:w-10 ${showStops ? 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]' : 'bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--field)]'} ${focus}`}
           >

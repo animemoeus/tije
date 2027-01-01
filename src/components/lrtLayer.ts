@@ -1,0 +1,1037 @@
+import type { ExpressionSpecification, Map as MlMap } from 'maplibre-gl'
+import type { Feature, FeatureCollection, Point } from 'geojson'
+import {
+  busBadgeIconExpr,
+  busHeadingIconExpr,
+  contrastTextForHex,
+  liftColorForDark,
+  resolveRouteBadgeColors,
+} from '#/mapTime'
+import type { MapTimePalette } from '#/mapTime'
+import {
+  LRT_VIADUCT_DECK_BASE_M,
+  LRT_VIADUCT_DECK_HEIGHT_M,
+  VEHICLE_3D_ZOOM,
+} from './Bus3DLayer'
+import type { VehicleCarPose } from './Bus3DLayer'
+import {
+  LRT_CAR_LENGTH_M,
+  LRT_CAR_PITCH_M,
+  classifyVehicle,
+} from './vehicleMeshes'
+import type { VehicleKind } from './vehicleMeshes'
+
+/** Normalized LRT corridor returned by GET /lrt/routes. */
+export type LrtRoute = {
+  route_code: string
+  route_name: string
+  operator: string
+  route_color: string
+  route_text_color: string
+  directions: Array<{
+    direction: number | string | null
+    trip_id: string | null
+    headsign: string | null
+    path: Array<[number, number]>
+    stops?: Array<{
+      stop_id: string
+      name: string
+      lat: number
+      lon: number
+      type: string
+    }>
+  }>
+}
+
+/** Operator summary returned by GET /lrt/operators. */
+export type LrtOperator = {
+  operator: string
+  routes: number
+}
+
+/** Station record returned by GET /lrt/stops. */
+export type LrtStop = {
+  stop_id: string
+  name: string
+  lat: number
+  lon: number
+  type: string
+  operator: string
+  routes: Array<string>
+  has_pid: boolean
+}
+
+/** Single upcoming arrival row inside a station ETA response. */
+export type StopEtaArrival = {
+  train_id: string | null
+  arrival_time: string
+  eta_seconds: number
+  source: 'pid' | 'schedule'
+}
+
+/** Arrivals grouped by corridor and headsign for a station. */
+export type StopEtaDirection = {
+  route_code: string
+  route_color: string
+  route_text_color: string
+  headsign: string
+  arrivals: Array<StopEtaArrival>
+}
+
+/** Payload returned by GET /lrt/stops/{stop_id}/eta. */
+export type StopEtaResponse = {
+  stop_id: string
+  name: string
+  operator: string
+  updated_at: string
+  source: 'pid+schedule' | 'schedule' | 'pid'
+  directions: Array<StopEtaDirection>
+}
+
+/** Live train record streamed on GET /lrt/trains. */
+export type LrtTrain = {
+  train_id: string
+  operator: string
+  route_code: string
+  trip_id: string | null
+  trip_headsign: string
+  route_color: string
+  route_text_color: string
+  latitude: number
+  longitude: number
+  bearing: number
+  next_stop_name: string
+  vehicle_status: 'in_transit' | 'stopped_at'
+  estimated_time_next_stops: number | null
+  position_source: 'schedule' | 'schedule+pid'
+}
+
+type Vec = [number, number]
+
+/** Precomputed polyline vertices and cumulative arc length in metres. */
+export type TrackMetric = {
+  pts: Array<Vec>
+  cumM: Array<number>
+  k: number
+}
+
+/** GeoJSON feature properties attached to each LRT train point. */
+export type TrainProperties = {
+  code: string
+  headsign: string
+  no: string
+  next: string
+  color: string
+  textColor: string
+  darkColor: string
+  darkTextColor: string
+  bearing: number
+  sortKey: number
+  label: string
+  textSize: number
+  radius: number
+  kind: VehicleKind
+}
+
+/** GeoJSON point feature representing one LRT train on the map. */
+export type TrainFeature = Feature<Point, TrainProperties>
+
+// Heading arrows fade in once zoomed close enough to separate trains.
+export const LRT_ARROW_ZOOM = [12.5, 13.5]
+// Trains render as compact dots zoomed out and grow into corridor badges.
+export const LRT_LABEL_ZOOM = [11.5, 12.8]
+export const LRT_LABEL_FADE = [LRT_LABEL_ZOOM[1] - 0.5, LRT_LABEL_ZOOM[1]]
+// LRT stations stay visible at every zoom; bold labels start at 12.5.
+export const LRT_STATION_LABEL_ZOOM = 12.5
+// 3D train rear trail sampling configuration.
+export const TRAIL_3D_POINTS = 8
+export const TRAIL_3D_BASE_LENGTH_M = 55
+// Station ETA popup refresh interval in milliseconds.
+export const ETA_REFRESH_MS = 30_000
+
+const M_PER_DEG = 111320
+const BOGIE_HALF_M = 3.2
+const TRACK_SNAP_M = 60
+const TRAIL_2D_SEGMENTS = 5
+const TRAIL_2D_LENGTH_M = 200
+const VIADUCT_SAMPLE_M = 14
+const VIADUCT_HALF_WIDTH_M = 3.4
+const VIADUCT_MITER_CLAMP = 1.6
+const VIADUCT_PIER_SPACING_M = 35
+const VIADUCT_PIER_HALF_M = 0.9
+const VIADUCT_PIER_GRID_M = 20
+
+/** Ensures a CSS hex color string always starts with `#`. */
+export function hexColor(raw: string | null | undefined, fallback: string) {
+  if (!raw) return `#${fallback}`
+  return raw.startsWith('#') ? raw : `#${raw}`
+}
+
+/** Distance in metres between two [lon, lat] points scaled by cos(latitude). */
+function metres(a: Vec, b: Vec, k: number) {
+  return Math.hypot((b[0] - a[0]) * k, b[1] - a[1]) * M_PER_DEG
+}
+
+/**
+ * Finds the nearest point along `line` ([lon, lat]) to `p`, returning segment
+ * index, cumulative distance along the line, and perpendicular offset in metres.
+ */
+function projectOnLine(line: Array<Vec>, p: Vec, k: number) {
+  let best = { i: 0, along: 0, off: Infinity }
+  let run = 0
+  for (let i = 0; i + 1 < line.length; i++) {
+    const [ax, ay] = [line[i][0] * k, line[i][1]]
+    const [dx, dy] = [line[i + 1][0] * k - ax, line[i + 1][1] - ay]
+    const l2 = dx * dx + dy * dy
+    const u = l2
+      ? Math.min(1, Math.max(0, ((p[0] * k - ax) * dx + (p[1] - ay) * dy) / l2))
+      : 0
+    const off = Math.hypot(p[0] * k - ax - u * dx, p[1] - ay - u * dy)
+    const seg = Math.sqrt(l2)
+    if (off < best.off) best = { i, along: run + u * seg, off }
+    run += seg
+  }
+  return {
+    i: best.i,
+    along: best.along * M_PER_DEG,
+    off: best.off * M_PER_DEG,
+  }
+}
+
+/** Deterministic z-order key from a train ID so stacking stays stable across updates. */
+function trainSortKey(id: string): number {
+  let h = 0x811c9dc5
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return (h >>> 0) % 1_000_000
+}
+
+/** Text size and circle radius (px) sized to fit a corridor code inside a badge. */
+export function lrtBadgeMetrics(label: string) {
+  const textSize = label.length <= 2 ? 11 : label.length === 3 ? 10 : 8.5
+  const radius = Math.max(11, label.length * textSize * 0.31 + 4)
+  return { textSize, radius }
+}
+
+/** Builds a GeoJSON point feature for one LRT train. */
+export function trainFeature(t: LrtTrain): TrainFeature {
+  const label = t.route_code
+  const color = hexColor(t.route_color, '555555')
+  const darkColor = liftColorForDark(color)
+  return {
+    type: 'Feature',
+    properties: {
+      code: t.route_code,
+      headsign: t.trip_headsign,
+      no: t.train_id,
+      next: t.next_stop_name,
+      color,
+      textColor: hexColor(t.route_text_color, 'ffffff'),
+      darkColor,
+      darkTextColor: contrastTextForHex(darkColor),
+      bearing: Number.isFinite(t.bearing) ? t.bearing : 0,
+      sortKey: trainSortKey(t.train_id),
+      label,
+      ...lrtBadgeMetrics(label),
+      kind: classifyVehicle('LRT', t.route_code),
+    },
+    geometry: {
+      type: 'Point',
+      coordinates: [t.longitude, t.latitude],
+    },
+  }
+}
+
+/** Converts an array of trains to a GeoJSON FeatureCollection. */
+export function trainsToGeoJSON(
+  trains: Array<LrtTrain>,
+): FeatureCollection<Point, TrainProperties> {
+  return {
+    type: 'FeatureCollection',
+    features: trains.map(trainFeature),
+  }
+}
+
+/** Builds GeoJSON LineStrings for LRT corridors flipped from [lat, lon] to [lon, lat]. */
+export function lrtRoutesToGeoJSON(routes: Array<LrtRoute>): FeatureCollection {
+  return {
+    type: 'FeatureCollection',
+    features: routes.flatMap((r) => {
+      const color = hexColor(r.route_color, '555555')
+      const darkColor = liftColorForDark(color)
+      return r.directions.map((d) => ({
+        type: 'Feature' as const,
+        properties: {
+          code: r.route_code,
+          name: r.route_name,
+          color,
+          darkColor,
+          mode: 'lrt',
+        },
+        geometry: {
+          type: 'LineString' as const,
+          coordinates: d.path.map(([lat, lon]) => [lon, lat]),
+        },
+      }))
+    }),
+  }
+}
+
+/** Builds a GeoJSON FeatureCollection of LRT stations. */
+export function lrtStopsToGeoJSON(stops: Array<LrtStop>): FeatureCollection {
+  return {
+    type: 'FeatureCollection',
+    features: stops.map((s) => ({
+      type: 'Feature' as const,
+      properties: {
+        stop_id: s.stop_id,
+        name: s.name,
+        operator: s.operator,
+        routes: s.routes.join(','),
+        has_pid: s.has_pid,
+      },
+      geometry: { type: 'Point' as const, coordinates: [s.lon, s.lat] },
+    })),
+  }
+}
+
+/** Precomputes [lon, lat] points and cumulative arc lengths in metres for one rail direction. */
+function buildTrackMetric(path: Array<[number, number]>): TrackMetric | null {
+  if (path.length < 2) return null
+  const pts: Array<Vec> = path.map(([lat, lon]) => [lon, lat])
+  const k = Math.cos((path[0][0] * Math.PI) / 180)
+  const cumM = [0]
+  for (let i = 1; i < pts.length; i++) {
+    cumM.push(cumM[i - 1] + metres(pts[i - 1], pts[i], k))
+  }
+  return cumM[cumM.length - 1] > 1 ? { pts, cumM, k } : null
+}
+
+/** Builds a lookup map of TrackMetric entries keyed by route/trip, route/headsign, and route/index. */
+export function buildTrackMetricMap(
+  routes: Array<LrtRoute>,
+): Map<string, TrackMetric> {
+  const out = new Map<string, TrackMetric>()
+  for (const r of routes) {
+    r.directions.forEach((d, dirIdx) => {
+      const metric = buildTrackMetric(d.path)
+      if (!metric) return
+      if (d.trip_id) out.set(`${r.route_code}|${d.trip_id}`, metric)
+      if (d.headsign) out.set(`${r.route_code}|h:${d.headsign}`, metric)
+      out.set(`${r.route_code}|#${dirIdx}`, metric)
+    })
+  }
+  return out
+}
+
+/**
+ * Samples a [lon, lat] point and unit tangent vector in local metres at `distM`
+ * along `track`, linearly extrapolating past either terminus so cars stay spaced.
+ */
+function samplePointAndTangent(
+  track: TrackMetric,
+  distM: number,
+): { pt: Vec; dir: Vec } {
+  const { pts, cumM, k } = track
+  const lastIdx = pts.length - 1
+  const total = cumM[lastIdx]
+  if (distM <= 0) {
+    let j = 1
+    while (j < lastIdx && cumM[j] - cumM[0] < 1e-4) j++
+    const segLen = Math.max(1e-4, cumM[j] - cumM[0])
+    const dx = pts[j][0] - pts[0][0]
+    const dy = pts[j][1] - pts[0][1]
+    return {
+      pt: [
+        pts[0][0] + (dx / segLen) * distM,
+        pts[0][1] + (dy / segLen) * distM,
+      ],
+      dir: [(dx * k) / segLen, dy / segLen],
+    }
+  }
+  if (distM >= total) {
+    let j = lastIdx - 1
+    while (j > 0 && total - cumM[j] < 1e-4) j--
+    const segLen = Math.max(1e-4, total - cumM[j])
+    const dx = pts[lastIdx][0] - pts[j][0]
+    const dy = pts[lastIdx][1] - pts[j][1]
+    const extra = distM - total
+    return {
+      pt: [
+        pts[lastIdx][0] + (dx / segLen) * extra,
+        pts[lastIdx][1] + (dy / segLen) * extra,
+      ],
+      dir: [(dx * k) / segLen, dy / segLen],
+    }
+  }
+  let lo = 1
+  let hi = lastIdx
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (cumM[mid] < distM) lo = mid + 1
+    else hi = mid
+  }
+  const segLen = Math.max(1e-4, cumM[lo] - cumM[lo - 1])
+  const u = (distM - cumM[lo - 1]) / segLen
+  const dx = pts[lo][0] - pts[lo - 1][0]
+  const dy = pts[lo][1] - pts[lo - 1][1]
+  return {
+    pt: [pts[lo - 1][0] + dx * u, pts[lo - 1][1] + dy * u],
+    dir: [(dx * k) / segLen, dy / segLen],
+  }
+}
+
+/**
+ * Computes per-car articulated poses along `track` using bogie-chord bearings
+ * with linear terminus extrapolation. Falls back to a straight line along `heading`.
+ */
+export function sampleArticulatedCars(
+  at: Vec,
+  heading: number,
+  track: TrackMetric | null,
+  carCount: number,
+  visualScale: number,
+): Array<VehicleCarPose> {
+  const stepM = LRT_CAR_PITCH_M * visualScale
+  const bogieHalfM = BOGIE_HALF_M * visualScale
+  const cars: Array<VehicleCarPose> = []
+
+  if (track) {
+    const proj = projectOnLine(track.pts, at, track.k)
+    if (proj.off < TRACK_SNAP_M) {
+      const tangent = samplePointAndTangent(track, proj.along).dir
+      const hRad = (heading * Math.PI) / 180
+      const dot = tangent[0] * Math.sin(hRad) + tangent[1] * Math.cos(hRad)
+      // Flip sampling direction if the fallback polyline runs opposite to train travel.
+      const sign = dot >= 0 ? 1 : -1
+      for (let i = 0; i < carCount; i++) {
+        const role: VehicleCarPose['role'] =
+          i === 0 ? 'front' : i === carCount - 1 ? 'rear' : 'mid'
+        const d = proj.along + sign * ((carCount - 1) / 2 - i) * stepM
+        const fb = samplePointAndTangent(track, d + sign * bogieHalfM).pt
+        const rb = samplePointAndTangent(track, d - sign * bogieHalfM).pt
+        const carBearing =
+          ((Math.atan2((fb[0] - rb[0]) * track.k, fb[1] - rb[1]) * 180) /
+            Math.PI +
+            360) %
+          360
+        cars.push({
+          lng: (fb[0] + rb[0]) / 2,
+          lat: (fb[1] + rb[1]) / 2,
+          bearing: carBearing,
+          role,
+        })
+      }
+      return cars
+    }
+  }
+
+  const k = Math.cos((at[1] * Math.PI) / 180)
+  const rad = (heading * Math.PI) / 180
+  const fwdLon = Math.sin(rad) / (k * M_PER_DEG)
+  const fwdLat = Math.cos(rad) / M_PER_DEG
+  for (let i = 0; i < carCount; i++) {
+    const role: VehicleCarPose['role'] =
+      i === 0 ? 'front' : i === carCount - 1 ? 'rear' : 'mid'
+    const offsetM = ((carCount - 1) / 2 - i) * stepM
+    cars.push({
+      lng: at[0] + fwdLon * offsetM,
+      lat: at[1] + fwdLat * offsetM,
+      bearing: heading,
+      role,
+    })
+  }
+  return cars
+}
+
+/** Looks up the cached TrackMetric for a train's trip, headsign, or corridor fallback. */
+export function resolveTrainTrack(
+  train: LrtTrain,
+  metrics: Map<string, TrackMetric>,
+): TrackMetric | null {
+  return (
+    (train.trip_id
+      ? metrics.get(`${train.route_code}|${train.trip_id}`)
+      : undefined) ??
+    (train.trip_headsign
+      ? metrics.get(`${train.route_code}|h:${train.trip_headsign}`)
+      : undefined) ??
+    metrics.get(`${train.route_code}|#0`) ??
+    null
+  )
+}
+
+/**
+ * Samples points along `track` starting at the rear car bumper and extending
+ * backward by `lengthM` metres with linear terminus extrapolation.
+ */
+export function sampleRearTrail(
+  at: Vec,
+  heading: number,
+  track: TrackMetric | null,
+  carCount: number,
+  visualScale: number,
+  pointCount: number,
+  lengthM: number,
+): Array<{ lng: number; lat: number }> {
+  const halfConsistM =
+    ((carCount - 1) / 2) * LRT_CAR_PITCH_M * visualScale +
+    LRT_CAR_LENGTH_M * 0.5 * visualScale
+  const out: Array<{ lng: number; lat: number }> = []
+  if (track) {
+    const proj = projectOnLine(track.pts, at, track.k)
+    if (proj.off < TRACK_SNAP_M) {
+      const tangent = samplePointAndTangent(track, proj.along).dir
+      const hRad = (heading * Math.PI) / 180
+      const dot = tangent[0] * Math.sin(hRad) + tangent[1] * Math.cos(hRad)
+      const sign = dot >= 0 ? 1 : -1
+      const rearDist = proj.along - sign * halfConsistM
+      const step = lengthM / Math.max(1, pointCount - 1)
+      for (let i = 0; i < pointCount; i++) {
+        const pt = samplePointAndTangent(track, rearDist - sign * step * i).pt
+        out.push({ lng: pt[0], lat: pt[1] })
+      }
+      return out
+    }
+  }
+  const k = Math.cos((at[1] * Math.PI) / 180)
+  const rad = (heading * Math.PI) / 180
+  const backLon = -Math.sin(rad) / (k * M_PER_DEG)
+  const backLat = -Math.cos(rad) / M_PER_DEG
+  const step = lengthM / Math.max(1, pointCount - 1)
+  for (let i = 0; i < pointCount; i++) {
+    const d = halfConsistM + step * i
+    out.push({ lng: at[0] + backLon * d, lat: at[1] + backLat * d })
+  }
+  return out
+}
+
+/** Builds tapered 2D trail segments behind every moving (in_transit) LRT train. */
+export function buildTrailsGeoJSON(
+  entries: Iterable<{ feature: TrainFeature; train: LrtTrain }>,
+  metrics: Map<string, TrackMetric>,
+): FeatureCollection {
+  const features: FeatureCollection['features'] = []
+  for (const entry of entries) {
+    if (entry.train.vehicle_status !== 'in_transit') continue
+    const p = entry.feature.properties
+    const c = entry.feature.geometry.coordinates
+    const track = resolveTrainTrack(entry.train, metrics)
+    const carCount = p.kind === 'lrt_jabodebek' ? 6 : 2
+    const pts = sampleRearTrail(
+      [c[0], c[1]],
+      p.bearing,
+      track,
+      carCount,
+      1,
+      TRAIL_2D_SEGMENTS + 1,
+      TRAIL_2D_LENGTH_M,
+    )
+    for (let s = 0; s < TRAIL_2D_SEGMENTS; s++) {
+      features.push({
+        type: 'Feature',
+        properties: {
+          no: p.no,
+          color: p.color,
+          darkColor: p.darkColor,
+          t: s / Math.max(1, TRAIL_2D_SEGMENTS - 1),
+        },
+        geometry: {
+          type: 'LineString',
+          coordinates: [
+            [pts[s].lng, pts[s].lat],
+            [pts[s + 1].lng, pts[s + 1].lat],
+          ],
+        },
+      })
+    }
+  }
+  return { type: 'FeatureCollection', features }
+}
+
+/**
+ * Downsamples a [lon, lat] polyline so consecutive points sit at least `minM`
+ * metres apart while keeping the first and last vertices.
+ */
+function downsamplePath(pts: Array<Vec>, k: number, minM: number): Array<Vec> {
+  if (pts.length <= 2) return pts
+  const out: Array<Vec> = [pts[0]]
+  let last = pts[0]
+  for (let i = 1; i + 1 < pts.length; i++) {
+    if (metres(last, pts[i], k) >= minM) {
+      out.push(pts[i])
+      last = pts[i]
+    }
+  }
+  const end = pts[pts.length - 1]
+  if (metres(last, end, k) > 0.5) out.push(end)
+  return out
+}
+
+/**
+ * Builds elevated viaduct deck ribbons and pier pillars for the visible LRT
+ * corridors using one representative direction per route.
+ */
+export function buildViaductGeoJSON(routes: Array<LrtRoute>): {
+  deck: FeatureCollection
+  piers: FeatureCollection
+} {
+  const deckFeatures: FeatureCollection['features'] = []
+  const pierFeatures: FeatureCollection['features'] = []
+  const seenPiers = new Set<string>()
+  let refLat = -6.225
+  let refLon = 106.895
+  let hasRef = false
+  for (const r of routes) {
+    if (r.directions.length === 0 || r.directions[0].path.length === 0) continue
+    const first = r.directions[0].path[0]
+    if (Number.isFinite(first[0]) && Number.isFinite(first[1])) {
+      refLat = first[0]
+      refLon = first[1]
+      hasRef = true
+      break
+    }
+  }
+  if (!hasRef) {
+    return {
+      deck: { type: 'FeatureCollection', features: [] },
+      piers: { type: 'FeatureCollection', features: [] },
+    }
+  }
+  const k = Math.cos((refLat * Math.PI) / 180)
+  const toLocal = ([lon, lat]: Vec): [number, number] => [
+    (lon - refLon) * k * M_PER_DEG,
+    (lat - refLat) * M_PER_DEG,
+  ]
+  const toLngLat = (x: number, y: number): Vec => [
+    refLon + x / (k * M_PER_DEG),
+    refLat + y / M_PER_DEG,
+  ]
+
+  routes.forEach((r, routeIdx) => {
+    if (r.directions.length === 0) return
+    const raw = r.directions[0].path
+    if (raw.length < 2) return
+    const flipped: Array<Vec> = raw.map(([lat, lon]) => [lon, lat])
+    const sampled = downsamplePath(flipped, k, VIADUCT_SAMPLE_M)
+    if (sampled.length < 2) return
+    const local = sampled.map(toLocal)
+
+    // Tiny vertical offset per corridor avoids z-fighting on shared tracks.
+    const zOffset = -0.02 * (routeIdx % 3)
+    const leftPts: Array<Vec> = []
+    const rightPts: Array<Vec> = []
+    for (let i = 0; i < local.length; i++) {
+      let nx = 0
+      let ny = 0
+      let nRefX = 0
+      let nRefY = 0
+      let count = 0
+      if (i > 0) {
+        const dx = local[i][0] - local[i - 1][0]
+        const dy = local[i][1] - local[i - 1][1]
+        const len = Math.hypot(dx, dy)
+        if (len > 1e-4) {
+          const lnx = -dy / len
+          const lny = dx / len
+          nx += lnx
+          ny += lny
+          nRefX = lnx
+          nRefY = lny
+          count += 1
+        }
+      }
+      if (i + 1 < local.length) {
+        const dx = local[i + 1][0] - local[i][0]
+        const dy = local[i + 1][1] - local[i][1]
+        const len = Math.hypot(dx, dy)
+        if (len > 1e-4) {
+          const lnx = -dy / len
+          const lny = dx / len
+          nx += lnx
+          ny += lny
+          if (count === 0) {
+            nRefX = lnx
+            nRefY = lny
+          }
+          count += 1
+        }
+      }
+      const nLen = Math.hypot(nx, ny)
+      if (nLen < 1e-4) continue
+      nx /= nLen
+      ny /= nLen
+      const dot = nx * nRefX + ny * nRefY
+      const miterScale = dot > 0.25 ? Math.min(VIADUCT_MITER_CLAMP, 1 / dot) : 1
+      const offset = VIADUCT_HALF_WIDTH_M * miterScale
+      leftPts.push(
+        toLngLat(local[i][0] + nx * offset, local[i][1] + ny * offset),
+      )
+      rightPts.push(
+        toLngLat(local[i][0] - nx * offset, local[i][1] - ny * offset),
+      )
+    }
+    if (leftPts.length >= 2) {
+      deckFeatures.push({
+        type: 'Feature',
+        properties: {
+          code: r.route_code,
+          base: LRT_VIADUCT_DECK_BASE_M + zOffset,
+          height: LRT_VIADUCT_DECK_HEIGHT_M + zOffset,
+        },
+        geometry: {
+          type: 'Polygon',
+          coordinates: [[...leftPts, ...rightPts.reverse(), leftPts[0]]],
+        },
+      })
+    }
+
+    let nextPierDist = 0
+    let run = 0
+    for (let i = 0; i + 1 < local.length; i++) {
+      const [ax, ay] = local[i]
+      const [bx, by] = local[i + 1]
+      const dx = bx - ax
+      const dy = by - ay
+      const segLen = Math.hypot(dx, dy)
+      if (segLen < 1e-4) continue
+      const tx = dx / segLen
+      const ty = dy / segLen
+      const px = -ty
+      const py = tx
+      while (nextPierDist <= run + segLen) {
+        const u = Math.max(0, Math.min(1, (nextPierDist - run) / segLen))
+        const cx = ax + dx * u
+        const cy = ay + dy * u
+        const cellKey = `${Math.round(cx / VIADUCT_PIER_GRID_M)},${Math.round(cy / VIADUCT_PIER_GRID_M)}`
+        if (!seenPiers.has(cellKey)) {
+          seenPiers.add(cellKey)
+          const h = VIADUCT_PIER_HALF_M
+          const c0 = toLngLat(cx - tx * h - px * h, cy - ty * h - py * h)
+          const c1 = toLngLat(cx + tx * h - px * h, cy + ty * h - py * h)
+          const c2 = toLngLat(cx + tx * h + px * h, cy + ty * h + py * h)
+          const c3 = toLngLat(cx - tx * h + px * h, cy - ty * h + py * h)
+          pierFeatures.push({
+            type: 'Feature',
+            properties: { code: r.route_code },
+            geometry: {
+              type: 'Polygon',
+              coordinates: [[c0, c1, c2, c3, c0]],
+            },
+          })
+        }
+        nextPierDist += VIADUCT_PIER_SPACING_M
+      }
+      run += segLen
+    }
+  })
+
+  return {
+    deck: { type: 'FeatureCollection', features: deckFeatures },
+    piers: { type: 'FeatureCollection', features: pierFeatures },
+  }
+}
+
+/** Formats ETA seconds for compact station popup rows. */
+function formatArrivalEta(seconds: number) {
+  if (seconds <= 15) return 'Tiba'
+  if (seconds < 60) return '< 1 mnt'
+  const totalMins = Math.round(seconds / 60)
+  if (totalMins < 60) return `${totalMins} mnt`
+  const hours = Math.floor(totalMins / 60)
+  const mins = totalMins % 60
+  return mins === 0 ? `${hours} jam` : `${hours} jam ${mins} mnt`
+}
+
+/** Formats an updated timestamp as HH:MM WIB when possible. */
+function formatUpdatedClock(raw: string) {
+  if (!raw) return ''
+  const parsed = new Date(raw)
+  if (Number.isNaN(parsed.getTime())) return raw
+  return parsed.toLocaleTimeString('id-ID', {
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: 'Asia/Jakarta',
+  })
+}
+
+/** Formats the combined station ETA source label. */
+function formatEtaSourceLabel(source: StopEtaResponse['source']) {
+  if (source === 'pid+schedule') return 'PID Kemenhub + jadwal'
+  if (source === 'pid') return 'PID Kemenhub'
+  return 'Estimasi jadwal'
+}
+
+/**
+ * Renders live station ETA directions into `container` using DOM APIs and
+ * textContent so API values never become markup.
+ */
+export function renderStationEta(
+  container: HTMLElement,
+  data: StopEtaResponse,
+  dark: boolean,
+  onPickTrain: (trainId: string) => void,
+) {
+  container.replaceChildren()
+  if (!data.directions.length) {
+    const empty = document.createElement('p')
+    empty.className = 'stop-eta-status'
+    empty.textContent = 'Belum ada jadwal kedatangan berikutnya.'
+    container.append(empty)
+    return
+  }
+
+  for (const dir of data.directions) {
+    const group = document.createElement('div')
+    group.className = 'stop-eta-dir'
+
+    const head = document.createElement('div')
+    head.className = 'stop-eta-dir-head'
+    const code = document.createElement('span')
+    code.className = 'stop-eta-dir-code'
+    code.textContent = dir.route_code
+    const badgeColors = resolveRouteBadgeColors(
+      dir.route_color,
+      dir.route_text_color,
+      dark,
+      '555555',
+    )
+    code.style.background = badgeColors.background
+    code.style.color = badgeColors.color
+    const headsign = document.createElement('span')
+    headsign.textContent = dir.headsign
+      ? `Menuju ${dir.headsign}`
+      : dir.route_code
+    head.append(code, headsign)
+    group.append(head)
+
+    if (!dir.arrivals.length) {
+      const none = document.createElement('p')
+      none.className = 'stop-eta-status'
+      none.textContent = 'Belum ada kereta aktif.'
+      group.append(none)
+      container.append(group)
+      continue
+    }
+
+    const list = document.createElement('div')
+    list.className = 'stop-eta-list'
+    for (const arr of dir.arrivals) {
+      const trainId = arr.train_id
+      const row = document.createElement(trainId ? 'button' : 'div')
+      row.className = 'stop-eta-item'
+      if (row instanceof HTMLButtonElement && trainId) {
+        row.type = 'button'
+        row.addEventListener('click', (e) => {
+          // Stop bubbling before detaching the popup so LrtTrainInfo stays open.
+          e.stopPropagation()
+          onPickTrain(trainId)
+        })
+      }
+
+      const time = document.createElement('span')
+      time.className = 'stop-eta-time'
+      time.textContent = `${formatArrivalEta(arr.eta_seconds)} · ${arr.arrival_time}`
+
+      const badge = document.createElement('span')
+      badge.className = `stop-eta-badge ${
+        arr.source === 'pid' ? 'stop-eta-badge-pid' : 'stop-eta-badge-schedule'
+      }`
+      badge.textContent = arr.source === 'pid' ? 'PID' : 'Jadwal'
+
+      row.append(time, badge)
+      list.append(row)
+    }
+    group.append(list)
+    container.append(group)
+  }
+
+  const meta = document.createElement('p')
+  meta.className = 'stop-eta-meta'
+  const clock = formatUpdatedClock(data.updated_at)
+  meta.textContent = clock
+    ? `${formatEtaSourceLabel(data.source)} · ${clock}`
+    : formatEtaSourceLabel(data.source)
+  container.append(meta)
+}
+
+/**
+ * Builds the station popup skeleton with header, corridor chips, and a live ETA
+ * section that the caller populates and refreshes.
+ */
+export function stationCard(
+  name: string,
+  operator: string,
+  hasPid: boolean,
+  codes: Array<string>,
+  routes: Array<LrtRoute>,
+  dark: boolean,
+  onPickRoute?: (code: string) => void,
+) {
+  const el = document.createElement('div')
+  const kind = document.createElement('small')
+  kind.className = 'stop-kind'
+  kind.textContent = `Stasiun LRT · ${operator}${hasPid ? ' · PID' : ''}`
+  const title = document.createElement('strong')
+  title.textContent = name
+
+  const chips = document.createElement('ul')
+  chips.className = 'stop-routes'
+  chips.setAttribute('aria-label', 'Koridor yang berhenti di sini')
+  const sorted = [...codes].sort((a, b) =>
+    a.localeCompare(b, 'id', { numeric: true }),
+  )
+  for (const code of sorted) {
+    const r = routes.find((x) => x.route_code === code)
+    const item = document.createElement('li')
+    const chip = document.createElement(onPickRoute ? 'button' : 'span')
+    chip.className = 'stop-route-chip'
+    chip.textContent = code
+    if (r) chip.title = r.route_name
+    const badgeColors = resolveRouteBadgeColors(
+      r?.route_color,
+      r?.route_text_color,
+      dark,
+      '555555',
+    )
+    chip.style.background = badgeColors.background
+    chip.style.color = badgeColors.color
+    if (chip instanceof HTMLButtonElement && onPickRoute) {
+      chip.type = 'button'
+      chip.setAttribute(
+        'aria-label',
+        `Tampilkan koridor ${code}${r ? `, ${r.route_name}` : ''}`,
+      )
+      chip.addEventListener('click', (e) => {
+        e.stopPropagation()
+        onPickRoute(code)
+      })
+    }
+    item.append(chip)
+    chips.append(item)
+  }
+
+  const etaBox = document.createElement('div')
+  etaBox.className = 'stop-eta'
+  const loading = document.createElement('p')
+  loading.className = 'stop-eta-status'
+  loading.textContent = 'Memuat jadwal kedatangan…'
+  etaBox.append(loading)
+
+  el.append(kind, title, chips, etaBox)
+  return { el, etaBox }
+}
+
+/** Palette and dimming flags scoped exclusively to LRT-owned MapLibre layers. */
+export type LrtLayerPaletteOptions = {
+  hasSelection: boolean
+  selectedTrainId: string | null
+  dimOpacity: number
+}
+
+/**
+ * Syncs only LRT-owned layers (viaduct, trails, trains, LRT stations) with the
+ * resolved palette and vehicle selection state. Shared route and Transjakarta
+ * layers stay managed by applyMapTimePalette.
+ */
+export function applyLrtLayerPalette(
+  m: MlMap,
+  palette: MapTimePalette,
+  options: LrtLayerPaletteOptions,
+) {
+  const { hasSelection, selectedTrainId, dimOpacity } = options
+  const isDark = palette.uiTone === 'dark'
+  const colorProp = isDark ? 'darkColor' : 'color'
+  const setPaint = (
+    layerId: string,
+    prop: Parameters<MlMap['setPaintProperty']>[1],
+    value: unknown,
+  ) => {
+    if (m.getLayer(layerId)) m.setPaintProperty(layerId, prop, value as never)
+  }
+
+  const trailBase = isDark ? 0.72 : 0.45
+  const trailGlowBase = isDark ? 0.34 : 0
+  const trailScale: number | ExpressionSpecification = hasSelection
+    ? selectedTrainId
+      ? ['case', ['==', ['get', 'no'], selectedTrainId], 1, dimOpacity]
+      : dimOpacity
+    : 1
+
+  setPaint('train-trails', 'line-color', ['get', colorProp])
+  setPaint('train-trails-glow', 'line-color', ['get', 'darkColor'])
+  setPaint('train-trails', 'line-opacity', [
+    'interpolate',
+    ['linear'],
+    ['zoom'],
+    VEHICLE_3D_ZOOM[0],
+    ['*', trailBase, ['-', 1, ['*', ['get', 't'], 0.85]], trailScale],
+    VEHICLE_3D_ZOOM[1],
+    0,
+  ])
+  setPaint('train-trails-glow', 'line-opacity', [
+    'interpolate',
+    ['linear'],
+    ['zoom'],
+    VEHICLE_3D_ZOOM[0],
+    ['*', trailGlowBase, ['-', 1, ['*', ['get', 't'], 0.85]], trailScale],
+    VEHICLE_3D_ZOOM[1],
+    0,
+  ])
+
+  setPaint('trains', 'circle-color', ['get', colorProp])
+  setPaint('trains', 'circle-stroke-color', palette.busRim)
+
+  const trainGlowValue: ExpressionSpecification = hasSelection
+    ? selectedTrainId
+      ? [
+          'case',
+          ['==', ['get', 'no'], selectedTrainId],
+          Math.min(0.9, palette.busGlowOpacity * 1.35),
+          palette.busGlowOpacity * dimOpacity,
+        ]
+      : ['literal', palette.busGlowOpacity * dimOpacity]
+    : ['literal', palette.busGlowOpacity]
+  setPaint('train-glow', 'circle-opacity', [
+    'interpolate',
+    ['linear'],
+    ['zoom'],
+    VEHICLE_3D_ZOOM[0],
+    trainGlowValue,
+    VEHICLE_3D_ZOOM[1],
+    0,
+  ])
+
+  if (m.getLayer('train-heading')) {
+    m.setLayoutProperty(
+      'train-heading',
+      'icon-image',
+      busHeadingIconExpr(palette.uiTone),
+    )
+  }
+  if (m.getLayer('train-badge')) {
+    m.setLayoutProperty(
+      'train-badge',
+      'icon-image',
+      busBadgeIconExpr(palette.uiTone),
+    )
+  }
+
+  const stationStroke = isDark ? '#e2e8f0' : '#1f2937'
+  setPaint(
+    'lrt-viaduct-piers',
+    'fill-extrusion-color',
+    isDark ? '#1e2532' : '#c3cad3',
+  )
+  setPaint(
+    'lrt-viaduct-deck',
+    'fill-extrusion-color',
+    isDark ? '#2d3748' : '#dce1e8',
+  )
+  setPaint('lrt-stops', 'circle-color', palette.stopFill)
+  setPaint('lrt-stops', 'circle-stroke-color', stationStroke)
+  setPaint('lrt-stop-label', 'text-color', palette.stopText)
+  setPaint('lrt-stop-label', 'text-halo-color', palette.labelHalo)
+}
