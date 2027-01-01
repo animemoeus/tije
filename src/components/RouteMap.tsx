@@ -2552,6 +2552,7 @@ export function RouteMap({
             dimOpacity: followBusRef.current
               ? FOLLOW_DIM_BUS_3D_OPACITY
               : DIM_BUS_3D_OPACITY,
+            occludedOutline: true,
           },
         )
         bus3D.setSelected(selectedBusRef.current)

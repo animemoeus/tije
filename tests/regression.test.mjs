@@ -752,3 +752,28 @@ test('follow bus mode keeps other vehicles clearer than normal selection', () =>
   )
   assert.match(routeMapSrc, /bus3DRef\.current\?\.setDimOpacity\(/)
 })
+
+test('3D bus layer supports CS-style occluded X-ray outlines behind buildings', () => {
+  const layerSrc = readSource('src/components/Bus3DLayer.ts')
+  assert.match(layerSrc, /const XRAY_VERTEX_SHADER =/)
+  assert.match(layerSrc, /const XRAY_FRAGMENT_SHADER =/)
+  assert.match(layerSrc, /uniform float u_depthBiasMerc;/)
+  assert.match(layerSrc, /uniform vec3 u_cameraPos;/)
+  assert.match(layerSrc, /occludedOutline\?:\s*boolean/)
+  assert.match(layerSrc, /gl\.depthFunc\(gl\.GREATER\)/)
+  assert.match(layerSrc, /gl\.enable\(gl\.STENCIL_TEST\)/)
+  assert.match(layerSrc, /gl\.stencilOp\(gl\.KEEP,\s*gl\.KEEP,\s*gl\.INCR\)/)
+  assert.match(
+    layerSrc,
+    /function restoreGlState[\s\S]*?gl\.disable\(gl\.STENCIL_TEST\)/,
+  )
+  assert.match(
+    layerSrc,
+    /function disposeGlResources[\s\S]*?gl\.deleteProgram\(res\.xrayProgram\)/,
+  )
+
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  assert.match(routeMapSrc, /occludedOutline:\s*true/)
+  const lrtMapSrc = readSource('src/components/LrtMap.tsx')
+  assert.match(lrtMapSrc, /occludedOutline:\s*true/)
+})

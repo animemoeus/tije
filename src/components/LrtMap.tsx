@@ -2840,7 +2840,7 @@ export function LrtMap({
               }
             },
           },
-          { dimOpacity: 0.25 },
+          { dimOpacity: 0.25, occludedOutline: true },
         )
         train3D.setSelected(selectedTrainRef.current)
         train3D.setLighting(initialPalette.bus3d)
