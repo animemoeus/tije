@@ -35,6 +35,7 @@ import { applyDocumentTheme, isChristmasSeason } from '#/season'
 import { DiscussionEmbed } from 'disqus-react'
 import { LrtTrainInfo } from './LrtTrainInfo'
 import type { FollowCameraMode } from './LrtTrainInfo'
+import { attachCrispPopup } from './mapPopup'
 import {
   LRT_VIADUCT_DECK_BASE_M,
   LRT_VIADUCT_DECK_HEIGHT_M,
@@ -1141,7 +1142,9 @@ function stationCard(
   )
   for (const code of sorted) {
     const r = routes.find((x) => x.route_code === code)
-    const chip = document.createElement('li')
+    const item = document.createElement('li')
+    const chip = document.createElement('span')
+    chip.className = 'stop-route-chip'
     chip.textContent = code
     if (r) chip.title = r.route_name
     const badgeColors = resolveRouteBadgeColors(
@@ -1152,7 +1155,8 @@ function stationCard(
     )
     chip.style.background = badgeColors.background
     chip.style.color = badgeColors.color
-    chips.append(chip)
+    item.append(chip)
+    chips.append(item)
   }
 
   const etaBox = document.createElement('div')
@@ -2946,10 +2950,13 @@ export function LrtMap({
         offset = 0,
         popupMaxWidth = '280px',
       ) =>
-        new Popup({ closeButton: false, maxWidth: popupMaxWidth, offset })
-          .setLngLat(at)
-          .setDOMContent(el)
-          .addTo(m)
+        attachCrispPopup(
+          m,
+          new Popup({ closeButton: false, maxWidth: popupMaxWidth, offset })
+            .setLngLat(at)
+            .setDOMContent(el)
+            .addTo(m),
+        )
 
       /** Collects unique trains hit by a 3D balloon or the invisible trains-hit layer. */
       const trainItemsAtPoint = (point: { x: number; y: number }) => {

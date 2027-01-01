@@ -124,6 +124,11 @@
   }
 }
 
+/* Beat maplibre-gl.css specificity so idle popups do not stay promoted to a blurry GPU layer. */
+.maplibregl-map .maplibregl-popup {
+  will-change: auto;
+}
+
 /* MapLibre popups follow the theme tokens. Extra specificity beats maplibre-gl.css loaded later. */
 .maplibregl-popup .maplibregl-popup-content {
   padding: 12px 14px;
@@ -131,7 +136,7 @@
   background: var(--surface);
   color: var(--ink);
   box-shadow: var(--shadow);
-  font: 500 15px/1.4 var(--font-sans);
+  font: 500 15px/21px var(--font-sans);
 }
 
 :root[data-season='christmas'] .maplibregl-popup .maplibregl-popup-content,
@@ -156,7 +161,7 @@
 .maplibregl-popup-content strong {
   font-size: 18px;
   font-weight: 700;
-  line-height: 1.25;
+  line-height: 22px;
 }
 
 /* Stop popup: its kind above the name, then a badge per route. */
@@ -164,6 +169,7 @@
   color: var(--ink-soft);
   font-size: 13px;
   font-weight: 600;
+  line-height: 18px;
 }
 
 .stop-routes {
@@ -182,6 +188,9 @@
 }
 
 .stop-route-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   min-width: 2.25rem;
   min-height: 28px;
   padding: 2px 9px;
@@ -190,18 +199,21 @@
   font-family: inherit;
   font-size: 13px;
   font-weight: 700;
-  line-height: 1.5;
+  line-height: 20px;
   text-align: center;
   font-variant-numeric: tabular-nums;
+}
+
+button.stop-route-chip {
   cursor: pointer;
   transition: filter 120ms ease;
 }
 
-.stop-route-chip:hover {
+button.stop-route-chip:hover {
   filter: brightness(1.08);
 }
 
-.stop-route-chip:focus-visible {
+button.stop-route-chip:focus-visible {
   outline: 3px solid var(--accent);
   outline-offset: 2px;
 }
@@ -211,6 +223,7 @@
   color: var(--ink-soft);
   font-size: 13px;
   font-weight: 500;
+  line-height: 18px;
 }
 
 /* LRT station live ETA section inside the MapLibre popup. */
@@ -231,6 +244,7 @@
   color: var(--ink-soft);
   font-size: 12px;
   font-weight: 500;
+  line-height: 16px;
 }
 
 .stop-eta-dir {
@@ -245,6 +259,7 @@
   gap: 6px;
   font-size: 12px;
   font-weight: 700;
+  line-height: 16px;
   color: var(--ink);
 }
 
@@ -255,7 +270,7 @@
   border-radius: 5px;
   font-size: 11px;
   font-weight: 700;
-  line-height: 1.45;
+  line-height: 16px;
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
@@ -284,6 +299,7 @@
   font: inherit;
   font-size: 12px;
   font-weight: 600;
+  line-height: 16px;
   text-align: left;
   font-variant-numeric: tabular-nums;
 }
@@ -323,7 +339,7 @@ button.stop-eta-item:focus-visible {
   border-radius: 999px;
   font-size: 11px;
   font-weight: 700;
-  line-height: 1.4;
+  line-height: 16px;
 }
 
 .stop-eta-badge-pid {
@@ -347,6 +363,7 @@ button.stop-eta-item:focus-visible {
   color: var(--ink-soft);
   font-size: 11px;
   font-weight: 500;
+  line-height: 16px;
   font-variant-numeric: tabular-nums;
 }
 
