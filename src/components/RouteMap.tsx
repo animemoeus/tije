@@ -1146,7 +1146,7 @@ export function RouteMap({
   const pitchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastGeoJson3DRef = useRef(0)
   const [searchOpen, setSearchOpen] = useState(false)
-  const [stopsVersion, setStopsVersion] = useState(0)
+  const [, setStopsVersion] = useState(0)
   const [stopsLoading, setStopsLoading] = useState(false)
   const openStopPopupRef = useRef<((stop: Stop) => void) | null>(null)
   const onRoutesChangeRef = useRef(onRoutesChange)
@@ -3909,6 +3909,16 @@ export function RouteMap({
     onRoutesChangeRef.current([routeCode])
   }
 
+  /** Clears all active route filters from search or mobile filter chips. */
+  const handleClearSearchRoutes = () => {
+    onRoutesChange([])
+  }
+
+  const pickedRouteItems = useMemo(
+    () => routeList.filter((r) => picked.has(r.route_code)),
+    [routeList, picked],
+  )
+
   const focus =
     'outline-none focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]'
   /** The Disqus thread; called only in the browser, since it reads window. */
@@ -4489,6 +4499,21 @@ export function RouteMap({
         />
         {christmas && <ChristmasSnow />}
         {sidebarHidden && <MapAttribution variant="transjakarta" />}
+        <MapSearch
+          open={searchOpen}
+          wide={wide}
+          dark={palette.uiTone === 'dark'}
+          onOpen={() => setSearchOpen(true)}
+          onClose={() => setSearchOpen(false)}
+          routes={routeList}
+          perRoute={perRoute}
+          pickedRoutes={pickedRouteItems}
+          onClearRoutes={handleClearSearchRoutes}
+          stops={stopsRef.current}
+          stopsLoading={stopsLoading}
+          onSelectRoute={handleSelectSearchRoute}
+          onSelectStop={handleSelectSearchStop}
+        />
         {selectedBus && (
           <BusInfo
             busNo={selectedBus}
@@ -4576,7 +4601,7 @@ export function RouteMap({
           data-keep-bus-info=""
           aria-label="Cari halte atau rute"
           onClick={() => setSearchOpen(true)}
-          className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--surface)] px-4 text-sm font-semibold text-[var(--ink)] shadow-[var(--shadow)] transition-colors duration-150 hover:bg-[var(--field)] md:h-10 ${focus}`}
+          className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--surface)] px-4 text-sm font-semibold text-[var(--ink)] shadow-[var(--shadow)] transition-colors duration-150 hover:bg-[var(--field)] md:hidden ${focus}`}
         >
           <svg
             aria-hidden="true"
@@ -4593,6 +4618,48 @@ export function RouteMap({
           </svg>
           Cari
         </button>
+        {pickedRouteItems.length > 0 && (
+          <button
+            type="button"
+            data-keep-bus-info=""
+            aria-label={
+              pickedRouteItems.length === 1
+                ? `Hapus filter rute ${pickedRouteItems[0].route_code}`
+                : 'Hapus semua filter rute'
+            }
+            onClick={handleClearSearchRoutes}
+            className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--accent-soft)] pl-2 pr-3 text-xs font-bold text-[var(--accent-on-soft)] shadow-[var(--shadow)] transition-[filter] duration-150 hover:brightness-95 md:hidden ${focus}`}
+          >
+            {pickedRouteItems.length === 1 ? (
+              <span
+                className="min-w-6 rounded-full px-1.5 text-center text-xs font-bold leading-6 tabular-nums"
+                style={resolveRouteBadgeColors(
+                  pickedRouteItems[0].route_color,
+                  pickedRouteItems[0].route_text_color,
+                  palette.uiTone === 'dark',
+                  '5f6368',
+                )}
+              >
+                {pickedRouteItems[0].route_code}
+              </span>
+            ) : (
+              <span className="whitespace-nowrap pl-1 text-sm tabular-nums">
+                {pickedRouteItems.length} rute
+              </span>
+            )}
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              className="h-4 w-4 shrink-0"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2.5}
+              strokeLinecap="round"
+            >
+              <path d="M6 6l12 12M18 6 6 18" />
+            </svg>
+          </button>
+        )}
         <button
           type="button"
           data-keep-bus-info=""
@@ -4756,20 +4823,6 @@ export function RouteMap({
         mapRef={map}
         ready={ready}
         onResetNorth={handleCompassResetNorth}
-      />
-
-      {/* Quick search dialog for routes and stops. */}
-      <MapSearch
-        key={stopsVersion}
-        open={searchOpen}
-        dark={palette.uiTone === 'dark'}
-        onClose={() => setSearchOpen(false)}
-        routes={routeList}
-        perRoute={perRoute}
-        stops={stopsRef.current}
-        stopsLoading={stopsLoading}
-        onSelectRoute={handleSelectSearchRoute}
-        onSelectStop={handleSelectSearchStop}
       />
 
       {/* Snackbar: centred above the locate button or compact bus bar on

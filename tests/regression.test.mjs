@@ -607,3 +607,48 @@ test('map attribution sits outside sidebar scroll on desktop and adapts cleanly'
     )
   }
 })
+
+test('TransJakarta search sits top-left inline on desktop without colliding with BusInfo', () => {
+  const searchSrc = readSource('src/components/MapSearch.tsx')
+  for (const token of [
+    'role="combobox"',
+    'role="listbox"',
+    '@container',
+    'data-keep-bus-info=""',
+    'wide: boolean',
+    'onOpen: () => void',
+    'pickedRoutes?: Array<SearchRouteItem>',
+    'onClearRoutes?: () => void',
+    'Tampilkan semua',
+    'Hapus filter rute',
+    "window.addEventListener('keydown'",
+    'e.stopImmediatePropagation()',
+    'pt-[5.25rem] @min-[580px]:pt-6',
+  ]) {
+    assert.ok(
+      searchSrc.includes(token),
+      `MapSearch.tsx missing expected token: ${token}`,
+    )
+  }
+  assert.doesNotMatch(searchSrc, /transition-\[border-radius/)
+
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  assert.match(routeMapSrc, /<MapSearch\b[\s\S]*?wide=\{wide\}/)
+  assert.match(routeMapSrc, /<MapSearch\b[\s\S]*?onOpen=\{/)
+  assert.match(
+    routeMapSrc,
+    /<MapSearch\b[\s\S]*?pickedRoutes=\{pickedRouteItems\}/,
+  )
+  assert.match(
+    routeMapSrc,
+    /<MapSearch\b[\s\S]*?onClearRoutes=\{handleClearSearchRoutes\}/,
+  )
+  assert.doesNotMatch(routeMapSrc, /<MapSearch\b[^>]*key=\{stopsVersion\}/)
+  assert.match(
+    routeMapSrc,
+    /aria-label="Cari halte atau rute"[\s\S]*?className=\{`[^`]*md:hidden[^`]*`\}/,
+  )
+
+  const busInfoSrc = readSource('src/components/BusInfo.tsx')
+  assert.match(busInfoSrc, /md:top-\[5\.25rem\]/)
+})

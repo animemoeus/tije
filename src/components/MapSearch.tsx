@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { resolveRouteBadgeColors } from '#/mapTime'
 
@@ -103,25 +103,33 @@ function filterStops(
 }
 
 /**
- * Quick search modal for jumping to a stop or filtering a route from in-memory data.
- * Supports ArrowUp, ArrowDown, Enter, and Escape navigation.
+ * Google Maps-style inline search box anchored top-left on desktop maps and
+ * top modal overlay on mobile. Supports ArrowUp, ArrowDown, Enter, and Escape.
  */
 export function MapSearch({
   open,
+  wide,
   dark = false,
+  onOpen,
   onClose,
   routes,
   perRoute,
+  pickedRoutes = [],
+  onClearRoutes,
   stops,
   stopsLoading,
   onSelectRoute,
   onSelectStop,
 }: {
   open: boolean
+  wide: boolean
   dark?: boolean
+  onOpen: () => void
   onClose: () => void
   routes: Array<SearchRouteItem>
   perRoute: Map<string, number>
+  pickedRoutes?: Array<SearchRouteItem>
+  onClearRoutes?: () => void
   stops: Array<SearchStopItem>
   stopsLoading: boolean
   onSelectRoute: (routeCode: string) => void
@@ -129,8 +137,10 @@ export function MapSearch({
 }) {
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
+  const rootRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
+  const listId = useId()
 
   const trimmed = query.trim().toLowerCase()
   const matchedRoutes = useMemo(
@@ -160,11 +170,40 @@ export function MapSearch({
 
   useEffect(() => {
     if (!open) return
-    setQuery('')
     setActiveIndex(0)
     const id = requestAnimationFrame(() => inputRef.current?.focus())
     return () => cancelAnimationFrame(id)
   }, [open])
+
+  useEffect(() => {
+    if (!open || !wide) return
+    /** Closes the desktop dropdown when clicking outside the search box. */
+    const onPointerDown = (e: PointerEvent) => {
+      if (!rootRef.current?.contains(e.target as Node)) {
+        onClose()
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    return () => document.removeEventListener('pointerdown', onPointerDown)
+  }, [open, wide, onClose])
+
+  useEffect(() => {
+    if (!open) return
+    /** Dismisses search on Escape in the capture phase before dialogs underneath handle it. */
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      inputRef.current?.blur()
+      if (!wide) {
+        setQuery('')
+        setActiveIndex(0)
+      }
+      onClose()
+    }
+    window.addEventListener('keydown', onWindowKeyDown, true)
+    return () => window.removeEventListener('keydown', onWindowKeyDown, true)
+  }, [open, wide, onClose])
 
   useEffect(() => {
     setActiveIndex(0)
@@ -178,212 +217,440 @@ export function MapSearch({
     activeEl?.scrollIntoView({ block: 'nearest' })
   }, [activeIndex, open])
 
-  if (!open) return null
-
-  /** Dispatches selection for one search entry and closes the dialog. */
+  /** Dispatches selection for one search entry, resets the query, and closes search. */
   const choose = (entry: SearchEntry) => {
     if (entry.kind === 'route') onSelectRoute(entry.route.route_code)
     else onSelectStop(entry.stop)
+    setQuery('')
+    setActiveIndex(0)
+    onClose()
+    inputRef.current?.blur()
+  }
+
+  /** Closes the mobile search modal and clears the query. */
+  const closeMobile = () => {
+    setQuery('')
+    setActiveIndex(0)
     onClose()
   }
 
-  /** Handles arrow-key highlight movement, Enter selection, and Escape dismissal. */
+  /** Handles arrow-key highlight movement and Enter selection. */
   const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (e.key === 'Escape') {
-      e.preventDefault()
-      onClose()
-      return
-    }
     if (e.key === 'ArrowDown') {
       e.preventDefault()
+      if (!open) onOpen()
       if (entries.length) setActiveIndex((i) => (i + 1) % entries.length)
       return
     }
     if (e.key === 'ArrowUp') {
       e.preventDefault()
+      if (!open) onOpen()
       if (entries.length) {
         setActiveIndex((i) => (i - 1 + entries.length) % entries.length)
       }
       return
     }
-    if (e.key === 'Enter' && entries[activeIndex]) {
+    if (e.key === 'Enter' && open && entries[activeIndex]) {
       e.preventDefault()
       choose(entries[activeIndex])
     }
   }
 
-  return (
-    <div
-      className="fade-in fixed inset-0 z-50 flex items-start justify-center bg-black/40 p-3 pt-[calc(env(safe-area-inset-top)+0.75rem)] md:pt-16"
-      data-keep-bus-info=""
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose()
-      }}
-      onKeyDown={onKeyDown}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Cari halte atau rute"
-        className="flex max-h-[min(78dvh,34rem)] w-full max-w-lg flex-col overflow-hidden rounded-3xl border border-[var(--line)] bg-[var(--surface)] text-[var(--ink)] shadow-[var(--shadow)]"
+  /** Renders a compact chip to clear active route filters in one click. */
+  const renderClearChip = (sizeClass: string) => {
+    if (!pickedRoutes.length || !onClearRoutes) return null
+    const single = pickedRoutes.length === 1 ? pickedRoutes[0] : null
+    const label = single
+      ? `Hapus filter rute ${single.route_code}`
+      : 'Hapus semua filter rute'
+    return (
+      <button
+        type="button"
+        aria-label={label}
+        title="Tampilkan semua rute"
+        onClick={(e) => {
+          e.stopPropagation()
+          onClearRoutes()
+        }}
+        className={`pointer-events-auto inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--accent-soft)] text-xs font-bold text-[var(--accent-on-soft)] transition-[filter,colors] duration-150 hover:brightness-95 ${sizeClass} ${FOCUS_RING}`}
       >
-        <div className="flex items-center gap-2 border-b border-[var(--line)] px-4 py-2.5">
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 24 24"
-            className="h-5 w-5 shrink-0 text-[var(--ink-soft)]"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={2}
-            strokeLinecap="round"
-            strokeLinejoin="round"
+        {single ? (
+          <span
+            className="min-w-5 rounded-full px-1.5 text-center text-[11px] font-bold leading-5 tabular-nums"
+            style={resolveRouteBadgeColors(
+              single.route_color,
+              single.route_text_color,
+              dark,
+              '5f6368',
+            )}
           >
-            <circle cx="11" cy="11" r="7" />
-            <path d="m20 20-3.5-3.5" />
-          </svg>
-          <input
-            ref={inputRef}
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Cari halte atau kode rute…"
-            aria-label="Kata kunci halte atau rute"
-            className="h-11 min-w-0 flex-1 bg-transparent text-base text-[var(--ink)] placeholder:text-[var(--ink-soft)] focus:outline-none [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden"
-          />
+            {single.route_code}
+          </span>
+        ) : (
+          <span className="whitespace-nowrap pl-1 tabular-nums">
+            {pickedRoutes.length} rute
+          </span>
+        )}
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 24 24"
+          className="h-3.5 w-3.5 shrink-0"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={2.5}
+          strokeLinecap="round"
+        >
+          <path d="M6 6l12 12M18 6 6 18" />
+        </svg>
+      </button>
+    )
+  }
+
+  /** Renders route and stop search suggestions for both desktop and mobile views. */
+  const renderResults = (maxHeightClass: string) => (
+    <div
+      ref={listRef}
+      id={listId}
+      role="listbox"
+      aria-label="Hasil pencarian halte dan rute"
+      className={`min-h-0 flex-1 overflow-y-auto overscroll-contain p-2 ${maxHeightClass}`}
+    >
+      {!trimmed && pickedRoutes.length > 0 && onClearRoutes && (
+        <div className="mb-1 flex items-center justify-between gap-2 border-b border-[var(--line)] px-3 pb-2.5 pt-1.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="text-xs font-semibold text-[var(--ink-soft)]">
+              Filter aktif
+            </span>
+            {pickedRoutes.slice(0, 3).map((route) => (
+              <span
+                key={route.route_code}
+                className="min-w-5 rounded-md px-1.5 text-center text-[11px] font-bold leading-5 tabular-nums"
+                style={resolveRouteBadgeColors(
+                  route.route_color,
+                  route.route_text_color,
+                  dark,
+                  '5f6368',
+                )}
+              >
+                {route.route_code}
+              </span>
+            ))}
+            {pickedRoutes.length > 3 && (
+              <span className="text-xs font-semibold text-[var(--ink-soft)] tabular-nums">
+                +{pickedRoutes.length - 3}
+              </span>
+            )}
+          </div>
           <button
             type="button"
-            onClick={onClose}
-            aria-label="Tutup pencarian"
-            className={`flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--ink-soft)] transition-colors hover:bg-[var(--field)] hover:text-[var(--ink)] ${FOCUS_RING}`}
+            onClick={() => {
+              onClearRoutes()
+              setQuery('')
+              setActiveIndex(0)
+              onClose()
+              inputRef.current?.blur()
+            }}
+            className={`min-h-9 shrink-0 cursor-pointer rounded-full bg-[var(--accent-soft)] px-3 text-xs font-semibold text-[var(--accent-on-soft)] transition-[filter] duration-150 hover:brightness-95 ${FOCUS_RING}`}
           >
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 24 24"
-              className="h-5 w-5"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={2}
-              strokeLinecap="round"
-            >
-              <path d="M6 6l12 12M18 6 6 18" />
-            </svg>
+            Tampilkan semua
           </button>
         </div>
+      )}
 
-        <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto p-2">
-          {!trimmed && (
+      {!trimmed && (
+        <p className="m-0 px-3 pb-1 pt-2 text-xs font-semibold text-[var(--ink-soft)]">
+          Rute aktif terbanyak
+        </p>
+      )}
+
+      {matchedRoutes.length > 0 && (
+        <div className="mb-1">
+          {trimmed && (
             <p className="m-0 px-3 pb-1 pt-2 text-xs font-semibold text-[var(--ink-soft)]">
-              Rute aktif terbanyak
+              Rute
             </p>
           )}
+          {matchedRoutes.map((route, i) => {
+            const idx = i
+            const active = idx === activeIndex
+            const buses = perRoute.get(route.route_code) ?? 0
+            return (
+              <button
+                key={entries[idx].key}
+                id={`${listId}-opt-${idx}`}
+                type="button"
+                role="option"
+                aria-selected={active}
+                data-search-index={idx}
+                onMouseEnter={() => setActiveIndex(idx)}
+                onClick={() => choose(entries[idx])}
+                className={`flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors ${
+                  active ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--field)]'
+                } ${FOCUS_RING}`}
+              >
+                <span
+                  className="min-w-10 shrink-0 rounded-md px-2 py-0.5 text-center text-xs font-bold leading-5 tabular-nums"
+                  style={resolveRouteBadgeColors(
+                    route.route_color,
+                    route.route_text_color,
+                    dark,
+                    '5f6368',
+                  )}
+                >
+                  {route.route_code}
+                </span>
+                <span className="min-w-0 flex-1 truncate text-sm font-semibold">
+                  {route.route_name}
+                </span>
+                <span className="shrink-0 text-xs font-medium tabular-nums text-[var(--ink-soft)]">
+                  {buses} bus
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      )}
 
-          {matchedRoutes.length > 0 && (
-            <div className="mb-1">
-              {trimmed && (
-                <p className="m-0 px-3 pb-1 pt-2 text-xs font-semibold text-[var(--ink-soft)]">
-                  Rute
-                </p>
-              )}
-              {matchedRoutes.map((route, i) => {
-                const idx = i
-                const active = idx === activeIndex
-                const buses = perRoute.get(route.route_code) ?? 0
-                return (
-                  <button
-                    key={entries[idx].key}
-                    type="button"
-                    data-search-index={idx}
-                    onMouseEnter={() => setActiveIndex(idx)}
-                    onClick={() => choose(entries[idx])}
-                    className={`flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors ${
-                      active
-                        ? 'bg-[var(--accent-soft)]'
-                        : 'hover:bg-[var(--field)]'
-                    } ${FOCUS_RING}`}
-                  >
-                    <span
-                      className="min-w-10 shrink-0 rounded-md px-2 py-0.5 text-center text-xs font-bold leading-5 tabular-nums"
-                      style={resolveRouteBadgeColors(
-                        route.route_color,
-                        route.route_text_color,
-                        dark,
-                        '5f6368',
-                      )}
-                    >
-                      {route.route_code}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-sm font-semibold">
-                      {route.route_name}
-                    </span>
-                    <span className="shrink-0 text-xs font-medium tabular-nums text-[var(--ink-soft)]">
-                      {buses} bus
-                    </span>
-                  </button>
-                )
-              })}
+      {trimmed && matchedStops.length > 0 && (
+        <div>
+          <p className="m-0 px-3 pb-1 pt-2 text-xs font-semibold text-[var(--ink-soft)]">
+            Halte
+          </p>
+          {matchedStops.map((stop, i) => {
+            const idx = matchedRoutes.length + i
+            const active = idx === activeIndex
+            const isHalte = stop.type === 'halte'
+            return (
+              <button
+                key={entries[idx].key}
+                id={`${listId}-opt-${idx}`}
+                type="button"
+                role="option"
+                aria-selected={active}
+                data-search-index={idx}
+                onMouseEnter={() => setActiveIndex(idx)}
+                onClick={() => choose(entries[idx])}
+                className={`flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors ${
+                  active ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--field)]'
+                } ${FOCUS_RING}`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
+                    isHalte
+                      ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                      : 'border border-[var(--line)] bg-[var(--field)] text-[var(--ink-soft)]'
+                  }`}
+                >
+                  {isHalte ? 'H' : 'B'}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-semibold">
+                    {stop.name}
+                  </span>
+                  <span className="block text-xs text-[var(--ink-soft)]">
+                    {isHalte ? 'Halte BRT' : 'Halte bus'} · {stop.routes.length}{' '}
+                    rute
+                  </span>
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      {trimmed && entries.length === 0 && (
+        <p className="m-0 px-3 py-6 text-center text-sm text-[var(--ink-soft)]">
+          {stopsLoading
+            ? 'Memuat daftar halte…'
+            : 'Tidak ada halte atau rute yang cocok.'}
+        </p>
+      )}
+
+      {!trimmed && (
+        <p className="m-0 border-t border-[var(--line)] px-3 pb-2 pt-3 text-xs text-[var(--ink-soft)]">
+          Ketik nama halte (misalnya Tosari) atau kode rute (misalnya 1, 9,
+          JAK.43B).
+        </p>
+      )}
+    </div>
+  )
+
+  const searchIcon = (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      className="h-5 w-5 shrink-0 text-[var(--ink-soft)]"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <circle cx="11" cy="11" r="7" />
+      <path d="m20 20-3.5-3.5" />
+    </svg>
+  )
+
+  const closeIcon = (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      className="h-5 w-5"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+    >
+      <path d="M6 6l12 12M18 6 6 18" />
+    </svg>
+  )
+
+  const activeOptionId =
+    open && entries[activeIndex] ? `${listId}-opt-${activeIndex}` : undefined
+
+  if (!wide) {
+    if (!open) return null
+    return (
+      <div
+        className="fade-in fixed inset-0 z-50 flex items-start justify-center bg-black/40 p-3 pt-[calc(env(safe-area-inset-top)+0.75rem)] md:hidden"
+        data-keep-bus-info=""
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) closeMobile()
+        }}
+        onKeyDown={onKeyDown}
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Cari halte atau rute"
+          className="flex max-h-[min(78dvh,34rem)] w-full max-w-lg flex-col overflow-hidden rounded-3xl border border-[var(--line)] bg-[var(--surface)] text-[var(--ink)] shadow-[var(--shadow)]"
+        >
+          <div className="flex items-center gap-2 border-b border-[var(--line)] px-4 py-2.5">
+            {searchIcon}
+            <input
+              ref={inputRef}
+              type="text"
+              inputMode="search"
+              role="combobox"
+              aria-expanded={open}
+              aria-controls={listId}
+              aria-autocomplete="list"
+              aria-activedescendant={activeOptionId}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Cari halte atau kode rute…"
+              aria-label="Kata kunci halte atau rute"
+              className="h-11 min-w-0 flex-1 bg-transparent text-base text-[var(--ink)] placeholder:text-[var(--ink-soft)] focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={closeMobile}
+              aria-label="Tutup pencarian"
+              className={`flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--ink-soft)] transition-colors hover:bg-[var(--field)] hover:text-[var(--ink)] ${FOCUS_RING}`}
+            >
+              {closeIcon}
+            </button>
+          </div>
+
+          {renderResults('')}
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div
+      ref={rootRef}
+      data-keep-bus-info=""
+      onKeyDown={onKeyDown}
+      className={`@container pointer-events-none absolute inset-x-0 top-0 hidden md:block ${open ? 'z-30' : 'z-10'}`}
+    >
+      <div
+        className={`pl-6 ${open ? 'pt-6' : 'pt-[5.25rem] @min-[580px]:pt-6'}`}
+      >
+        {!open && (
+          <div className="inline-flex items-center gap-2 @min-[580px]:hidden">
+            <button
+              type="button"
+              onClick={onOpen}
+              aria-label="Cari halte atau rute"
+              className={`pointer-events-auto inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--surface)] px-4 text-sm font-semibold text-[var(--ink)] shadow-[var(--shadow)] transition-colors duration-150 hover:bg-[var(--field)] ${FOCUS_RING}`}
+            >
+              {searchIcon}
+              Cari
+            </button>
+            {renderClearChip('h-10 pl-2 pr-3 shadow-[var(--shadow)]')}
+          </div>
+        )}
+
+        <div
+          className={`pointer-events-auto overflow-hidden rounded-[24px] border bg-[var(--surface)] text-[var(--ink)] shadow-[var(--shadow)] transition-colors duration-150 ${
+            open
+              ? 'w-[min(22rem,calc(100cqi-3rem))] border-[var(--line)] @min-[580px]:w-[clamp(14rem,calc(100cqi-20.5rem),22rem)]'
+              : 'hidden w-[clamp(14rem,calc(100cqi-20.5rem),22rem)] border-[var(--line)]/60 @min-[580px]:block'
+          }`}
+        >
+          <div className="flex h-12 items-center gap-2 pl-4 pr-2">
+            {searchIcon}
+            {!query && renderClearChip('h-7 pl-1 pr-2')}
+            <input
+              ref={inputRef}
+              type="text"
+              inputMode="search"
+              role="combobox"
+              aria-expanded={open}
+              aria-controls={open ? listId : undefined}
+              aria-autocomplete="list"
+              aria-activedescendant={activeOptionId}
+              value={query}
+              onFocus={() => {
+                if (!open) onOpen()
+              }}
+              onChange={(e) => {
+                setQuery(e.target.value)
+                if (!open) onOpen()
+              }}
+              placeholder="Cari halte atau rute…"
+              aria-label="Cari halte atau rute"
+              className="h-full min-w-0 flex-1 bg-transparent text-[15px] text-[var(--ink)] placeholder:text-[var(--ink-soft)] focus:outline-none"
+            />
+            {query ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuery('')
+                  setActiveIndex(0)
+                  inputRef.current?.focus()
+                }}
+                aria-label="Hapus pencarian"
+                className={`flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--ink-soft)] transition-colors hover:bg-[var(--field)] hover:text-[var(--ink)] ${FOCUS_RING}`}
+              >
+                {closeIcon}
+              </button>
+            ) : open ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose()
+                  inputRef.current?.blur()
+                }}
+                aria-label="Tutup pencarian"
+                className={`flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--ink-soft)] transition-colors hover:bg-[var(--field)] hover:text-[var(--ink)] ${FOCUS_RING}`}
+              >
+                {closeIcon}
+              </button>
+            ) : (
+              <kbd className="mr-2 hidden h-6 min-w-6 shrink-0 items-center justify-center rounded-md border border-[var(--line)] bg-[var(--field)] px-1.5 font-sans text-xs font-semibold text-[var(--ink-soft)] lg:inline-flex">
+                /
+              </kbd>
+            )}
+          </div>
+
+          {open && (
+            <div className="fade-in flex flex-col border-t border-[var(--line)]">
+              {renderResults('max-h-[min(65dvh,28rem)]')}
             </div>
-          )}
-
-          {trimmed && matchedStops.length > 0 && (
-            <div>
-              <p className="m-0 px-3 pb-1 pt-2 text-xs font-semibold text-[var(--ink-soft)]">
-                Halte
-              </p>
-              {matchedStops.map((stop, i) => {
-                const idx = matchedRoutes.length + i
-                const active = idx === activeIndex
-                const isHalte = stop.type === 'halte'
-                return (
-                  <button
-                    key={entries[idx].key}
-                    type="button"
-                    data-search-index={idx}
-                    onMouseEnter={() => setActiveIndex(idx)}
-                    onClick={() => choose(entries[idx])}
-                    className={`flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors ${
-                      active
-                        ? 'bg-[var(--accent-soft)]'
-                        : 'hover:bg-[var(--field)]'
-                    } ${FOCUS_RING}`}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
-                        isHalte
-                          ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                          : 'border border-[var(--line)] bg-[var(--field)] text-[var(--ink-soft)]'
-                      }`}
-                    >
-                      {isHalte ? 'H' : 'B'}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm font-semibold">
-                        {stop.name}
-                      </span>
-                      <span className="block text-xs text-[var(--ink-soft)]">
-                        {isHalte ? 'Halte BRT' : 'Halte bus'} ·{' '}
-                        {stop.routes.length} rute
-                      </span>
-                    </span>
-                  </button>
-                )
-              })}
-            </div>
-          )}
-
-          {trimmed && entries.length === 0 && (
-            <p className="m-0 px-3 py-6 text-center text-sm text-[var(--ink-soft)]">
-              {stopsLoading
-                ? 'Memuat daftar halte…'
-                : 'Tidak ada halte atau rute yang cocok.'}
-            </p>
-          )}
-
-          {!trimmed && (
-            <p className="m-0 border-t border-[var(--line)] px-3 pb-2 pt-3 text-xs text-[var(--ink-soft)]">
-              Ketik nama halte (misalnya Tosari) atau kode rute (misalnya 1, 9,
-              JAK.43B).
-            </p>
           )}
         </div>
       </div>
