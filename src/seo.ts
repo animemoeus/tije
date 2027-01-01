@@ -4,20 +4,19 @@ export const OG_IMAGE_URL = `${SITE_URL}/og-image.png`
 export const OG_IMAGE_WIDTH = '1200'
 export const OG_IMAGE_HEIGHT = '630'
 export const OG_IMAGE_ALT =
-  'Peta live Tije menampilkan rute bus Transjakarta serta koridor LRT Jakarta dan Jabodebek lengkap dengan posisi kendaraan dan detail perjalanan'
+  'Peta live Tije menampilkan rute bus Transjakarta serta koridor MRT Jakarta dan LRT Jakarta/Jabodebek lengkap dengan posisi kendaraan dan detail perjalanan'
 
 export const DEFAULT_TITLE =
-  'Transjakarta & LRT Live – Lacak Bus dan Kereta Real-Time | Tije'
+  'Transjakarta, MRT & LRT Live – Lacak Bus dan Kereta Real-Time | Tije'
 export const DEFAULT_OG_TITLE =
-  'Transjakarta & LRT Live – Lacak Bus dan Kereta Real-Time'
+  'Transjakarta, MRT & LRT Live – Lacak Bus dan Kereta Real-Time'
 export const DEFAULT_DESCRIPTION =
-  'Lacak posisi bus Transjakarta (BRT, Integrasi, Mikrotrans) serta estimasi posisi LRT Jakarta dan LRT Jabodebek dalam satu peta Jakarta, lengkap dengan jalur, halte, stasiun, dan ETA.'
+  'Lacak posisi bus Transjakarta (BRT, Integrasi, Mikrotrans) serta estimasi posisi MRT Jakarta (M1), LRT Jakarta, dan LRT Jabodebek dalam satu peta Jakarta, lengkap dengan jalur, halte, stasiun, dan ETA.'
 export const DEFAULT_OG_DESCRIPTION =
-  'Pantau bus Transjakarta serta LRT Jakarta dan LRT Jabodebek dalam satu peta Jakarta, lengkap dengan jalur, halte, stasiun, dan estimasi kedatangan.'
+  'Pantau bus Transjakarta serta MRT Jakarta (M1), LRT Jakarta, dan LRT Jabodebek dalam satu peta Jakarta, lengkap dengan jalur, halte, stasiun, dan estimasi kedatangan.'
 
 // Keep in sync with DEFAULT_TYPES in src/api.ts.
-const DEFAULT_TYPE_PARAM =
-  'BRT,Angkutan Umum Integrasi,LRT Jakarta,LRT Jabodebek'
+const DEFAULT_TYPE_PARAM = 'BRT,Angkutan Umum Integrasi'
 
 type MapSeoInput = {
   type?: string
@@ -55,8 +54,8 @@ export function buildMapSeo(search?: MapSeoInput): MapSeo {
   const routes = splitParam(search?.rute)
   if (routes.length > 0) {
     const label = formatLabelList(routes)
-    const ogTitle = `Rute ${label} – Transjakarta & LRT Live`
-    const description = `Pantau posisi bus Transjakarta dan kereta LRT rute ${label} secara langsung di peta Jakarta, lengkap dengan jalur, halte, dan stasiun.`
+    const ogTitle = `Rute ${label} – Transjakarta, MRT & LRT Live`
+    const description = `Pantau posisi bus Transjakarta dan kereta MRT atau LRT rute ${label} secara langsung di peta Jakarta, lengkap dengan jalur, halte, dan stasiun.`
     return {
       title: `${ogTitle} | ${SITE_NAME}`,
       description,
@@ -70,7 +69,7 @@ export function buildMapSeo(search?: MapSeoInput): MapSeo {
     const types = splitParam(rawType)
     if (types.length > 0) {
       const label = formatLabelList(types)
-      const ogTitle = `${label} Live – Peta Transjakarta & LRT`
+      const ogTitle = `${label} Live – Peta Transjakarta, MRT & LRT`
       const description = `Pantau posisi layanan ${label} di peta Jakarta, lengkap dengan jalur rute, halte, dan stasiun.`
       return {
         title: `${ogTitle} | ${SITE_NAME}`,
@@ -97,7 +96,7 @@ export function buildStructuredData(): string {
       {
         '@type': 'WebSite',
         '@id': `${SITE_URL}/#website`,
-        name: 'Tije – Transjakarta & LRT Live',
+        name: 'Tije – Transjakarta, MRT & LRT Live',
         alternateName: 'Info Tije',
         url: `${SITE_URL}/`,
         inLanguage: 'id-ID',
@@ -107,7 +106,7 @@ export function buildStructuredData(): string {
         '@type': 'WebApplication',
         '@id': `${SITE_URL}/#app`,
         name: SITE_NAME,
-        alternateName: 'Transjakarta & LRT Live',
+        alternateName: 'Transjakarta, MRT & LRT Live',
         url: `${SITE_URL}/`,
         applicationCategory: 'TravelApplication',
         operatingSystem: 'All',
@@ -137,9 +136,9 @@ export function buildStructuredData(): string {
         ],
         featureList: [
           'Pelacakan posisi bus Transjakarta real-time di peta Jakarta',
-          'Estimasi posisi LRT Jakarta (LRTJ) dan LRT Jabodebek (BK, CB) berbasis jadwal GTFS dan kalibrasi PID Kemenhub',
-          'Filter layanan BRT, Angkutan Umum Integrasi, Mikrotrans, Transjabodetabek, Royaltrans, Rusun, Bus Wisata, LRT Jakarta, dan LRT Jabodebek',
-          'Pencarian halte, stasiun LRT, kode rute, serta estimasi kedatangan stasiun',
+          'Estimasi posisi MRT Jakarta (M1), LRT Jakarta (LRTJ), dan LRT Jabodebek (BK, CB) berbasis jadwal GTFS dan kalibrasi PID Kemenhub',
+          'Filter layanan BRT, Angkutan Umum Integrasi, Mikrotrans, Transjabodetabek, Royaltrans, Rusun, Bus Wisata, MRT Jakarta, LRT Jakarta, dan LRT Jabodebek',
+          'Pencarian halte, stasiun MRT/LRT, kode rute, serta estimasi kedatangan stasiun',
         ],
       },
     ],

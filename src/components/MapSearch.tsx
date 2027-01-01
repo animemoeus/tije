@@ -7,7 +7,7 @@ export type SearchRouteItem = {
   route_name: string
   route_color: string
   route_text_color: string
-  mode?: 'tj' | 'lrt'
+  mode?: 'tj' | 'lrt' | 'mrt'
 }
 
 export type SearchStopItem = {
@@ -19,6 +19,7 @@ export type SearchStopItem = {
   routes: Array<string>
   operator?: string
   has_pid?: boolean
+  elevation?: 'elevated' | 'underground'
 }
 
 type SearchEntry =
@@ -95,7 +96,10 @@ function filterStops(
     if (rank >= 0) {
       scored.push({
         rank,
-        halte: s.type === 'halte' || s.type === 'lrt_station',
+        halte:
+          s.type === 'halte' ||
+          s.type === 'lrt_station' ||
+          s.type === 'mrt_station',
         stop: s,
       })
     }
@@ -410,7 +414,10 @@ export function MapSearch({
                   {route.route_name}
                 </span>
                 <span className="shrink-0 text-xs font-medium tabular-nums text-[var(--ink-soft)]">
-                  {buses} {route.mode === 'lrt' ? 'kereta' : 'bus'}
+                  {buses}{' '}
+                  {route.mode === 'lrt' || route.mode === 'mrt'
+                    ? 'kereta'
+                    : 'bus'}
                 </span>
               </button>
             )
@@ -428,6 +435,16 @@ export function MapSearch({
             const active = idx === activeIndex
             const isHalte = stop.type === 'halte'
             const isLrt = stop.type === 'lrt_station'
+            const isMrt = stop.type === 'mrt_station'
+            const mrtBadge = isMrt
+              ? resolveRouteBadgeColors('CA2047', 'FFFFFF', dark)
+              : undefined
+            const mrtElevation =
+              stop.elevation === 'elevated'
+                ? ' · Layang'
+                : stop.elevation === 'underground'
+                  ? ' · Bawah Tanah'
+                  : ''
             return (
               <button
                 key={entries[idx].key}
@@ -444,26 +461,31 @@ export function MapSearch({
               >
                 <span
                   aria-hidden="true"
+                  style={mrtBadge}
                   className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
-                    isLrt
-                      ? dark
-                        ? 'bg-[#e2e8f0] text-[#0f172a]'
-                        : 'bg-[#1f2937] text-white'
-                      : isHalte
-                        ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                        : 'border border-[var(--line)] bg-[var(--field)] text-[var(--ink-soft)]'
+                    isMrt
+                      ? ''
+                      : isLrt
+                        ? dark
+                          ? 'bg-[#e2e8f0] text-[#0f172a]'
+                          : 'bg-[#1f2937] text-white'
+                        : isHalte
+                          ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                          : 'border border-[var(--line)] bg-[var(--field)] text-[var(--ink-soft)]'
                   }`}
                 >
-                  {isLrt ? 'L' : isHalte ? 'H' : 'B'}
+                  {isMrt ? 'M' : isLrt ? 'L' : isHalte ? 'H' : 'B'}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-sm font-semibold">
                     {stop.name}
                   </span>
                   <span className="block text-xs text-[var(--ink-soft)]">
-                    {isLrt
-                      ? `Stasiun LRT · ${stop.operator || `${stop.routes.length} koridor`}`
-                      : `${isHalte ? 'Halte BRT' : 'Halte bus'} · ${stop.routes.length} rute`}
+                    {isMrt
+                      ? `Stasiun MRT · ${stop.operator || 'MRT Jakarta'}${mrtElevation}`
+                      : isLrt
+                        ? `Stasiun LRT · ${stop.operator || `${stop.routes.length} koridor`}`
+                        : `${isHalte ? 'Halte BRT' : 'Halte bus'} · ${stop.routes.length} rute`}
                   </span>
                 </span>
               </button>
@@ -482,8 +504,8 @@ export function MapSearch({
 
       {!trimmed && (
         <p className="m-0 border-t border-[var(--line)] px-3 pb-2 pt-3 text-xs text-[var(--ink-soft)]">
-          Ketik nama halte/stasiun (misalnya Tosari, Velodrome) atau kode rute
-          (misalnya 1, BK, JAK.43B).
+          Ketik nama halte/stasiun (misalnya Tosari, Velodrome, Bundaran HI)
+          atau kode rute (misalnya 1, BK, M1, JAK.43B).
         </p>
       )}
     </div>

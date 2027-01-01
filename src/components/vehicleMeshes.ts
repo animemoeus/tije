@@ -1,5 +1,6 @@
 /** Archetype keys for procedural 3D transit vehicle meshes. */
-export type VehicleKind = 'brt' | 'bus' | 'mikrotrans' | 'lrt' | 'lrt_jabodebek'
+export type VehicleKind =
+  'brt' | 'bus' | 'mikrotrans' | 'lrt' | 'lrt_jabodebek' | 'mrt'
 
 /** Archetype keys for individual articulated LRT car meshes. */
 export type LrtCarKind = 'lrt_car_front' | 'lrt_car_mid' | 'lrt_car_rear'
@@ -1847,10 +1848,18 @@ function buildLrtJabodebekMesh(): VehicleMeshData {
   return buildLrtConsistMesh(6, 9.2, 2.65, 3.45)
 }
 
+/** Builds a 60.4m six-car Ratangga MRT Jakarta articulated train consist. */
+function buildMrtMesh(): VehicleMeshData {
+  return buildLrtConsistMesh(6, 9.6, 2.9, 3.65)
+}
+
 /** Maps an API bus type and route code to its 3D vehicle archetype. */
 export function classifyVehicle(type: string, routeCode: string): VehicleKind {
   const kind = type.trim().toUpperCase()
   const code = routeCode.trim().toUpperCase()
+  if (kind === 'MRT' || code === 'M1') {
+    return 'mrt'
+  }
   if (code === 'BK' || code === 'CB') {
     return 'lrt_jabodebek'
   }
@@ -1875,6 +1884,7 @@ export function getVehicleMeshes(): Record<VehicleKind, VehicleMeshData> {
       mikrotrans: buildMikrotransMesh(),
       lrt: buildLrtMesh(),
       lrt_jabodebek: buildLrtJabodebekMesh(),
+      mrt: buildMrtMesh(),
     }
   }
   return cachedMeshes

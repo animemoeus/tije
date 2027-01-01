@@ -67,12 +67,13 @@ function formatSource(source: LrtTrainDetail['position_source']) {
 }
 
 /**
- * Dialog card showing live details for one LRT train, updated over SSE while
- * open. On mobile it can minimize to a compact follow bar without unmounting
- * the stream.
+ * Dialog card showing live details for one LRT or MRT train, updated over SSE
+ * while open. On mobile it can minimize to a compact follow bar without
+ * unmounting the stream.
  */
 export function LrtTrainInfo({
   trainId,
+  apiPrefix = '/lrt',
   dark = false,
   onClose,
   following = false,
@@ -85,6 +86,7 @@ export function LrtTrainInfo({
   onExpand,
 }: {
   trainId: string
+  apiPrefix?: '/lrt' | '/mrt'
   dark?: boolean
   onClose: () => void
   following?: boolean
@@ -111,7 +113,7 @@ export function LrtTrainInfo({
     setStatus('loading')
     setExpanded(false)
     const es = new EventSource(
-      `${API}/lrt/trains/${encodeURIComponent(trainId)}`,
+      `${API}${apiPrefix}/trains/${encodeURIComponent(trainId)}`,
     )
     es.addEventListener('train', (e) => {
       try {
@@ -131,7 +133,7 @@ export function LrtTrainInfo({
       if (es.readyState === EventSource.CLOSED) setStatus('error')
     }
     return () => es.close()
-  }, [trainId, attempt])
+  }, [trainId, apiPrefix, attempt])
 
   useEffect(() => {
     if (status !== 'done') return

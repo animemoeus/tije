@@ -21,7 +21,7 @@ import {
 } from './vehicleMeshes'
 import type { VehicleKind } from './vehicleMeshes'
 
-/** Normalized LRT corridor returned by GET /lrt/routes. */
+/** Normalized LRT or MRT corridor returned by GET /lrt/routes or /mrt/routes. */
 export type LrtRoute = {
   route_code: string
   route_name: string
@@ -39,17 +39,18 @@ export type LrtRoute = {
       lat: number
       lon: number
       type: string
+      elevation?: 'elevated' | 'underground'
     }>
   }>
 }
 
-/** Operator summary returned by GET /lrt/operators. */
+/** Operator summary returned by GET /lrt/operators or /mrt/operators. */
 export type LrtOperator = {
   operator: string
   routes: number
 }
 
-/** Station record returned by GET /lrt/stops. */
+/** Station record returned by GET /lrt/stops or /mrt/stops. */
 export type LrtStop = {
   stop_id: string
   name: string
@@ -59,6 +60,8 @@ export type LrtStop = {
   operator: string
   routes: Array<string>
   has_pid: boolean
+  elevation?: 'elevated' | 'underground'
+  mode?: 'lrt' | 'mrt'
 }
 
 /** Single upcoming arrival row inside a station ETA response. */
@@ -88,7 +91,7 @@ export type StopEtaResponse = {
   directions: Array<StopEtaDirection>
 }
 
-/** Live train record streamed on GET /lrt/trains. */
+/** Live train record streamed on GET /lrt/trains or /mrt/trains. */
 export type LrtTrain = {
   train_id: string
   operator: string
@@ -104,18 +107,28 @@ export type LrtTrain = {
   vehicle_status: 'in_transit' | 'stopped_at'
   estimated_time_next_stops: number | null
   position_source: 'schedule' | 'schedule+pid'
+  mode?: 'lrt' | 'mrt'
 }
 
 type Vec = [number, number]
+
+/** Elevation transition boundaries in metres along a mixed elevated/underground corridor. */
+export type TrackElevationProfile = {
+  elevatedFirst: boolean
+  rampStartM: number
+  rampEndM: number
+  allUnderground?: boolean
+}
 
 /** Precomputed polyline vertices and cumulative arc length in metres. */
 export type TrackMetric = {
   pts: Array<Vec>
   cumM: Array<number>
   k: number
+  elevationProfile?: TrackElevationProfile
 }
 
-/** GeoJSON feature properties attached to each LRT train point. */
+/** GeoJSON feature properties attached to each LRT or MRT train point. */
 export type TrainProperties = {
   code: string
   headsign: string
@@ -131,6 +144,7 @@ export type TrainProperties = {
   textSize: number
   radius: number
   kind: VehicleKind
+  mode?: 'lrt' | 'mrt'
 }
 
 /** GeoJSON point feature representing one LRT train on the map. */
@@ -160,6 +174,10 @@ const VIADUCT_MITER_CLAMP = 1.6
 const VIADUCT_PIER_SPACING_M = 35
 const VIADUCT_PIER_HALF_M = 0.9
 const VIADUCT_PIER_GRID_M = 20
+// Linear ramp length between elevated viaduct and underground portal (metres).
+const PORTAL_RAMP_M = 300
+// Distance kept flat beyond the last elevated station before sloping down.
+const PORTAL_MARGIN_M = 40
 
 /** Ensures a CSS hex color string always starts with `#`. */
 export function hexColor(raw: string | null | undefined, fallback: string) {
@@ -215,8 +233,9 @@ export function lrtBadgeMetrics(label: string) {
   return { textSize, radius }
 }
 
-/** Builds a GeoJSON point feature for one LRT train. */
+/** Builds a GeoJSON point feature for one LRT or MRT train. */
 export function trainFeature(t: LrtTrain): TrainFeature {
+  const mode: 'lrt' | 'mrt' = t.mode ?? (t.route_code === 'M1' ? 'mrt' : 'lrt')
   const label = t.route_code
   const color = hexColor(t.route_color, '555555')
   const darkColor = liftColorForDark(color)
@@ -235,7 +254,8 @@ export function trainFeature(t: LrtTrain): TrainFeature {
       sortKey: trainSortKey(t.train_id),
       label,
       ...lrtBadgeMetrics(label),
-      kind: classifyVehicle('LRT', t.route_code),
+      kind: classifyVehicle(mode === 'mrt' ? 'MRT' : 'LRT', t.route_code),
+      mode,
     },
     geometry: {
       type: 'Point',
@@ -254,13 +274,15 @@ export function trainsToGeoJSON(
   }
 }
 
-/** Builds GeoJSON LineStrings for LRT corridors flipped from [lat, lon] to [lon, lat]. */
+/** Builds GeoJSON LineStrings for LRT and MRT corridors flipped from [lat, lon] to [lon, lat]. */
 export function lrtRoutesToGeoJSON(routes: Array<LrtRoute>): FeatureCollection {
   return {
     type: 'FeatureCollection',
     features: routes.flatMap((r) => {
       const color = hexColor(r.route_color, '555555')
       const darkColor = liftColorForDark(color)
+      const mode =
+        r.operator === 'MRT Jakarta' || r.route_code === 'M1' ? 'mrt' : 'lrt'
       return r.directions.map((d) => ({
         type: 'Feature' as const,
         properties: {
@@ -268,7 +290,7 @@ export function lrtRoutesToGeoJSON(routes: Array<LrtRoute>): FeatureCollection {
           name: r.route_name,
           color,
           darkColor,
-          mode: 'lrt',
+          mode,
         },
         geometry: {
           type: 'LineString' as const,
@@ -279,7 +301,7 @@ export function lrtRoutesToGeoJSON(routes: Array<LrtRoute>): FeatureCollection {
   }
 }
 
-/** Builds a GeoJSON FeatureCollection of LRT stations. */
+/** Builds a GeoJSON FeatureCollection of LRT and MRT stations. */
 export function lrtStopsToGeoJSON(stops: Array<LrtStop>): FeatureCollection {
   return {
     type: 'FeatureCollection',
@@ -291,14 +313,110 @@ export function lrtStopsToGeoJSON(stops: Array<LrtStop>): FeatureCollection {
         operator: s.operator,
         routes: s.routes.join(','),
         has_pid: s.has_pid,
+        type: s.type,
+        elevation: s.elevation ?? '',
+        mode: s.mode ?? (s.type === 'mrt_station' ? 'mrt' : 'lrt'),
       },
       geometry: { type: 'Point' as const, coordinates: [s.lon, s.lat] },
     })),
   }
 }
 
-/** Precomputes [lon, lat] points and cumulative arc lengths in metres for one rail direction. */
-function buildTrackMetric(path: Array<[number, number]>): TrackMetric | null {
+/** Computes elevated-to-underground portal ramp distances from direction stops. */
+function buildElevationProfile(
+  pts: Array<Vec>,
+  k: number,
+  stops?: Array<{
+    lat: number
+    lon: number
+    elevation?: 'elevated' | 'underground'
+  }>,
+): TrackElevationProfile | undefined {
+  if (!stops || stops.length === 0) return undefined
+  let minElev = Infinity
+  let maxElev = -Infinity
+  let minUnder = Infinity
+  let maxUnder = -Infinity
+  for (const s of stops) {
+    if (!s.elevation) continue
+    const along = projectOnLine(pts, [s.lon, s.lat], k).along
+    if (s.elevation === 'elevated') {
+      if (along < minElev) minElev = along
+      if (along > maxElev) maxElev = along
+    } else {
+      if (along < minUnder) minUnder = along
+      if (along > maxUnder) maxUnder = along
+    }
+  }
+  if (!Number.isFinite(minUnder)) return undefined
+  if (!Number.isFinite(minElev)) {
+    return {
+      elevatedFirst: false,
+      rampStartM: 0,
+      rampEndM: 0,
+      allUnderground: true,
+    }
+  }
+  // Outbound starts elevated and descends toward the first underground stop.
+  if (maxElev < minUnder) {
+    const gap = Math.max(0, minUnder - maxElev)
+    const rampLen = Math.min(PORTAL_RAMP_M, Math.max(80, gap * 0.5))
+    const rampStartM =
+      gap >= rampLen + PORTAL_MARGIN_M
+        ? maxElev + PORTAL_MARGIN_M
+        : maxElev + Math.max(0, (gap - rampLen) * 0.5)
+    return {
+      elevatedFirst: true,
+      rampStartM,
+      rampEndM: rampStartM + rampLen,
+    }
+  }
+  // Inbound starts underground and climbs toward the first elevated stop.
+  const gap = Math.max(0, minElev - maxUnder)
+  const rampLen = Math.min(PORTAL_RAMP_M, Math.max(80, gap * 0.5))
+  const rampEndM =
+    gap >= rampLen + PORTAL_MARGIN_M
+      ? minElev - PORTAL_MARGIN_M
+      : minElev - Math.max(0, (gap - rampLen) * 0.5)
+  const rampStartM = Math.max(maxUnder, rampEndM - rampLen)
+  return {
+    elevatedFirst: false,
+    rampStartM,
+    rampEndM,
+  }
+}
+
+/**
+ * Returns the elevation factor in [0, 1] at `alongM` along `track`. Mixed
+ * corridors ramp linearly over ~300m past the portal; elevated-only routes return 1.
+ */
+export function trackElevationFactor(
+  track: TrackMetric | null | undefined,
+  alongM: number,
+): number {
+  const profile = track?.elevationProfile
+  if (!profile) return 1
+  if (profile.allUnderground) return 0
+  const span = Math.max(1e-3, profile.rampEndM - profile.rampStartM)
+  if (profile.elevatedFirst) {
+    if (alongM <= profile.rampStartM) return 1
+    if (alongM >= profile.rampEndM) return 0
+    return 1 - (alongM - profile.rampStartM) / span
+  }
+  if (alongM <= profile.rampStartM) return 0
+  if (alongM >= profile.rampEndM) return 1
+  return (alongM - profile.rampStartM) / span
+}
+
+/** Precomputes [lon, lat] points, cumulative metres, and optional elevation profile. */
+function buildTrackMetric(
+  path: Array<[number, number]>,
+  stops?: Array<{
+    lat: number
+    lon: number
+    elevation?: 'elevated' | 'underground'
+  }>,
+): TrackMetric | null {
   if (path.length < 2) return null
   const pts: Array<Vec> = path.map(([lat, lon]) => [lon, lat])
   const k = Math.cos((path[0][0] * Math.PI) / 180)
@@ -306,7 +424,11 @@ function buildTrackMetric(path: Array<[number, number]>): TrackMetric | null {
   for (let i = 1; i < pts.length; i++) {
     cumM.push(cumM[i - 1] + metres(pts[i - 1], pts[i], k))
   }
-  return cumM[cumM.length - 1] > 1 ? { pts, cumM, k } : null
+  if (cumM[cumM.length - 1] <= 1) return null
+  const elevationProfile = buildElevationProfile(pts, k, stops)
+  return elevationProfile
+    ? { pts, cumM, k, elevationProfile }
+    : { pts, cumM, k }
 }
 
 /** Builds a lookup map of TrackMetric entries keyed by route/trip, route/headsign, and route/index. */
@@ -316,7 +438,7 @@ export function buildTrackMetricMap(
   const out = new Map<string, TrackMetric>()
   for (const r of routes) {
     r.directions.forEach((d, dirIdx) => {
-      const metric = buildTrackMetric(d.path)
+      const metric = buildTrackMetric(d.path, d.stops)
       if (!metric) return
       if (d.trip_id) out.set(`${r.route_code}|${d.trip_id}`, metric)
       if (d.headsign) out.set(`${r.route_code}|h:${d.headsign}`, metric)
@@ -422,6 +544,7 @@ export function sampleArticulatedCars(
           lat: (fb[1] + rb[1]) / 2,
           bearing: carBearing,
           role,
+          elevationFactor: trackElevationFactor(track, d),
         })
       }
       return cars
@@ -519,7 +642,7 @@ export function buildTrailsGeoJSON(
     const p = entry.feature.properties
     const c = entry.feature.geometry.coordinates
     const track = resolveTrainTrack(entry.train, metrics)
-    const carCount = p.kind === 'lrt_jabodebek' ? 6 : 2
+    const carCount = p.kind === 'lrt_jabodebek' || p.kind === 'mrt' ? 6 : 2
     const pts = sampleRearTrail(
       [c[0], c[1]],
       p.bearing,
@@ -570,9 +693,28 @@ function downsamplePath(pts: Array<Vec>, k: number, minM: number): Array<Vec> {
   return out
 }
 
+/** Slices a track polyline to the distance interval [startM, endM] in metres. */
+function sliceTrackPath(
+  track: TrackMetric,
+  startM: number,
+  endM: number,
+): Array<Vec> {
+  const total = track.cumM[track.cumM.length - 1]
+  const lo = Math.max(0, startM)
+  const hi = Math.min(total, endM)
+  if (hi - lo <= 1) return []
+  const out: Array<Vec> = [samplePointAndTangent(track, lo).pt]
+  for (let i = 0; i < track.pts.length; i++) {
+    const d = track.cumM[i]
+    if (d > lo && d < hi) out.push(track.pts[i])
+  }
+  out.push(samplePointAndTangent(track, hi).pt)
+  return out
+}
+
 /**
  * Builds elevated viaduct deck ribbons and pier pillars for the visible LRT
- * corridors using one representative direction per route.
+ * and MRT corridors, clipping mixed routes to their elevated segment only.
  */
 export function buildViaductGeoJSON(routes: Array<LrtRoute>): {
   deck: FeatureCollection
@@ -612,9 +754,20 @@ export function buildViaductGeoJSON(routes: Array<LrtRoute>): {
 
   routes.forEach((r, routeIdx) => {
     if (r.directions.length === 0) return
-    const raw = r.directions[0].path
+    const dir = r.directions[0]
+    const raw = dir.path
     if (raw.length < 2) return
-    const flipped: Array<Vec> = raw.map(([lat, lon]) => [lon, lat])
+    let flipped: Array<Vec> = raw.map(([lat, lon]) => [lon, lat])
+    const metric = buildTrackMetric(raw, dir.stops)
+    const profile = metric?.elevationProfile
+    if (metric && profile) {
+      if (profile.allUnderground) return
+      const total = metric.cumM[metric.cumM.length - 1]
+      flipped = profile.elevatedFirst
+        ? sliceTrackPath(metric, 0, profile.rampStartM)
+        : sliceTrackPath(metric, profile.rampEndM, total)
+      if (flipped.length < 2) return
+    }
     const sampled = downsamplePath(flipped, k, VIADUCT_SAMPLE_M)
     if (sampled.length < 2) return
     const local = sampled.map(toLocal)
@@ -869,11 +1022,21 @@ export function stationCard(
   routes: Array<LrtRoute>,
   dark: boolean,
   onPickRoute?: (code: string) => void,
+  stationMode: 'lrt' | 'mrt' = 'lrt',
+  elevation?: 'elevated' | 'underground',
 ) {
   const el = document.createElement('div')
   const kind = document.createElement('small')
   kind.className = 'stop-kind'
-  kind.textContent = `Stasiun LRT · ${operator}${hasPid ? ' · PID' : ''}`
+  if (stationMode === 'mrt') {
+    const parts = ['Stasiun MRT', operator]
+    if (elevation === 'elevated') parts.push('Layang')
+    else if (elevation === 'underground') parts.push('Bawah Tanah')
+    if (hasPid) parts.push('PID')
+    kind.textContent = parts.join(' · ')
+  } else {
+    kind.textContent = `Stasiun LRT · ${operator}${hasPid ? ' · PID' : ''}`
+  }
   const title = document.createElement('strong')
   title.textContent = name
 
@@ -1020,6 +1183,7 @@ export function applyLrtLayerPalette(
   }
 
   const stationStroke = isDark ? '#e2e8f0' : '#1f2937'
+  const mrtStationStroke = isDark ? liftColorForDark('#CA2047') : '#CA2047'
   setPaint(
     'lrt-viaduct-piers',
     'fill-extrusion-color',
@@ -1031,7 +1195,12 @@ export function applyLrtLayerPalette(
     isDark ? '#2d3748' : '#dce1e8',
   )
   setPaint('lrt-stops', 'circle-color', palette.stopFill)
-  setPaint('lrt-stops', 'circle-stroke-color', stationStroke)
+  setPaint('lrt-stops', 'circle-stroke-color', [
+    'case',
+    ['==', ['get', 'mode'], 'mrt'],
+    mrtStationStroke,
+    stationStroke,
+  ])
   setPaint('lrt-stop-label', 'text-color', palette.stopText)
   setPaint('lrt-stop-label', 'text-halo-color', palette.labelHalo)
 }
