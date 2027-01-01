@@ -83,7 +83,7 @@ export function CompassControl({
       }
       title="Reset arah ke Utara"
       data-keep-bus-info=""
-      className={`fade-in absolute right-3 top-[calc(env(safe-area-inset-top)+4.5rem)] z-10 flex h-12 w-12 cursor-pointer items-center justify-center rounded-full bg-[var(--surface)] text-[var(--ink)] shadow-[var(--shadow)] transition-[scale,background-color,box-shadow] duration-150 hover:bg-[var(--field)] active:scale-95 md:bottom-[12rem] md:right-6 md:top-auto md:z-[5] ${
+      className={`fade-in absolute bottom-[calc(4rem+env(safe-area-inset-bottom)+4.75rem)] right-3 z-[5] flex h-12 w-12 cursor-pointer items-center justify-center rounded-full bg-[var(--surface)] text-[var(--ink)] shadow-[var(--shadow)] transition-[scale,background-color,box-shadow] duration-150 hover:bg-[var(--field)] active:scale-95 md:bottom-[12rem] md:right-6 ${
         deg !== 0 ? 'ring-2 ring-[var(--accent)]' : ''
       } ${FOCUS_RING}`}
     >

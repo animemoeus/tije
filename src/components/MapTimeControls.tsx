@@ -74,11 +74,13 @@ export function MapModeControl({
   phaseLabel,
   isDark,
   onModeChange,
+  align = 'center',
 }: {
   mode: MapMode
   phaseLabel: string
   isDark: boolean
   onModeChange: (mode: MapMode) => void
+  align?: 'center' | 'right'
 }) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
@@ -152,7 +154,11 @@ export function MapModeControl({
           id={menuId}
           role="radiogroup"
           aria-label="Mode tampilan peta"
-          className="fade-in absolute left-1/2 top-[calc(100%+0.5rem)] z-30 flex w-60 -translate-x-1/2 flex-col gap-1 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow)] md:left-auto md:right-0 md:translate-x-0"
+          className={`fade-in absolute top-[calc(100%+0.5rem)] z-30 flex w-60 flex-col gap-1 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow)] ${
+            align === 'right'
+              ? 'right-0'
+              : 'left-1/2 -translate-x-1/2 md:left-auto md:right-0 md:translate-x-0'
+          }`}
         >
           {options.map((opt) => {
             const selected = mode === opt.value

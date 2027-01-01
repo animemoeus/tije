@@ -561,3 +561,219 @@ test('Microsoft Clarity initializes once and stays out of route head scripts', (
     /function RootDocument[\s\S]*?useEffect\(\(\)\s*=>\s*\{[\s\S]*?\binitClarity\(\)/,
   )
 })
+
+test('map attribution sits outside sidebar scroll on desktop and adapts cleanly', () => {
+  const attrSrc = readSource('src/components/MapAttribution.tsx')
+  for (const token of [
+    'data-keep-bus-info=""',
+    'bottom-0 left-0',
+    'hidden md:block',
+    'https://maplibre.org/',
+    'https://openfreemap.org/',
+    'https://www.openmaptiles.org/',
+    'https://www.openstreetmap.org/copyright',
+    'https://modahub.petakpeta.com/',
+    'https://opendatacommons.org/licenses/odbl/1-0/',
+  ]) {
+    assert.ok(
+      attrSrc.includes(token),
+      `MapAttribution.tsx missing expected token: ${token}`,
+    )
+  }
+  assert.doesNotMatch(attrSrc, /<button\b/)
+
+  for (const [file, variant] of [
+    ['src/components/RouteMap.tsx', 'transjakarta'],
+    ['src/components/LrtMap.tsx', 'lrt'],
+  ]) {
+    const src = readSource(file)
+    assert.match(
+      src,
+      new RegExp(
+        `\\{sidebarHidden && <MapAttribution variant="${variant}" />\\}`,
+      ),
+    )
+    assert.match(
+      src,
+      new RegExp(
+        `className="hidden shrink-0 border-t border-\\[var\\(--line\\)\\] bg-\\[var\\(--surface\\)\\] px-6 py-2\\.5 md:block"[\\s\\S]*?<AttributionLinks variant="${variant}" />`,
+      ),
+    )
+    assert.match(
+      src,
+      new RegExp(
+        `<p className="[^"]*md:hidden[^"]*">\\s*<AttributionLinks variant="${variant}" />\\s*</p>`,
+      ),
+    )
+  }
+})
+
+test('TransJakarta search sits top-left inline on desktop without colliding with BusInfo', () => {
+  const searchSrc = readSource('src/components/MapSearch.tsx')
+  for (const token of [
+    'role="combobox"',
+    'role="listbox"',
+    '@container',
+    'data-keep-bus-info=""',
+    'wide: boolean',
+    'onOpen: () => void',
+    'pickedRoutes?: Array<SearchRouteItem>',
+    'onClearRoutes?: () => void',
+    'Tampilkan semua',
+    'Hapus filter rute',
+    "window.addEventListener('keydown'",
+    'e.stopImmediatePropagation()',
+    'pt-[5.25rem] @min-[580px]:pt-6',
+  ]) {
+    assert.ok(
+      searchSrc.includes(token),
+      `MapSearch.tsx missing expected token: ${token}`,
+    )
+  }
+  assert.doesNotMatch(searchSrc, /transition-\[border-radius/)
+
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  assert.match(routeMapSrc, /<MapSearch\b[\s\S]*?wide=\{wide\}/)
+  assert.match(routeMapSrc, /<MapSearch\b[\s\S]*?onOpen=\{/)
+  assert.match(
+    routeMapSrc,
+    /<MapSearch\b[\s\S]*?pickedRoutes=\{pickedRouteItems\}/,
+  )
+  assert.match(
+    routeMapSrc,
+    /<MapSearch\b[\s\S]*?onClearRoutes=\{handleClearSearchRoutes\}/,
+  )
+  assert.doesNotMatch(routeMapSrc, /<MapSearch\b[^>]*key=\{stopsVersion\}/)
+  assert.match(
+    routeMapSrc,
+    /aria-label="Cari halte atau rute"[\s\S]*?className=\{`[^`]*md:hidden[^`]*`\}/,
+  )
+
+  const busInfoSrc = readSource('src/components/BusInfo.tsx')
+  assert.match(busInfoSrc, /md:top-\[5\.25rem\]/)
+})
+
+test('mobile compass sits bottom-right above locate button', () => {
+  const compassSrc = readSource('src/components/CompassControl.tsx')
+  assert.ok(
+    compassSrc.includes(
+      'bottom-[calc(4rem+env(safe-area-inset-bottom)+4.75rem)] right-3 z-[5]',
+    ),
+    'CompassControl.tsx should sit above mobile locate button with z-[5]',
+  )
+  assert.ok(
+    compassSrc.includes('md:bottom-[12rem] md:right-6'),
+    'CompassControl.tsx should keep desktop positioning',
+  )
+
+  for (const [file, expectedToken] of [
+    ['src/components/RouteMap.tsx', 'inset-x-3'],
+    ['src/components/LrtMap.tsx', 'max-w-[calc(100%-1.5rem)]'],
+  ]) {
+    const src = readSource(file)
+    assert.ok(
+      src.includes(expectedToken),
+      `${file} should expand mobile top chip row after moving compass down`,
+    )
+    assert.ok(
+      !src.includes('max-w-[calc(100%-4.75rem)]'),
+      `${file} still reserves top-right space for the mobile compass`,
+    )
+  }
+})
+
+test('TransJakarta Halte toggle button is icon-only with accessible labels', () => {
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  const match = routeMapSrc.match(
+    /<button[^>]*aria-pressed=\{showStops\}[\s\S]*?<\/button>/,
+  )
+  assert.ok(match, 'missing showStops toggle button in RouteMap.tsx')
+  const btn = match[0]
+  assert.ok(
+    btn.includes(
+      "aria-label={showStops ? 'Sembunyikan halte' : 'Tampilkan halte'}",
+    ),
+    'Halte toggle button must expose an accessible aria-label',
+  )
+  assert.ok(btn.includes('h-11 w-11'), 'missing mobile circular size h-11 w-11')
+  assert.ok(
+    btn.includes('md:h-10 md:w-10'),
+    'missing desktop circular size md:h-10 md:w-10',
+  )
+  assert.doesNotMatch(
+    btn,
+    />\s*Halte\s*</,
+    'Halte toggle button should not display visible text label',
+  )
+  assert.match(routeMapSrc, /justify-between[\s\S]*?align="right"/)
+})
+
+test('3D chase view extends building minzoom and tile LOD for distant skyline', () => {
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  const minZoomMatch = routeMapSrc.match(/const ZOOM_3D_MIN_LAYER = (\d+)/)
+  assert.ok(minZoomMatch, 'missing ZOOM_3D_MIN_LAYER in RouteMap.tsx')
+  assert.ok(
+    Number(minZoomMatch[1]) <= 14,
+    `expected ZOOM_3D_MIN_LAYER <= 14 so distant pitched tiles keep buildings, got ${minZoomMatch[1]}`,
+  )
+  assert.match(
+    routeMapSrc,
+    /m\.setSourceTileLodParams\(\s*TILE_LOD_MAX_ZOOM_LEVELS,\s*TILE_LOD_COUNT_RATIO,\s*'openmaptiles',?\s*\)/,
+  )
+})
+
+test('follow bus mode keeps other vehicles clearer than normal selection', () => {
+  const layerSrc = readSource('src/components/Bus3DLayer.ts')
+  assert.match(layerSrc, /setDimOpacity:\s*\(opacity:\s*number\)\s*=>\s*void/)
+  assert.match(
+    layerSrc,
+    /\bfunction setDimOpacity\(opacity:\s*number\):\s*void/,
+  )
+  assert.match(layerSrc, /\bsetDimOpacity,/)
+
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  const readConst = (name) => {
+    const match = routeMapSrc.match(new RegExp(`const ${name} = ([\\d.]+)`))
+    assert.ok(match, `missing ${name} in RouteMap.tsx`)
+    return Number(match[1])
+  }
+  const dim2D = readConst('DIM_BUS_OPACITY')
+  const dim3D = readConst('DIM_BUS_3D_OPACITY')
+  const follow2D = readConst('FOLLOW_DIM_BUS_OPACITY')
+  const follow3D = readConst('FOLLOW_DIM_BUS_3D_OPACITY')
+
+  assert.ok(
+    follow2D > dim2D,
+    `expected FOLLOW_DIM_BUS_OPACITY (${follow2D}) > DIM_BUS_OPACITY (${dim2D})`,
+  )
+  assert.ok(
+    follow3D > dim3D,
+    `expected FOLLOW_DIM_BUS_3D_OPACITY (${follow3D}) > DIM_BUS_3D_OPACITY (${dim3D})`,
+  )
+  assert.match(routeMapSrc, /bus3DRef\.current\?\.setDimOpacity\(/)
+})
+
+test('3D bus layer supports CS-style occluded X-ray outlines behind buildings', () => {
+  const layerSrc = readSource('src/components/Bus3DLayer.ts')
+  assert.match(layerSrc, /const XRAY_VERTEX_SHADER =/)
+  assert.match(layerSrc, /const XRAY_FRAGMENT_SHADER =/)
+  assert.match(layerSrc, /uniform float u_depthBiasMerc;/)
+  assert.match(layerSrc, /uniform vec3 u_cameraPos;/)
+  assert.match(layerSrc, /occludedOutline\?:\s*boolean/)
+  assert.match(layerSrc, /gl\.depthFunc\(gl\.GREATER\)/)
+  assert.match(layerSrc, /gl\.enable\(gl\.STENCIL_TEST\)/)
+  assert.match(layerSrc, /gl\.stencilOp\(gl\.KEEP,\s*gl\.KEEP,\s*gl\.INCR\)/)
+  assert.match(
+    layerSrc,
+    /function restoreGlState[\s\S]*?gl\.disable\(gl\.STENCIL_TEST\)/,
+  )
+  assert.match(
+    layerSrc,
+    /function disposeGlResources[\s\S]*?gl\.deleteProgram\(res\.xrayProgram\)/,
+  )
+
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  assert.match(routeMapSrc, /occludedOutline:\s*true/)
+  const lrtMapSrc = readSource('src/components/LrtMap.tsx')
+  assert.match(lrtMapSrc, /occludedOutline:\s*true/)
+})

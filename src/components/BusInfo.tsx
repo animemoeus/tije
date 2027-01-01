@@ -323,8 +323,8 @@ export function BusInfo({
       ref={card}
       role="dialog"
       aria-labelledby={titleId}
-      // On phones a bottom sheet resting on the tab bar; on desktop a card top left.
-      className={`sheet-up absolute inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom))] z-20 max-h-[60dvh] overflow-y-auto rounded-t-[28px] bg-[var(--surface)] px-5 pb-5 pt-2 text-[var(--ink)] shadow-[0_-2px_12px_rgb(60_64_67/0.18)] md:inset-x-auto md:bottom-auto md:left-6 md:top-6 md:w-[clamp(17rem,calc(100%-20.5rem),24rem)] md:max-w-[calc(100%-3rem)] md:rounded-2xl md:p-5 md:shadow-[var(--shadow)] md:[animation:rise-in_300ms_cubic-bezier(0.16,1,0.3,1)_both] motion-reduce:animate-none ${hidden ? 'max-md:hidden' : ''}`}
+      // On phones a bottom sheet resting on the tab bar; on desktop a card below top-left search.
+      className={`sheet-up absolute inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom))] z-20 max-h-[60dvh] overflow-y-auto rounded-t-[28px] bg-[var(--surface)] px-5 pb-5 pt-2 text-[var(--ink)] shadow-[0_-2px_12px_rgb(60_64_67/0.18)] md:inset-x-auto md:bottom-auto md:left-6 md:top-[5.25rem] md:max-h-[min(60dvh,calc(100%-6.75rem))] md:w-[clamp(17rem,calc(100%-20.5rem),24rem)] md:max-w-[calc(100%-3rem)] md:rounded-2xl md:p-5 md:shadow-[var(--shadow)] md:[animation:rise-in_300ms_cubic-bezier(0.16,1,0.3,1)_both] motion-reduce:animate-none ${hidden ? 'max-md:hidden' : ''}`}
     >
       <button
         type="button"

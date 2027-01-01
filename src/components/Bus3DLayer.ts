@@ -63,6 +63,7 @@ export type Bus3DSource = {
 export type Bus3DLayerHandle = {
   layer: CustomLayerInterface
   setSelected: (busNo: string | null) => void
+  setDimOpacity: (opacity: number) => void
   setLighting: (lighting: Bus3DLighting) => void
   repaint: () => void
   hitTestBalloon: (screenX: number, screenY: number) => Array<string>
@@ -74,6 +75,7 @@ type Bus3DLayerOptions = {
   minZoom?: number
   fadeEndZoom?: number
   dimOpacity?: number
+  occludedOutline?: boolean
 }
 
 // MapLibre uses the mean spherical Earth radius (src/geo/lng_lat.ts) for Mercator scaling.
@@ -153,6 +155,100 @@ const SCALE_KNOTS: Array<[number, number]> = [
   [18.5, 1.1],
   [19.0, 1.0],
 ]
+
+// 8-tap screen-space outline directions for CS-style occluded silhouettes.
+const XRAY_OUTLINE_DIRS: ReadonlyArray<[number, number]> = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+  [0.7071, 0.7071],
+  [-0.7071, 0.7071],
+  [0.7071, -0.7071],
+  [-0.7071, -0.7071],
+]
+const XRAY_SELECTED_BORDER_PX = 2.4
+const XRAY_UNSELECTED_BORDER_PX = 1.8
+
+const XRAY_VERTEX_SHADER = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 a_pos;
+
+layout(location = 4) in vec3 i_offset;
+layout(location = 5) in vec2 i_scaleRot;
+layout(location = 6) in vec4 i_routeColorAlpha;
+layout(location = 7) in float i_selected;
+
+uniform mat4 u_matrix;
+uniform vec2 u_viewport;
+uniform vec2 u_offsetPx;
+uniform vec3 u_cameraPos;
+uniform float u_depthBiasMerc;
+
+out vec3 v_routeColor;
+out float v_alpha;
+out float v_selected;
+
+void main() {
+  float scale = i_scaleRot.x;
+  float rad = i_scaleRot.y;
+  float c = cos(rad);
+  float s = sin(rad);
+
+  vec3 rotated = vec3(
+    a_pos.x * c + a_pos.y * s,
+    a_pos.x * s - a_pos.y * c,
+    a_pos.z
+  );
+  vec3 worldPos = vec3(
+    i_offset.x + rotated.x * scale,
+    i_offset.y + rotated.y * scale,
+    i_offset.z + rotated.z * scale
+  );
+
+  vec4 clip = u_matrix * vec4(worldPos, 1.0);
+  if (u_depthBiasMerc > 0.0) {
+    vec3 toCam = u_cameraPos - worldPos;
+    float dist = length(toCam);
+    if (dist > 0.000001) {
+      // Pull depth along the camera ray so viaduct deck edges do not pass GREATER.
+      vec3 biasedWorld =
+        worldPos + toCam * (min(u_depthBiasMerc, dist * 0.5) / dist);
+      vec4 biasedClip = u_matrix * vec4(biasedWorld, 1.0);
+      if (biasedClip.w > 0.0001) {
+        clip.z = (biasedClip.z / biasedClip.w) * clip.w;
+      }
+    }
+  }
+  clip.xy += u_offsetPx * (2.0 / u_viewport) * clip.w;
+  gl_Position = clip;
+  v_routeColor = i_routeColorAlpha.rgb;
+  v_alpha = i_routeColorAlpha.a;
+  v_selected = i_selected;
+}
+`
+
+const XRAY_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+
+uniform float u_alphaScale;
+uniform float u_whiteMix;
+uniform float u_neonGlow;
+
+in vec3 v_routeColor;
+in float v_alpha;
+in float v_selected;
+
+out vec4 outColor;
+
+void main() {
+  float lift = clamp(u_whiteMix + 0.24 * u_neonGlow, 0.0, 0.6);
+  vec3 rgb = mix(v_routeColor, vec3(1.0), lift);
+  float a = clamp(v_alpha * u_alphaScale, 0.0, 1.0);
+  outColor = vec4(rgb * a, a);
+}
+`
 
 const BODY_VERTEX_SHADER = `#version 300 es
 precision highp float;
@@ -766,6 +862,16 @@ type GlResources = {
   balloonVao: WebGLVertexArrayObject
   balloonQuadBuffer: WebGLBuffer
   balloonTextures: Map<string, BalloonTexture>
+  xrayProgram: WebGLProgram
+  xrayMatrixLoc: WebGLUniformLocation | null
+  xrayViewportLoc: WebGLUniformLocation | null
+  xrayOffsetLoc: WebGLUniformLocation | null
+  xrayCameraPosLoc: WebGLUniformLocation | null
+  xrayDepthBiasLoc: WebGLUniformLocation | null
+  xrayAlphaScaleLoc: WebGLUniformLocation | null
+  xrayWhiteMixLoc: WebGLUniformLocation | null
+  xrayNeonGlowLoc: WebGLUniformLocation | null
+  hasStencil: boolean
   meshes: Record<VehicleKind, MeshGpuState>
   carMeshes: Record<LrtCarKind, MeshGpuState>
 }
@@ -1631,6 +1737,7 @@ function disposeGlResources(res: GlResources): void {
   }
   res.balloonTextures.clear()
   gl.deleteProgram(res.bodyProgram)
+  gl.deleteProgram(res.xrayProgram)
   gl.deleteProgram(res.shadowProgram)
   gl.deleteProgram(res.stringProgram)
   gl.deleteProgram(res.trailProgram)
@@ -1645,6 +1752,12 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
     BODY_VERTEX_SHADER,
     BODY_FRAGMENT_SHADER,
     'body',
+  )
+  const xrayProgram = createProgram(
+    gl,
+    XRAY_VERTEX_SHADER,
+    XRAY_FRAGMENT_SHADER,
+    'xray',
   )
   const shadowProgram = createProgram(
     gl,
@@ -1672,6 +1785,7 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
   )
   const cleanupPrograms = () => {
     if (bodyProgram) gl.deleteProgram(bodyProgram)
+    if (xrayProgram) gl.deleteProgram(xrayProgram)
     if (shadowProgram) gl.deleteProgram(shadowProgram)
     if (stringProgram) gl.deleteProgram(stringProgram)
     if (trailProgram) gl.deleteProgram(trailProgram)
@@ -1679,6 +1793,7 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
   }
   if (
     !bodyProgram ||
+    !xrayProgram ||
     !shadowProgram ||
     !stringProgram ||
     !trailProgram ||
@@ -1816,6 +1931,16 @@ function initGlResources(gl: WebGL2RenderingContext): GlResources | null {
     balloonVao: balloonRes.vao,
     balloonQuadBuffer: balloonRes.quadBuffer,
     balloonTextures: new Map(),
+    xrayProgram,
+    xrayMatrixLoc: gl.getUniformLocation(xrayProgram, 'u_matrix'),
+    xrayViewportLoc: gl.getUniformLocation(xrayProgram, 'u_viewport'),
+    xrayOffsetLoc: gl.getUniformLocation(xrayProgram, 'u_offsetPx'),
+    xrayCameraPosLoc: gl.getUniformLocation(xrayProgram, 'u_cameraPos'),
+    xrayDepthBiasLoc: gl.getUniformLocation(xrayProgram, 'u_depthBiasMerc'),
+    xrayAlphaScaleLoc: gl.getUniformLocation(xrayProgram, 'u_alphaScale'),
+    xrayWhiteMixLoc: gl.getUniformLocation(xrayProgram, 'u_whiteMix'),
+    xrayNeonGlowLoc: gl.getUniformLocation(xrayProgram, 'u_neonGlow'),
+    hasStencil: (gl.getParameter(gl.STENCIL_BITS) as number) > 0,
     meshes,
     carMeshes,
   }
@@ -1912,6 +2037,10 @@ function restoreGlState(gl: WebGL2RenderingContext): void {
   gl.enable(gl.DEPTH_TEST)
   gl.depthMask(true)
   gl.depthFunc(gl.LEQUAL)
+  gl.disable(gl.STENCIL_TEST)
+  gl.stencilMask(0xff)
+  gl.stencilFunc(gl.ALWAYS, 0, 0xff)
+  gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP)
   gl.enable(gl.BLEND)
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
 }
@@ -1947,7 +2076,8 @@ export function createBus3DLayer(
   const id = options?.id ?? 'buses-3d'
   const minZoom = options?.minZoom ?? VEHICLE_3D_ZOOM[0]
   const fadeEndZoom = options?.fadeEndZoom ?? VEHICLE_3D_ZOOM[1]
-  const dimOpacity = options?.dimOpacity ?? 0.25
+  const occludedOutline = options?.occludedOutline ?? false
+  let dimOpacity = options?.dimOpacity ?? 0.25
 
   let map: MlMap | null = null
   let selectedId: string | null = null
@@ -2022,6 +2152,14 @@ export function createBus3DLayer(
   function setSelected(busNo: string | null): void {
     if (selectedId === busNo) return
     selectedId = busNo
+    repaint()
+  }
+
+  /** Sets the opacity multiplier for unselected 3D vehicles and repaints when it changes. */
+  function setDimOpacity(opacity: number): void {
+    const next = Math.max(0, Math.min(1, opacity))
+    if (Math.abs(next - dimOpacity) < 1e-4) return
+    dimOpacity = next
     repaint()
   }
 
@@ -2719,96 +2857,49 @@ export function createBus3DLayer(
 
       const isFading = fadeOpacity < 0.999
 
-      // Draw the selected vehicle first so its depth protects it from dimmed vehicles behind it.
-      if (selectedScratch.visible) {
-        if (selectedScratch.articulated && selectedCarCount > 0) {
-          /** Draws every selected articulated car using the currently bound color/depth masks. */
-          const drawSelectedCars = () => {
-            for (let i = 0; i < selectedCarCount; i++) {
-              const slot = selectedCars[i]
-              const carMesh = carMeshes[slot.kind]
-              gl.bindVertexArray(carMesh.vao)
-              gl.bindBuffer(gl.ARRAY_BUFFER, carMesh.instances.buffer)
-              gl.bufferSubData(gl.ARRAY_BUFFER, 0, slot.data)
-              gl.drawElementsInstanced(
-                gl.TRIANGLES,
-                carMesh.indexCount,
-                gl.UNSIGNED_SHORT,
-                0,
-                1,
-              )
-            }
-          }
-          if (isFading) {
-            // Depth prepass across all cars prevents X-ray blending between adjacent cars.
-            gl.colorMask(false, false, false, false)
-            gl.depthMask(true)
-            gl.depthFunc(gl.LEQUAL)
-            drawSelectedCars()
-            gl.colorMask(true, true, true, true)
-            gl.depthMask(false)
-            gl.depthFunc(gl.EQUAL)
-            drawSelectedCars()
-          } else {
-            gl.colorMask(true, true, true, true)
-            gl.depthMask(true)
-            gl.depthFunc(gl.LEQUAL)
-            drawSelectedCars()
-          }
-        } else {
-          const mesh = meshes[selectedScratch.kind]
-          gl.bindVertexArray(mesh.vao)
-          gl.bindBuffer(gl.ARRAY_BUFFER, mesh.instances.buffer)
-          gl.bufferSubData(gl.ARRAY_BUFFER, 0, selectedInstanceData)
-          if (isFading) {
-            gl.colorMask(false, false, false, false)
-            gl.depthMask(true)
-            gl.depthFunc(gl.LEQUAL)
-            gl.drawElementsInstanced(
-              gl.TRIANGLES,
-              mesh.indexCount,
-              gl.UNSIGNED_SHORT,
-              0,
-              1,
-            )
-            gl.colorMask(true, true, true, true)
-            gl.depthMask(false)
-            gl.depthFunc(gl.EQUAL)
-            gl.drawElementsInstanced(
-              gl.TRIANGLES,
-              mesh.indexCount,
-              gl.UNSIGNED_SHORT,
-              0,
-              1,
-            )
-          } else {
-            gl.colorMask(true, true, true, true)
-            gl.depthMask(true)
-            gl.depthFunc(gl.LEQUAL)
-            gl.drawElementsInstanced(
-              gl.TRIANGLES,
-              mesh.indexCount,
-              gl.UNSIGNED_SHORT,
-              0,
-              1,
-            )
-          }
+      /** Uploads the selected vehicle single-mesh instance data into slot 0 of its mesh buffer. */
+      const uploadSelectedSingle = () => {
+        const mesh = meshes[selectedScratch.kind]
+        gl.bindVertexArray(mesh.vao)
+        gl.bindBuffer(gl.ARRAY_BUFFER, mesh.instances.buffer)
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, selectedInstanceData)
+        return mesh
+      }
+
+      /** Draws every selected articulated car using the currently bound color/depth/stencil masks. */
+      const drawSelectedCars = () => {
+        for (let i = 0; i < selectedCarCount; i++) {
+          const slot = selectedCars[i]
+          const carMesh = carMeshes[slot.kind]
+          gl.bindVertexArray(carMesh.vao)
+          gl.bindBuffer(gl.ARRAY_BUFFER, carMesh.instances.buffer)
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, slot.data)
+          gl.drawElementsInstanced(
+            gl.TRIANGLES,
+            carMesh.indexCount,
+            gl.UNSIGNED_SHORT,
+            0,
+            1,
+          )
         }
       }
 
-      // Upload non-empty unselected archetype and articulated car buffers once before drawing.
-      let hasUnselected = false
-      for (const kind of VEHICLE_KINDS) {
-        const mesh = meshes[kind]
-        if (mesh.instances.count === 0) continue
-        uploadInstanceBuffer(gl, mesh.instances)
-        hasUnselected = true
-      }
-      for (const kind of LRT_CAR_KINDS) {
-        const mesh = carMeshes[kind]
-        if (mesh.instances.count === 0) continue
-        uploadInstanceBuffer(gl, mesh.instances)
-        hasUnselected = true
+      /** Uploads all non-empty unselected vehicle and articulated LRT car instance buffers. */
+      const uploadUnselectedBatches = (): boolean => {
+        let any = false
+        for (const kind of VEHICLE_KINDS) {
+          const mesh = meshes[kind]
+          if (mesh.instances.count === 0) continue
+          uploadInstanceBuffer(gl, mesh.instances)
+          any = true
+        }
+        for (const kind of LRT_CAR_KINDS) {
+          const mesh = carMeshes[kind]
+          if (mesh.instances.count === 0) continue
+          uploadInstanceBuffer(gl, mesh.instances)
+          any = true
+        }
+        return any
       }
 
       /** Draws all non-empty unselected vehicle and articulated LRT car batches. */
@@ -2837,6 +2928,290 @@ export function createBus3DLayer(
             mesh.instances.count,
           )
         }
+      }
+
+      /** Restores slot 0 in any unselected buffer overwritten by drawing the selected vehicle. */
+      const restoreOverwrittenUnselectedBuffers = () => {
+        if (!selectedScratch.visible) return
+        if (selectedScratch.articulated && selectedCarCount > 0) {
+          for (const kind of LRT_CAR_KINDS) {
+            const mesh = carMeshes[kind]
+            if (mesh.instances.count === 0) continue
+            uploadInstanceBuffer(gl, mesh.instances)
+          }
+        } else {
+          const mesh = meshes[selectedScratch.kind]
+          if (mesh.instances.count > 0) {
+            uploadInstanceBuffer(gl, mesh.instances)
+          }
+        }
+      }
+
+      /** Draws unselected batches with separate ground and elevated LRT depth biases for X-ray passes. */
+      const drawUnselectedXrayBatches = (
+        depthBiasLoc: WebGLUniformLocation | null,
+        groundBiasMerc: number,
+        lrtBiasMerc: number,
+      ) => {
+        if (depthBiasLoc) gl.uniform1f(depthBiasLoc, groundBiasMerc)
+        for (const kind of VEHICLE_KINDS) {
+          if (kind === 'lrt' || kind === 'lrt_jabodebek') continue
+          const mesh = meshes[kind]
+          if (mesh.instances.count === 0) continue
+          gl.bindVertexArray(mesh.vao)
+          gl.drawElementsInstanced(
+            gl.TRIANGLES,
+            mesh.indexCount,
+            gl.UNSIGNED_SHORT,
+            0,
+            mesh.instances.count,
+          )
+        }
+        if (depthBiasLoc) gl.uniform1f(depthBiasLoc, lrtBiasMerc)
+        for (const kind of ['lrt', 'lrt_jabodebek'] as const) {
+          const mesh = meshes[kind]
+          if (mesh.instances.count === 0) continue
+          gl.bindVertexArray(mesh.vao)
+          gl.drawElementsInstanced(
+            gl.TRIANGLES,
+            mesh.indexCount,
+            gl.UNSIGNED_SHORT,
+            0,
+            mesh.instances.count,
+          )
+        }
+        for (const kind of LRT_CAR_KINDS) {
+          const mesh = carMeshes[kind]
+          if (mesh.instances.count === 0) continue
+          gl.bindVertexArray(mesh.vao)
+          gl.drawElementsInstanced(
+            gl.TRIANGLES,
+            mesh.indexCount,
+            gl.UNSIGNED_SHORT,
+            0,
+            mesh.instances.count,
+          )
+        }
+      }
+
+      /** Runs one 8-tap screen-space outline ring with the X-ray shader bound. */
+      const drawXrayRing = (
+        offsetLoc: WebGLUniformLocation | null,
+        borderPx: number,
+        drawPass: () => void,
+      ) => {
+        for (const [dx, dy] of XRAY_OUTLINE_DIRS) {
+          if (offsetLoc) {
+            gl.uniform2f(offsetLoc, dx * borderPx, dy * borderPx)
+          }
+          drawPass()
+        }
+      }
+
+      let hasUnselected = false
+      let unselectedUploaded = false
+
+      // Draw CS-style occluded silhouettes before normal body depth writes so only buildings trigger GREATER.
+      if (occludedOutline && resources.hasStencil) {
+        hasUnselected = uploadUnselectedBatches()
+        unselectedUploaded = true
+        if (selectedScratch.visible || hasUnselected) {
+          const pitchRad = map.getPitch() * DEG_TO_RAD
+          const centerOneMeter = meterInMercator(center.lat)
+          const lrtInteriorBiasMerc =
+            lrtElevationM > 0.01 ? 0.6 * centerOneMeter : 0
+          const lrtOutlineBiasMerc = (borderPx: number) =>
+            lrtElevationM > 0.01
+              ? Math.min(
+                  14,
+                  1.5 +
+                    (borderPx * meterPerPx * 1.35) /
+                      Math.max(0.2, Math.cos(pitchRad)),
+                ) * centerOneMeter
+              : 0
+
+          gl.clearStencil(0)
+          gl.stencilMask(0xff)
+          gl.clear(gl.STENCIL_BUFFER_BIT)
+          gl.enable(gl.STENCIL_TEST)
+          gl.colorMask(true, true, true, true)
+          gl.depthMask(false)
+          gl.depthFunc(gl.GREATER)
+          // EQUAL 0 with INCR guarantees each occluded pixel is shaded at most once across interiors and outline taps.
+          gl.stencilFunc(gl.EQUAL, 0, 0xff)
+          gl.stencilOp(gl.KEEP, gl.KEEP, gl.INCR)
+
+          gl.useProgram(resources.xrayProgram)
+          if (resources.xrayMatrixLoc) {
+            gl.uniformMatrix4fv(resources.xrayMatrixLoc, false, rteMatrix32)
+          }
+          if (resources.xrayViewportLoc) {
+            gl.uniform2f(resources.xrayViewportLoc, viewW, viewH)
+          }
+          if (resources.xrayCameraPosLoc) {
+            gl.uniform3fv(resources.xrayCameraPosLoc, cameraPos32)
+          }
+          if (resources.xrayNeonGlowLoc) {
+            gl.uniform1f(resources.xrayNeonGlowLoc, lighting.neonGlow)
+          }
+
+          if (selectedScratch.visible) {
+            const selectedIsLrt =
+              selectedScratch.kind === 'lrt' ||
+              selectedScratch.kind === 'lrt_jabodebek'
+            const drawSelectedXray =
+              selectedScratch.articulated && selectedCarCount > 0
+                ? drawSelectedCars
+                : () => {
+                    const mesh = meshes[selectedScratch.kind]
+                    gl.drawElementsInstanced(
+                      gl.TRIANGLES,
+                      mesh.indexCount,
+                      gl.UNSIGNED_SHORT,
+                      0,
+                      1,
+                    )
+                  }
+            if (!(selectedScratch.articulated && selectedCarCount > 0)) {
+              uploadSelectedSingle()
+            }
+            if (resources.xrayDepthBiasLoc) {
+              gl.uniform1f(
+                resources.xrayDepthBiasLoc,
+                selectedIsLrt ? lrtInteriorBiasMerc : 0,
+              )
+            }
+            if (resources.xrayOffsetLoc) {
+              gl.uniform2f(resources.xrayOffsetLoc, 0, 0)
+            }
+            if (resources.xrayAlphaScaleLoc) {
+              gl.uniform1f(resources.xrayAlphaScaleLoc, 0.16)
+            }
+            if (resources.xrayWhiteMixLoc) {
+              gl.uniform1f(resources.xrayWhiteMixLoc, 0.1)
+            }
+            drawSelectedXray()
+            if (resources.xrayDepthBiasLoc) {
+              gl.uniform1f(
+                resources.xrayDepthBiasLoc,
+                selectedIsLrt ? lrtOutlineBiasMerc(XRAY_SELECTED_BORDER_PX) : 0,
+              )
+            }
+            if (resources.xrayAlphaScaleLoc) {
+              gl.uniform1f(resources.xrayAlphaScaleLoc, 0.95)
+            }
+            if (resources.xrayWhiteMixLoc) {
+              gl.uniform1f(resources.xrayWhiteMixLoc, 0.14)
+            }
+            drawXrayRing(
+              resources.xrayOffsetLoc,
+              XRAY_SELECTED_BORDER_PX,
+              drawSelectedXray,
+            )
+            restoreOverwrittenUnselectedBuffers()
+          }
+
+          if (hasUnselected) {
+            const depthBiasLoc = resources.xrayDepthBiasLoc
+            const unselectedOutlineBias = lrtOutlineBiasMerc(
+              XRAY_UNSELECTED_BORDER_PX,
+            )
+            if (resources.xrayOffsetLoc) {
+              gl.uniform2f(resources.xrayOffsetLoc, 0, 0)
+            }
+            if (resources.xrayAlphaScaleLoc) {
+              gl.uniform1f(resources.xrayAlphaScaleLoc, 0.1)
+            }
+            if (resources.xrayWhiteMixLoc) {
+              gl.uniform1f(resources.xrayWhiteMixLoc, 0.05)
+            }
+            drawUnselectedXrayBatches(depthBiasLoc, 0, lrtInteriorBiasMerc)
+            if (resources.xrayAlphaScaleLoc) {
+              gl.uniform1f(resources.xrayAlphaScaleLoc, 0.85)
+            }
+            if (resources.xrayWhiteMixLoc) {
+              gl.uniform1f(resources.xrayWhiteMixLoc, 0.08)
+            }
+            drawXrayRing(
+              resources.xrayOffsetLoc,
+              XRAY_UNSELECTED_BORDER_PX,
+              () => {
+                drawUnselectedXrayBatches(
+                  depthBiasLoc,
+                  0,
+                  unselectedOutlineBias,
+                )
+              },
+            )
+          }
+
+          gl.disable(gl.STENCIL_TEST)
+          gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP)
+          gl.useProgram(resources.bodyProgram)
+        }
+      }
+
+      // Draw the selected vehicle first so its depth protects it from dimmed vehicles behind it.
+      if (selectedScratch.visible) {
+        if (selectedScratch.articulated && selectedCarCount > 0) {
+          if (isFading) {
+            // Depth prepass across all cars prevents X-ray blending between adjacent cars.
+            gl.colorMask(false, false, false, false)
+            gl.depthMask(true)
+            gl.depthFunc(gl.LEQUAL)
+            drawSelectedCars()
+            gl.colorMask(true, true, true, true)
+            gl.depthMask(false)
+            gl.depthFunc(gl.EQUAL)
+            drawSelectedCars()
+          } else {
+            gl.colorMask(true, true, true, true)
+            gl.depthMask(true)
+            gl.depthFunc(gl.LEQUAL)
+            drawSelectedCars()
+          }
+        } else {
+          const mesh = uploadSelectedSingle()
+          if (isFading) {
+            gl.colorMask(false, false, false, false)
+            gl.depthMask(true)
+            gl.depthFunc(gl.LEQUAL)
+            gl.drawElementsInstanced(
+              gl.TRIANGLES,
+              mesh.indexCount,
+              gl.UNSIGNED_SHORT,
+              0,
+              1,
+            )
+            gl.colorMask(true, true, true, true)
+            gl.depthMask(false)
+            gl.depthFunc(gl.EQUAL)
+            gl.drawElementsInstanced(
+              gl.TRIANGLES,
+              mesh.indexCount,
+              gl.UNSIGNED_SHORT,
+              0,
+              1,
+            )
+          } else {
+            gl.colorMask(true, true, true, true)
+            gl.depthMask(true)
+            gl.depthFunc(gl.LEQUAL)
+            gl.drawElementsInstanced(
+              gl.TRIANGLES,
+              mesh.indexCount,
+              gl.UNSIGNED_SHORT,
+              0,
+              1,
+            )
+          }
+        }
+      }
+
+      if (!unselectedUploaded) {
+        hasUnselected = uploadUnselectedBatches()
+      } else if (selectedScratch.visible) {
+        restoreOverwrittenUnselectedBuffers()
       }
 
       if (hasUnselected) {
@@ -3004,5 +3379,12 @@ export function createBus3DLayer(
     },
   }
 
-  return { layer, setSelected, setLighting, repaint, hitTestBalloon }
+  return {
+    layer,
+    setSelected,
+    setDimOpacity,
+    setLighting,
+    repaint,
+    hitTestBalloon,
+  }
 }

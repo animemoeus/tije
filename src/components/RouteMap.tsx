@@ -44,6 +44,7 @@ import type { SkyboxLayerHandle } from './SkyboxLayer'
 import { ChristmasSnow } from './ChristmasSnow'
 import { CompassControl } from './CompassControl'
 import { FullscreenControl } from './FullscreenControl'
+import { AttributionLinks, MapAttribution } from './MapAttribution'
 import { MapSearch } from './MapSearch'
 import { DevTimeSlider, MapModeControl } from './MapTimeControls'
 import { classifyVehicle } from './vehicleMeshes'
@@ -122,8 +123,11 @@ const GEOJSON_3D_THROTTLE_MS = 160
 const VIEWPORT_PAD_DEG = 0.005
 const PICKED_ROUTE_OPACITY = 0.85
 // While a bus is selected, everything except it and its route ahead fades to
-// these.
+// these. Follow mode keeps other vehicles clearer for surrounding context.
 const DIM_BUS_OPACITY = 0.15
+const DIM_BUS_3D_OPACITY = 0.25
+const FOLLOW_DIM_BUS_OPACITY = 0.45
+const FOLLOW_DIM_BUS_3D_OPACITY = 0.6
 // Bus stops show up from this zoom; there are thousands of them. BRT haltes
 // are few, so they show at every zoom.
 const BUS_STOP_ZOOM = 14
@@ -133,10 +137,14 @@ const HALTE_LABEL_ZOOM = 13
 // Max zoom and thresholds for automatic zoom-driven 3D pitch and buildings.
 const MAX_ZOOM = 19
 const MAX_PITCH = 85
-const ZOOM_3D_MIN_LAYER = 16
+// Worker checks minzoom against each tile's overscaledZ, while opacity/height stay 0 below ZOOM_3D_START.
+const ZOOM_3D_MIN_LAYER = 13
 const ZOOM_3D_EXTRUDE_FULL = 17.3
 const ZOOM_3D_FULL = 18.5
 const MAX_3D_PITCH = 55
+// Keep distant pitched tiles detailed enough to retain building geometry toward the horizon.
+const TILE_LOD_MAX_ZOOM_LEVELS = 5
+const TILE_LOD_COUNT_RATIO = 5
 // Low behind-the-bus third-person camera settings while following with heading on.
 const CHASE_BUS_ZOOM = 18.5
 const CHASE_PITCH = 72
@@ -1145,7 +1153,7 @@ export function RouteMap({
   const pitchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastGeoJson3DRef = useRef(0)
   const [searchOpen, setSearchOpen] = useState(false)
-  const [stopsVersion, setStopsVersion] = useState(0)
+  const [, setStopsVersion] = useState(0)
   const [stopsLoading, setStopsLoading] = useState(false)
   const openStopPopupRef = useRef<((stop: Stop) => void) | null>(null)
   const onRoutesChangeRef = useRef(onRoutesChange)
@@ -1258,7 +1266,9 @@ export function RouteMap({
         selectedBusId: selectedBusRef.current,
         hasPickedRoutes: pickedRef.current.size > 0,
         pickedRouteOpacity: PICKED_ROUTE_OPACITY,
-        dimBusOpacity: DIM_BUS_OPACITY,
+        dimBusOpacity: followBusRef.current
+          ? FOLLOW_DIM_BUS_OPACITY
+          : DIM_BUS_OPACITY,
         bus3DZoom: VEHICLE_3D_ZOOM,
       })
       bus3DRef.current?.setLighting(palette.bus3d)
@@ -1872,6 +1882,12 @@ export function RouteMap({
 
         // Subtle KRL/MRT/LRT rail overlay below 3D buildings when the basemap lacks native rail layers.
         if (hasOpenMapTiles) {
+          // No effect at pitch 0; keeps distant pitched tiles at >= z14 buildings in 3D chase mode.
+          m.setSourceTileLodParams(
+            TILE_LOD_MAX_ZOOM_LEVELS,
+            TILE_LOD_COUNT_RATIO,
+            'openmaptiles',
+          )
           if (!m.getLayer('railway')) {
             m.addLayer(
               {
@@ -2532,7 +2548,12 @@ export function RouteMap({
               }
             },
           },
-          { dimOpacity: 0.25 },
+          {
+            dimOpacity: followBusRef.current
+              ? FOLLOW_DIM_BUS_3D_OPACITY
+              : DIM_BUS_3D_OPACITY,
+            occludedOutline: true,
+          },
         )
         bus3D.setSelected(selectedBusRef.current)
         bus3D.setLighting(initialPalette.bus3d)
@@ -2629,7 +2650,9 @@ export function RouteMap({
           selectedBusId: selectedBusRef.current,
           hasPickedRoutes: pickedRef.current.size > 0,
           pickedRouteOpacity: PICKED_ROUTE_OPACITY,
-          dimBusOpacity: DIM_BUS_OPACITY,
+          dimBusOpacity: followBusRef.current
+            ? FOLLOW_DIM_BUS_OPACITY
+            : DIM_BUS_OPACITY,
           bus3DZoom: VEHICLE_3D_ZOOM,
         })
         setReady(true)
@@ -3475,9 +3498,13 @@ export function RouteMap({
   useEffect(() => {
     const m = map.current
     if (!m || !ready) return
+    const busDimOpacity = followBus ? FOLLOW_DIM_BUS_OPACITY : DIM_BUS_OPACITY
+    const bus3DDimOpacity = followBus
+      ? FOLLOW_DIM_BUS_3D_OPACITY
+      : DIM_BUS_3D_OPACITY
     const on: ExpressionSpecification = ['==', ['get', 'no'], selectedBus ?? '']
     const dim: number | ExpressionSpecification = selectedBus
-      ? ['case', on, 1, DIM_BUS_OPACITY]
+      ? ['case', on, 1, busDimOpacity]
       : 1
     const hasPick = picked.size > 0
     applyRouteAndBusGlow(m, paletteRef.current, {
@@ -3485,7 +3512,7 @@ export function RouteMap({
       selectedBusId: selectedBus,
       hasPickedRoutes: hasPick,
       pickedRouteOpacity: PICKED_ROUTE_OPACITY,
-      dimBusOpacity: DIM_BUS_OPACITY,
+      dimBusOpacity: busDimOpacity,
       bus3DZoom: VEHICLE_3D_ZOOM,
     })
     if (m.getLayer('picked-route-arrows')) {
@@ -3513,6 +3540,7 @@ export function RouteMap({
     )
     m.setFilter('bus-ping', selectedBus ? on : null)
     bus3DRef.current?.setSelected(selectedBus)
+    bus3DRef.current?.setDimOpacity(bus3DDimOpacity)
     m.setPaintProperty('buses', 'circle-stroke-opacity', dim)
     m.setPaintProperty(
       'bus-badge',
@@ -3533,7 +3561,7 @@ export function RouteMap({
     m.setLayoutProperty('buses-hit', 'circle-sort-key', sortKey)
     m.setLayoutProperty('bus-heading', 'symbol-sort-key', sortKey)
     m.setLayoutProperty('bus-badge', 'symbol-sort-key', sortKey)
-  }, [selectedBus, picked.size, ready])
+  }, [selectedBus, followBus, picked.size, ready])
 
   // Frame the newly selected bus and its route ahead once per selection change.
   useEffect(() => {
@@ -3753,7 +3781,9 @@ export function RouteMap({
             selectedBusId: selectedBusRef.current,
             hasPickedRoutes: pickedRef.current.size > 0,
             pickedRouteOpacity: PICKED_ROUTE_OPACITY,
-            dimBusOpacity: DIM_BUS_OPACITY,
+            dimBusOpacity: followBusRef.current
+              ? FOLLOW_DIM_BUS_OPACITY
+              : DIM_BUS_OPACITY,
             bus3DZoom: VEHICLE_3D_ZOOM,
           })
         }
@@ -3907,6 +3937,16 @@ export function RouteMap({
     setSelectedBus(null)
     onRoutesChangeRef.current([routeCode])
   }
+
+  /** Clears all active route filters from search or mobile filter chips. */
+  const handleClearSearchRoutes = () => {
+    onRoutesChange([])
+  }
+
+  const pickedRouteItems = useMemo(
+    () => routeList.filter((r) => picked.has(r.route_code)),
+    [routeList, picked],
+  )
 
   const focus =
     'outline-none focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]'
@@ -4440,40 +4480,21 @@ export function RouteMap({
                 Status layanan
               </a>
             </p>
-            <p className="m-0 text-xs leading-relaxed text-[var(--ink-soft)] [&_a]:text-[var(--ink-soft)] [&_a:hover]:text-[var(--ink)]">
-              <a
-                target="_blank"
-                rel="noopener noreferrer"
-                href="https://maplibre.org/"
-              >
-                MapLibre
-              </a>{' '}
-              ·{' '}
-              <a
-                target="_blank"
-                rel="noopener noreferrer"
-                href="https://openfreemap.org/"
-              >
-                OpenFreeMap
-              </a>{' '}
-              ·{' '}
-              <a
-                target="_blank"
-                rel="noopener noreferrer"
-                href="https://www.openmaptiles.org/"
-              >
-                ©&nbsp;OpenMapTiles
-              </a>{' '}
-              · Data dari{' '}
-              <a
-                target="_blank"
-                rel="noopener noreferrer"
-                href="https://www.openstreetmap.org/copyright"
-              >
-                OpenStreetMap
-              </a>
+            <p className="m-0 text-xs leading-relaxed text-[var(--ink-soft)] md:hidden [&_a]:text-[var(--ink-soft)] [&_a:hover]:text-[var(--ink)]">
+              <AttributionLinks variant="transjakarta" />
             </p>
           </footer>
+        </div>
+        <div
+          style={wide ? { width: sidebarWidth } : undefined}
+          className="hidden shrink-0 border-t border-[var(--line)] bg-[var(--surface)] px-6 py-2.5 md:block"
+        >
+          <p
+            aria-label="Atribusi peta dan data"
+            className="m-0 text-[11px] leading-snug text-[var(--ink-soft)] [&_a]:text-[var(--ink-soft)] [&_a:hover]:text-[var(--ink)] [&_a:focus-visible]:text-[var(--ink)]"
+          >
+            <AttributionLinks variant="transjakarta" />
+          </p>
         </div>
       </aside>
 
@@ -4506,6 +4527,22 @@ export function RouteMap({
           onToggle={handleToggleSidebar}
         />
         {christmas && <ChristmasSnow />}
+        {sidebarHidden && <MapAttribution variant="transjakarta" />}
+        <MapSearch
+          open={searchOpen}
+          wide={wide}
+          dark={palette.uiTone === 'dark'}
+          onOpen={() => setSearchOpen(true)}
+          onClose={() => setSearchOpen(false)}
+          routes={routeList}
+          perRoute={perRoute}
+          pickedRoutes={pickedRouteItems}
+          onClearRoutes={handleClearSearchRoutes}
+          stops={stopsRef.current}
+          stopsLoading={stopsLoading}
+          onSelectRoute={handleSelectSearchRoute}
+          onSelectStop={handleSelectSearchStop}
+        />
         {selectedBus && (
           <BusInfo
             busNo={selectedBus}
@@ -4579,62 +4616,104 @@ export function RouteMap({
       </div>
 
       {/* Search, stop layer toggle, and map time mode selector under the top bar. */}
-      <div className="fade-in absolute left-3 top-[calc(env(safe-area-inset-top)+4.5rem)] z-10 flex max-w-[calc(100%-4.75rem)] flex-wrap items-center gap-2 md:left-auto md:right-6 md:top-[5.25rem] md:max-w-none md:flex-nowrap">
-        <div className="order-last md:order-first">
+      <div className="fade-in pointer-events-none absolute inset-x-3 top-[calc(env(safe-area-inset-top)+4.5rem)] z-10 flex items-start justify-between gap-2 md:left-auto md:right-6 md:top-[5.25rem]">
+        <div className="pointer-events-auto flex min-w-0 flex-wrap items-center gap-2 md:hidden">
+          <button
+            type="button"
+            data-keep-bus-info=""
+            aria-label="Cari halte atau rute"
+            onClick={() => setSearchOpen(true)}
+            className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--surface)] px-4 text-sm font-semibold text-[var(--ink)] shadow-[var(--shadow)] transition-colors duration-150 hover:bg-[var(--field)] ${focus}`}
+          >
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              className="h-4 w-4"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2.5}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+            Cari
+          </button>
+          {pickedRouteItems.length > 0 && (
+            <button
+              type="button"
+              data-keep-bus-info=""
+              aria-label={
+                pickedRouteItems.length === 1
+                  ? `Hapus filter rute ${pickedRouteItems[0].route_code}`
+                  : 'Hapus semua filter rute'
+              }
+              onClick={handleClearSearchRoutes}
+              className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--accent-soft)] pl-2 pr-3 text-xs font-bold text-[var(--accent-on-soft)] shadow-[var(--shadow)] transition-[filter] duration-150 hover:brightness-95 ${focus}`}
+            >
+              {pickedRouteItems.length === 1 ? (
+                <span
+                  className="min-w-6 rounded-full px-1.5 text-center text-xs font-bold leading-6 tabular-nums"
+                  style={resolveRouteBadgeColors(
+                    pickedRouteItems[0].route_color,
+                    pickedRouteItems[0].route_text_color,
+                    palette.uiTone === 'dark',
+                    '5f6368',
+                  )}
+                >
+                  {pickedRouteItems[0].route_code}
+                </span>
+              ) : (
+                <span className="whitespace-nowrap pl-1 text-sm tabular-nums">
+                  {pickedRouteItems.length} rute
+                </span>
+              )}
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 24 24"
+                className="h-4 w-4 shrink-0"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2.5}
+                strokeLinecap="round"
+              >
+                <path d="M6 6l12 12M18 6 6 18" />
+              </svg>
+            </button>
+          )}
+        </div>
+        <div className="pointer-events-auto ml-auto flex shrink-0 items-center gap-2">
           <MapModeControl
             mode={mapMode}
             phaseLabel={phase.label}
             isDark={palette.uiTone === 'dark'}
             onModeChange={handleMapModeChange}
+            align="right"
           />
-        </div>
-        <button
-          type="button"
-          data-keep-bus-info=""
-          aria-label="Cari halte atau rute"
-          onClick={() => setSearchOpen(true)}
-          className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--surface)] px-4 text-sm font-semibold text-[var(--ink)] shadow-[var(--shadow)] transition-colors duration-150 hover:bg-[var(--field)] md:h-10 ${focus}`}
-        >
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 24 24"
-            className="h-4 w-4"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={2.5}
-            strokeLinecap="round"
-            strokeLinejoin="round"
+          <button
+            type="button"
+            data-keep-bus-info=""
+            aria-pressed={showStops}
+            aria-label={showStops ? 'Sembunyikan halte' : 'Tampilkan halte'}
+            title={showStops ? 'Sembunyikan halte' : 'Tampilkan halte'}
+            onClick={() => onShowStopsChange(!showStops)}
+            className={`flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full shadow-[var(--shadow)] transition-colors duration-150 md:h-10 md:w-10 ${showStops ? 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]' : 'bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--field)]'} ${focus}`}
           >
-            <circle cx="11" cy="11" r="7" />
-            <path d="m20 20-3.5-3.5" />
-          </svg>
-          Cari
-        </button>
-        <button
-          type="button"
-          data-keep-bus-info=""
-          aria-pressed={showStops}
-          onClick={() => onShowStopsChange(!showStops)}
-          className={`flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-4 text-sm font-semibold shadow-[var(--shadow)] transition-colors duration-150 md:h-10 ${showStops ? 'bg-[var(--accent-soft)] text-[var(--accent-on-soft)]' : 'bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--field)]'} ${focus}`}
-        >
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 24 24"
-            className="h-4 w-4"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={2.5}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            {showStops ? (
-              <path d="m5 12 5 5 9-10" />
-            ) : (
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              className="h-[18px] w-[18px]"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
               <path d="M12 21v-8m0 0a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9Z" />
-            )}
-          </svg>
-          Halte
-        </button>
+            </svg>
+          </button>
+        </div>
       </div>
 
       {/* Desktop zoom, Google Maps style: one rounded column of + and −.
@@ -4775,29 +4854,11 @@ export function RouteMap({
         onResetNorth={handleCompassResetNorth}
       />
 
-      {/* Quick search dialog for routes and stops. */}
-      <MapSearch
-        key={stopsVersion}
-        open={searchOpen}
-        dark={palette.uiTone === 'dark'}
-        onClose={() => setSearchOpen(false)}
-        routes={routeList}
-        perRoute={perRoute}
-        stops={stopsRef.current}
-        stopsLoading={stopsLoading}
-        onSelectRoute={handleSelectSearchRoute}
-        onSelectStop={handleSelectSearchStop}
-      />
-
       {/* Snackbar: centred above the locate button or compact bus bar on
           phones, left of the bottom-right buttons from md up. */}
       <p
         role="status"
-        className={`pointer-events-none absolute inset-x-3 z-20 m-0 flex justify-center md:bottom-6 md:left-auto md:right-[9.25rem] md:max-w-sm md:justify-end ${
-          !wide && selectedBus && !busSheetOpen && tab === 'map'
-            ? 'bottom-[calc(4rem+env(safe-area-inset-bottom)+8.5rem)]'
-            : 'bottom-[calc(4rem+env(safe-area-inset-bottom)+4.5rem)]'
-        }`}
+        className="pointer-events-none absolute inset-x-3 bottom-[calc(4rem+env(safe-area-inset-bottom)+8.5rem)] z-20 m-0 flex justify-center md:bottom-6 md:left-auto md:right-[9.25rem] md:max-w-sm md:justify-end"
       >
         {notice && (
           <span className="fade-in rounded-lg bg-[#303134] px-4 py-3 text-sm font-medium text-white shadow-[var(--shadow)]">
