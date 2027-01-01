@@ -7,7 +7,7 @@ export type SearchRouteItem = {
   route_name: string
   route_color: string
   route_text_color: string
-  mode?: 'tj' | 'lrt' | 'mrt'
+  mode?: 'tj' | 'lrt' | 'mrt' | 'krl' | 'whoosh'
 }
 
 export type SearchStopItem = {
@@ -99,7 +99,8 @@ function filterStops(
         halte:
           s.type === 'halte' ||
           s.type === 'lrt_station' ||
-          s.type === 'mrt_station',
+          s.type === 'mrt_station' ||
+          s.type === 'train_station',
         stop: s,
       })
     }
@@ -415,7 +416,10 @@ export function MapSearch({
                 </span>
                 <span className="shrink-0 text-xs font-medium tabular-nums text-[var(--ink-soft)]">
                   {buses}{' '}
-                  {route.mode === 'lrt' || route.mode === 'mrt'
+                  {route.mode === 'lrt' ||
+                  route.mode === 'mrt' ||
+                  route.mode === 'krl' ||
+                  route.mode === 'whoosh'
                     ? 'kereta'
                     : 'bus'}
                 </span>
@@ -436,9 +440,16 @@ export function MapSearch({
             const isHalte = stop.type === 'halte'
             const isLrt = stop.type === 'lrt_station'
             const isMrt = stop.type === 'mrt_station'
-            const mrtBadge = isMrt
+            const isTrain = stop.type === 'train_station'
+            const isWhoosh =
+              isTrain && (stop.operator ?? '').toLowerCase().includes('whoosh')
+            const railBadge = isMrt
               ? resolveRouteBadgeColors('CA2047', 'FFFFFF', dark)
-              : undefined
+              : isWhoosh
+                ? resolveRouteBadgeColors('C7202B', 'FFFFFF', dark)
+                : isTrain
+                  ? resolveRouteBadgeColors('E3222B', 'FFFFFF', dark)
+                  : undefined
             const mrtElevation =
               stop.elevation === 'elevated'
                 ? ' · Layang'
@@ -461,9 +472,9 @@ export function MapSearch({
               >
                 <span
                   aria-hidden="true"
-                  style={mrtBadge}
+                  style={railBadge}
                   className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
-                    isMrt
+                    railBadge
                       ? ''
                       : isLrt
                         ? dark
@@ -474,7 +485,17 @@ export function MapSearch({
                           : 'border border-[var(--line)] bg-[var(--field)] text-[var(--ink-soft)]'
                   }`}
                 >
-                  {isMrt ? 'M' : isLrt ? 'L' : isHalte ? 'H' : 'B'}
+                  {isMrt
+                    ? 'M'
+                    : isWhoosh
+                      ? 'W'
+                      : isTrain
+                        ? 'K'
+                        : isLrt
+                          ? 'L'
+                          : isHalte
+                            ? 'H'
+                            : 'B'}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-sm font-semibold">
@@ -483,9 +504,13 @@ export function MapSearch({
                   <span className="block text-xs text-[var(--ink-soft)]">
                     {isMrt
                       ? `Stasiun MRT · ${stop.operator || 'MRT Jakarta'}${mrtElevation}`
-                      : isLrt
-                        ? `Stasiun LRT · ${stop.operator || `${stop.routes.length} koridor`}`
-                        : `${isHalte ? 'Halte BRT' : 'Halte bus'} · ${stop.routes.length} rute`}
+                      : isWhoosh
+                        ? `Stasiun Whoosh · ${stop.operator || 'Whoosh'}`
+                        : isTrain
+                          ? `Stasiun KRL · ${stop.operator || 'KRL Commuter Line'}`
+                          : isLrt
+                            ? `Stasiun LRT · ${stop.operator || `${stop.routes.length} koridor`}`
+                            : `${isHalte ? 'Halte BRT' : 'Halte bus'} · ${stop.routes.length} rute`}
                   </span>
                 </span>
               </button>
@@ -504,8 +529,8 @@ export function MapSearch({
 
       {!trimmed && (
         <p className="m-0 border-t border-[var(--line)] px-3 pb-2 pt-3 text-xs text-[var(--ink-soft)]">
-          Ketik nama halte/stasiun (misalnya Tosari, Velodrome, Bundaran HI)
-          atau kode rute (misalnya 1, BK, M1, JAK.43B).
+          Ketik nama halte/stasiun (misalnya Tosari, Manggarai, Bundaran HI)
+          atau kode rute (misalnya 1, CIK, M1, BK, WHOOSH).
         </p>
       )}
     </div>

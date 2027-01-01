@@ -4,16 +4,16 @@ export const OG_IMAGE_URL = `${SITE_URL}/og-image.png`
 export const OG_IMAGE_WIDTH = '1200'
 export const OG_IMAGE_HEIGHT = '630'
 export const OG_IMAGE_ALT =
-  'Peta live Tije menampilkan rute bus Transjakarta serta koridor MRT Jakarta dan LRT Jakarta/Jabodebek lengkap dengan posisi kendaraan dan detail perjalanan'
+  'Peta live Tije menampilkan rute bus Transjakarta serta koridor MRT Jakarta, LRT Jakarta/Jabodebek, KRL Commuter Line, dan Whoosh lengkap dengan posisi kendaraan dan detail perjalanan'
 
 export const DEFAULT_TITLE =
-  'Transjakarta, MRT & LRT Live – Lacak Bus dan Kereta Real-Time | Tije'
+  'Transjakarta, MRT, LRT & Kereta Api Live – Lacak Bus dan Kereta Real-Time | Tije'
 export const DEFAULT_OG_TITLE =
-  'Transjakarta, MRT & LRT Live – Lacak Bus dan Kereta Real-Time'
+  'Transjakarta, MRT, LRT & Kereta Api Live – Lacak Bus dan Kereta Real-Time'
 export const DEFAULT_DESCRIPTION =
-  'Lacak posisi bus Transjakarta (BRT, Integrasi, Mikrotrans) serta estimasi posisi MRT Jakarta (M1), LRT Jakarta, dan LRT Jabodebek dalam satu peta Jakarta, lengkap dengan jalur, halte, stasiun, dan ETA.'
+  'Lacak posisi bus Transjakarta (BRT, Integrasi, Mikrotrans) serta estimasi posisi MRT Jakarta (M1), LRT Jakarta, LRT Jabodebek, KRL Commuter Line, dan Whoosh dalam satu peta, lengkap dengan jalur, halte, stasiun, dan ETA.'
 export const DEFAULT_OG_DESCRIPTION =
-  'Pantau bus Transjakarta serta MRT Jakarta (M1), LRT Jakarta, dan LRT Jabodebek dalam satu peta Jakarta, lengkap dengan jalur, halte, stasiun, dan estimasi kedatangan.'
+  'Pantau bus Transjakarta serta MRT Jakarta (M1), LRT Jakarta, LRT Jabodebek, KRL Commuter Line, dan Whoosh dalam satu peta, lengkap dengan jalur, halte, stasiun, dan estimasi kedatangan.'
 
 // Keep in sync with DEFAULT_TYPES in src/api.ts.
 const DEFAULT_TYPE_PARAM = 'BRT,Angkutan Umum Integrasi'
@@ -136,9 +136,9 @@ export function buildStructuredData(): string {
         ],
         featureList: [
           'Pelacakan posisi bus Transjakarta real-time di peta Jakarta',
-          'Estimasi posisi MRT Jakarta (M1), LRT Jakarta (LRTJ), dan LRT Jabodebek (BK, CB) berbasis jadwal GTFS dan kalibrasi PID Kemenhub',
-          'Filter layanan BRT, Angkutan Umum Integrasi, Mikrotrans, Transjabodetabek, Royaltrans, Rusun, Bus Wisata, MRT Jakarta, LRT Jakarta, dan LRT Jabodebek',
-          'Pencarian halte, stasiun MRT/LRT, kode rute, serta estimasi kedatangan stasiun',
+          'Estimasi posisi MRT Jakarta (M1), LRT Jakarta (LRTJ), LRT Jabodebek (BK, CB), KRL Commuter Line (BOG, NAM, CIK, RAN, TAN, TP), dan Whoosh berbasis jadwal GTFS dan kalibrasi PID Kemenhub',
+          'Filter layanan BRT, Angkutan Umum Integrasi, Mikrotrans, Transjabodetabek, Royaltrans, Rusun, Bus Wisata, MRT Jakarta, LRT Jakarta, LRT Jabodebek, KRL Commuter Line, dan Whoosh',
+          'Pencarian halte, stasiun MRT/LRT/KRL/Whoosh, kode rute, serta estimasi kedatangan stasiun',
         ],
       },
     ],

@@ -1,6 +1,13 @@
 /** Archetype keys for procedural 3D transit vehicle meshes. */
 export type VehicleKind =
-  'brt' | 'bus' | 'mikrotrans' | 'lrt' | 'lrt_jabodebek' | 'mrt'
+  | 'brt'
+  | 'bus'
+  | 'mikrotrans'
+  | 'lrt'
+  | 'lrt_jabodebek'
+  | 'mrt'
+  | 'krl'
+  | 'whoosh'
 
 /** Archetype keys for individual articulated LRT car meshes. */
 export type LrtCarKind = 'lrt_car_front' | 'lrt_car_mid' | 'lrt_car_rear'
@@ -1853,10 +1860,28 @@ function buildMrtMesh(): VehicleMeshData {
   return buildLrtConsistMesh(6, 9.6, 2.9, 3.65)
 }
 
+/** Builds an eight-car KRL Commuter Line train consist. */
+function buildKrlMesh(): VehicleMeshData {
+  return buildLrtConsistMesh(8, 9.6, 2.95, 3.85)
+}
+
+/** Builds an eight-car Whoosh high-speed train consist with wider CR400AF proportions. */
+function buildWhooshMesh(): VehicleMeshData {
+  return buildLrtConsistMesh(8, 9.6, 3.36, 4.05)
+}
+
+const KRL_ROUTE_CODES = new Set(['BOG', 'NAM', 'CIK', 'RAN', 'TAN', 'TP'])
+
 /** Maps an API bus type and route code to its 3D vehicle archetype. */
 export function classifyVehicle(type: string, routeCode: string): VehicleKind {
   const kind = type.trim().toUpperCase()
   const code = routeCode.trim().toUpperCase()
+  if (kind === 'WHOOSH' || code === 'WHOOSH') {
+    return 'whoosh'
+  }
+  if (kind === 'KRL' || kind === 'KERETA API' || KRL_ROUTE_CODES.has(code)) {
+    return 'krl'
+  }
   if (kind === 'MRT' || code === 'M1') {
     return 'mrt'
   }
@@ -1885,6 +1910,8 @@ export function getVehicleMeshes(): Record<VehicleKind, VehicleMeshData> {
       lrt: buildLrtMesh(),
       lrt_jabodebek: buildLrtJabodebekMesh(),
       mrt: buildMrtMesh(),
+      krl: buildKrlMesh(),
+      whoosh: buildWhooshMesh(),
     }
   }
   return cachedMeshes

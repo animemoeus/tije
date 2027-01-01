@@ -130,6 +130,8 @@ const VEHICLE_KINDS: Array<VehicleKind> = [
   'lrt',
   'lrt_jabodebek',
   'mrt',
+  'krl',
+  'whoosh',
 ]
 const LRT_CAR_KINDS: Array<LrtCarKind> = [
   'lrt_car_front',
@@ -2435,10 +2437,16 @@ export function createBus3DLayer(
           const oneMeter = meterInMercator(lat)
           const scale = oneMeter * visualScale
           const isRail =
+            kind === 'lrt' ||
+            kind === 'lrt_jabodebek' ||
+            kind === 'mrt' ||
+            kind === 'krl' ||
+            kind === 'whoosh'
+          const isElevatedRail =
             kind === 'lrt' || kind === 'lrt_jabodebek' || kind === 'mrt'
           const factor = Math.max(
             0,
-            Math.min(1, elevationFactor ?? (isRail ? 1 : 0)),
+            Math.min(1, elevationFactor ?? (isElevatedRail ? 1 : 0)),
           )
           const effectiveElevationM = isRail ? lrtElevationM * factor : 0
           // Real-world viaduct elevation is never multiplied by visualScale so wheels stay on the deck.
@@ -2991,9 +2999,28 @@ export function createBus3DLayer(
       ) => {
         if (depthBiasLoc) gl.uniform1f(depthBiasLoc, groundBiasMerc)
         for (const kind of VEHICLE_KINDS) {
-          if (kind === 'lrt' || kind === 'lrt_jabodebek' || kind === 'mrt') {
+          if (
+            kind === 'lrt' ||
+            kind === 'lrt_jabodebek' ||
+            kind === 'mrt' ||
+            kind === 'krl' ||
+            kind === 'whoosh'
+          ) {
             continue
           }
+          const mesh = meshes[kind]
+          if (mesh.instances.count === 0) continue
+          gl.bindVertexArray(mesh.vao)
+          gl.drawElementsInstanced(
+            gl.TRIANGLES,
+            mesh.indexCount,
+            gl.UNSIGNED_SHORT,
+            0,
+            mesh.instances.count,
+          )
+        }
+        // At-grade KRL and Whoosh trains use ground depth bias, while LRT/MRT use elevated bias.
+        for (const kind of ['krl', 'whoosh'] as const) {
           const mesh = meshes[kind]
           if (mesh.instances.count === 0) continue
           gl.bindVertexArray(mesh.vao)
