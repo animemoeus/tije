@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from 'react'
+import { memo, useCallback, useEffect, useRef } from 'react'
 import type { RefObject } from 'react'
 
 type WebkitDocument = Document & {
@@ -75,7 +75,7 @@ function exitDocumentFullscreen(): Promise<void> {
  * Floating desktop button that toggles fullscreen mode for the map container.
  * Uses the Fullscreen API when available and falls back to parent layout state.
  */
-export function FullscreenControl({
+export const FullscreenControl = memo(function FullscreenControl({
   targetRef,
   active,
   onActiveChange,
@@ -258,4 +258,4 @@ export function FullscreenControl({
       </svg>
     </button>
   )
-}
+})

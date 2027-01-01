@@ -976,6 +976,56 @@ const DARK_CHRISTMAS = {
 }
 
 const lastAppliedTone = new WeakMap<MlMap, UiTone>()
+const styleValueCache = new WeakMap<MlMap, Map<string, string>>()
+
+/** Returns the per-map style property cache, creating it on first use. */
+function getStyleCache(map: MlMap): Map<string, string> {
+  let cache = styleValueCache.get(map)
+  if (!cache) {
+    cache = new Map()
+    styleValueCache.set(map, cache)
+  }
+  return cache
+}
+
+/** Converts a MapLibre paint or layout value into a comparable cache key. */
+function serializeStyleValue(value: unknown): string {
+  return typeof value === 'string' || typeof value === 'number'
+    ? String(value)
+    : JSON.stringify(value)
+}
+
+/** Applies a paint property only when its serialized value differs from the cached entry. */
+function setCachedPaint(
+  map: MlMap,
+  cache: Map<string, string>,
+  layerId: string,
+  prop: Parameters<MlMap['setPaintProperty']>[1],
+  value: unknown,
+): void {
+  if (!map.getLayer(layerId)) return
+  const key = `p:${layerId}:${String(prop)}`
+  const next = serializeStyleValue(value)
+  if (cache.get(key) === next) return
+  cache.set(key, next)
+  map.setPaintProperty(layerId, prop, value as never)
+}
+
+/** Applies a layout property only when its serialized value differs from the cached entry. */
+function setCachedLayout(
+  map: MlMap,
+  cache: Map<string, string>,
+  layerId: string,
+  prop: Parameters<MlMap['setLayoutProperty']>[1],
+  value: unknown,
+): void {
+  if (!map.getLayer(layerId)) return
+  const key = `l:${layerId}:${String(prop)}`
+  const next = serializeStyleValue(value)
+  if (cache.get(key) === next) return
+  cache.set(key, next)
+  map.setLayoutProperty(layerId, prop, value as never)
+}
 
 /** Reads the saved map mode from localStorage, falling back to legacy tije.theme or day mode. */
 export function getSavedMapMode(): MapMode {
@@ -1284,14 +1334,13 @@ export function applyRouteAndBusGlow(
     bus3DZoom = [15.3, 16.0],
   } = options
   const isDark = palette.uiTone === 'dark'
+  const cache = getStyleCache(map)
   const setPaint = (
     layerId: string,
     prop: Parameters<MlMap['setPaintProperty']>[1],
     value: unknown,
   ) => {
-    if (map.getLayer(layerId)) {
-      map.setPaintProperty(layerId, prop, value as never)
-    }
+    setCachedPaint(map, cache, layerId, prop, value)
   }
 
   setPaint('roads-night-glow', 'line-color', palette.roadGlowColor)
@@ -1302,7 +1351,10 @@ export function applyRouteAndBusGlow(
     : hasPickedRoutes
       ? Math.min(0.58, palette.routeGlowOpacity * 1.75)
       : palette.routeGlowOpacity
-  setPaint('routes-glow', 'line-opacity', routeGlowOpacity)
+  // Bypass the cache because RouteMap directly resets route opacity to 0 while reloading.
+  if (map.getLayer('routes-glow')) {
+    map.setPaintProperty('routes-glow', 'line-opacity', routeGlowOpacity)
+  }
 
   setPaint('routes-casing', 'line-color', palette.markerRim)
   setPaint(
@@ -1311,17 +1363,19 @@ export function applyRouteAndBusGlow(
     hasPickedRoutes && !hasSelectedBus ? (isDark ? 0.45 : 0.85) : 0,
   )
 
-  setPaint(
-    'routes',
-    'line-opacity',
-    hasSelectedBus
-      ? palette.dimRouteOpacity
-      : hasPickedRoutes
-        ? isDark
-          ? Math.max(pickedRouteOpacity, 0.92)
-          : pickedRouteOpacity
-        : palette.routeOpacity,
-  )
+  if (map.getLayer('routes')) {
+    map.setPaintProperty(
+      'routes',
+      'line-opacity',
+      hasSelectedBus
+        ? palette.dimRouteOpacity
+        : hasPickedRoutes
+          ? isDark
+            ? Math.max(pickedRouteOpacity, 0.92)
+            : pickedRouteOpacity
+          : palette.routeOpacity,
+    )
+  }
 
   setPaint('route-ahead-glow', 'line-opacity', palette.focusGlowOpacity)
   setPaint('route-ahead-casing', 'line-color', palette.markerRim)
@@ -1371,14 +1425,20 @@ export function applyMapTimePalette(
   palette: MapTimePalette,
   options: MapPaletteOptions,
 ): void {
+  const cache = getStyleCache(map)
   const setPaint = (
     layerId: string,
     prop: Parameters<MlMap['setPaintProperty']>[1],
     value: unknown,
   ) => {
-    if (map.getLayer(layerId)) {
-      map.setPaintProperty(layerId, prop, value as never)
-    }
+    setCachedPaint(map, cache, layerId, prop, value)
+  }
+  const setLayout = (
+    layerId: string,
+    prop: Parameters<MlMap['setLayoutProperty']>[1],
+    value: unknown,
+  ) => {
+    setCachedLayout(map, cache, layerId, prop, value)
   }
 
   setPaint('background', 'background-color', palette.background)
@@ -1544,36 +1604,16 @@ export function applyMapTimePalette(
     setPaint('next-stop-ring', 'circle-color', colorExpr)
     setPaint('next-stop-ring', 'circle-stroke-color', colorExpr)
     setPaint('next-stop-dot', 'circle-stroke-color', colorExpr)
-    if (map.getLayer('bus-heading')) {
-      map.setLayoutProperty(
-        'bus-heading',
-        'icon-image',
-        busHeadingIconExpr(palette.uiTone),
-      )
-    }
-    if (map.getLayer('bus-badge')) {
-      map.setLayoutProperty(
-        'bus-badge',
-        'icon-image',
-        busBadgeIconExpr(palette.uiTone),
-      )
-    }
-    if (map.getLayer('picked-route-arrows')) {
-      map.setLayoutProperty(
-        'picked-route-arrows',
-        'icon-image',
-        palette.uiTone === 'dark'
-          ? 'route-chevron-dark'
-          : 'route-chevron-light',
-      )
-    }
-    if (map.getLayer('route-arrows')) {
-      map.setLayoutProperty('route-arrows', 'icon-image', 'route-chevron-light')
-    }
+    setLayout('bus-heading', 'icon-image', busHeadingIconExpr(palette.uiTone))
+    setLayout('bus-badge', 'icon-image', busBadgeIconExpr(palette.uiTone))
+    setLayout(
+      'picked-route-arrows',
+      'icon-image',
+      palette.uiTone === 'dark' ? 'route-chevron-dark' : 'route-chevron-light',
+    )
+    setLayout('route-arrows', 'icon-image', 'route-chevron-light')
     for (const id of ROAD_SHIELD_LAYERS) {
-      if (map.getLayer(id)) {
-        map.setLayoutProperty(id, 'visibility', 'none')
-      }
+      setLayout(id, 'visibility', 'none')
     }
   }
 }

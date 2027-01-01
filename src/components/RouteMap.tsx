@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import type {
   ExpressionSpecification,
@@ -39,7 +47,6 @@ import {
 } from '#/mapTime'
 import type { MapMode } from '#/mapTime'
 import { applyDocumentTheme, isChristmasSeason } from '#/season'
-import { DiscussionEmbed } from 'disqus-react'
 import { BusInfo } from './BusInfo'
 import type { FollowCameraMode } from './BusInfo'
 import { LrtTrainInfo } from './LrtTrainInfo'
@@ -86,15 +93,13 @@ import type {
   TrackMetric,
   TrainFeature,
 } from './lrtLayer'
-import { createSkyboxLayer, skyboxPaletteFromMapTime } from './SkyboxLayer'
 import type { SkyboxLayerHandle } from './SkyboxLayer'
-import { ChristmasSnow } from './ChristmasSnow'
 import { CompassControl } from './CompassControl'
 import { FullscreenControl } from './FullscreenControl'
 import { AttributionLinks, MapAttribution } from './MapAttribution'
 import { MapSearch } from './MapSearch'
 import type { SearchRouteItem, SearchStopItem } from './MapSearch'
-import { DevTimeSlider, MapModeControl } from './MapTimeControls'
+import { MapModeControl } from './MapTimeControls'
 import { classifyVehicle } from './vehicleMeshes'
 import type { VehicleKind } from './vehicleMeshes'
 import {
@@ -107,6 +112,18 @@ import {
   maxSidebarWidth,
   saveSidebarPrefs,
 } from './SidebarControls'
+
+const LazyDiscussionEmbed = lazy(() =>
+  import('disqus-react').then((m) => ({ default: m.DiscussionEmbed })),
+)
+const LazyChristmasSnow = lazy(() =>
+  import('./ChristmasSnow').then((m) => ({ default: m.ChristmasSnow })),
+)
+const LazyDevTimeSlider = import.meta.env.DEV
+  ? lazy(() =>
+      import('./MapTimeControls').then((m) => ({ default: m.DevTimeSlider })),
+    )
+  : null
 
 type RouteStop = {
   stop_id: string | null
@@ -139,6 +156,14 @@ type RouteLike = {
     stops?: Array<RouteStop>
   }>
 }
+type IndexedDirection = {
+  trip_id: string | null
+  headsign: string | null
+  path: Array<[number, number]>
+  lonLatPath: Array<Vec>
+  stops?: Array<RouteStop>
+}
+type RouteIndex = Map<string, Array<IndexedDirection>>
 type SelectedVehicle =
   { kind: 'bus'; id: string } | { kind: 'train'; id: string; mode: RailMode }
 type VehiclePickerItem = {
@@ -190,6 +215,8 @@ const LIGHT_STYLE_URL = 'https://tiles.openfreemap.org/styles/positron'
 const FOLLOW_BUS_ZOOM = 17.6
 // Throttle interval (ms) for 2D GeoJSON hit-target updates while 3D models are opaque.
 const GEOJSON_3D_THROTTLE_MS = 160
+// Throttle interval (ms) for 2D train trail GeoJSON rebuilds during animation.
+const TRAIN_TRAILS_THROTTLE_MS = 90
 // Padding in degrees around the viewport for culling 2D GeoJSON updates.
 const VIEWPORT_PAD_DEG = 0.005
 const PICKED_ROUTE_OPACITY = 0.85
@@ -474,24 +501,36 @@ function metres(a: Vec, b: Vec, k: number) {
  * far along the line that is and how far `p` is off it, in metres.
  */
 function project(line: Array<Vec>, p: Vec, k: number) {
-  let best = { i: 0, along: 0, off: Infinity }
+  let bestI = 0
+  let bestAlong = 0
+  let bestOff = Infinity
   let run = 0
+  const px = p[0] * k
+  const py = p[1]
   for (let i = 0; i + 1 < line.length; i++) {
-    const [ax, ay] = [line[i][0] * k, line[i][1]]
-    const [dx, dy] = [line[i + 1][0] * k - ax, line[i + 1][1] - ay]
+    const a = line[i]
+    const b = line[i + 1]
+    const ax = a[0] * k
+    const ay = a[1]
+    const dx = b[0] * k - ax
+    const dy = b[1] - ay
     const l2 = dx * dx + dy * dy
     const u = l2
-      ? Math.min(1, Math.max(0, ((p[0] * k - ax) * dx + (p[1] - ay) * dy) / l2))
+      ? Math.min(1, Math.max(0, ((px - ax) * dx + (py - ay) * dy) / l2))
       : 0
-    const off = Math.hypot(p[0] * k - ax - u * dx, p[1] - ay - u * dy)
+    const off = Math.hypot(px - ax - u * dx, py - ay - u * dy)
     const seg = Math.sqrt(l2)
-    if (off < best.off) best = { i, along: run + u * seg, off }
+    if (off < bestOff) {
+      bestI = i
+      bestAlong = run + u * seg
+      bestOff = off
+    }
     run += seg
   }
   return {
-    i: best.i,
-    along: best.along * M_PER_DEG,
-    off: best.off * M_PER_DEG,
+    i: bestI,
+    along: bestAlong * M_PER_DEG,
+    off: bestOff * M_PER_DEG,
   }
 }
 
@@ -847,6 +886,25 @@ type FocusTrip = {
   nextStop: RouteStop | null
 }
 
+/** Indexes route directions by route code with pre-flipped [lon, lat] paths. */
+function buildRouteIndex(routes: Array<RouteLike>): RouteIndex {
+  const index: RouteIndex = new Map()
+  for (const r of routes) {
+    if (index.has(r.route_code)) continue
+    index.set(
+      r.route_code,
+      r.directions.map((d) => ({
+        trip_id: d.trip_id,
+        headsign: d.headsign,
+        path: d.path,
+        lonLatPath: d.path.map(([lat, lon]): Vec => [lon, lat]),
+        stops: d.stops,
+      })),
+    )
+  }
+  return index
+}
+
 /**
  * Returns the remaining route polyline tail, upcoming stops, and matched next
  * stop for the selected bus or train so the map keeps its corridor stops clear.
@@ -861,9 +919,9 @@ function focusTrip(
     bearing: number
     next_stop_name: string
   },
-  routes: Array<RouteLike>,
+  routeIndex: RouteIndex,
 ): FocusTrip {
-  const dir = vehicleDirection(vehicle, routes)
+  const dir = vehicleDirection(vehicle, routeIndex)
   if (!dir) return { tail: [], upcomingStops: [], nextStop: null }
   const dirStops = dir.stops ?? []
   const nextName = normalizeStopName(vehicle.next_stop_name)
@@ -881,9 +939,7 @@ function focusTrip(
     : -1
   const bearing = Number.isFinite(vehicle.bearing) ? vehicle.bearing : undefined
   const { i } = nearestPoint(dir.path, vehicle, bearing, stopAnchorIndex)
-  const tail = dir.path
-    .slice(i + 1)
-    .map(([lat, lon]): [number, number] => [lon, lat])
+  const tail = dir.lonLatPath.slice(i + 1)
   return { tail, upcomingStops, nextStop }
 }
 
@@ -987,17 +1043,17 @@ function vehicleDirection(
     latitude: number
     longitude: number
   },
-  routes: Array<RouteLike>,
-) {
-  const dirs =
-    routes.find((r) => r.route_code === vehicle.route_code)?.directions ?? []
+  routeIndex: RouteIndex,
+): IndexedDirection | undefined {
+  const dirs = routeIndex.get(vehicle.route_code)
+  if (!dirs || dirs.length === 0) return undefined
   const nearest = (path: Array<[number, number]>) => nearestPoint(path, vehicle)
   return (
     dirs.find((d) => vehicle.trip_id && d.trip_id === vehicle.trip_id) ??
     dirs.find(
       (d) => vehicle.trip_headsign && d.headsign === vehicle.trip_headsign,
     ) ??
-    dirs.reduce<(typeof dirs)[number] | undefined>(
+    dirs.reduce<IndexedDirection | undefined>(
       (a, d) => (!a || nearest(d.path).d < nearest(a.path).d ? d : a),
       undefined,
     )
@@ -1236,6 +1292,8 @@ export function RouteMap({
   const lrtRoutesRef = useRef<Array<LrtRoute>>([])
   const mrtRoutesRef = useRef<Array<LrtRoute>>([])
   const railRoutesRef = useRef<Array<LrtRoute>>([])
+  const routeIndexRef = useRef<RouteIndex>(new Map())
+  const railRouteIndexRef = useRef<RouteIndex>(new Map())
   const trackMetricsRef = useRef(new Map<string, TrackMetric>())
   const viaductRef = useRef<{
     deck: FeatureCollection
@@ -1248,12 +1306,20 @@ export function RouteMap({
   const trainData = useRef(trainsToGeoJSON([]))
   // Body number -> performance.now() of its last new GPS report.
   const pings = useRef(new Map<string, number>())
+  const pingsWasEmptyRef = useRef(true)
   const ringsRef = useRef<
     FeatureCollection<Point, BusProperties & { t0: number }>
   >({ type: 'FeatureCollection', features: [] })
   // Vehicle id -> the glide from where it was drawn to its latest position.
   const glides = useRef(new Map<string, Glide>())
   const trainGlides = useRef(new Map<string, Glide>())
+  const activeBusGlidesRef = useRef(new Set<string>())
+  const activeTrainGlidesRef = useRef(new Set<string>())
+  const geoDirtyBusesRef = useRef(new Set<string>())
+  const deferred3DBusesRef = useRef(new Set<string>())
+  const lastTrailsFlushRef = useRef(0)
+  const trainsDirtyTrailsRef = useRef(false)
+  const hiddenSyncPendingRef = useRef({ buses: false, trains: false })
   const busBearingsRef = useRef(new Map<string, number>())
   const trainBearingsRef = useRef(new Map<string, number>())
   // The running animation frame for glides and rings, 0 when idle.
@@ -1293,6 +1359,23 @@ export function RouteMap({
   )
   const bus3DRef = useRef<Bus3DLayerHandle | null>(null)
   const skyboxRef = useRef<SkyboxLayerHandle | null>(null)
+  const skyboxPaletteFnRef = useRef<
+    | ((
+        palette: ReturnType<typeof evaluateMapTimePalette>,
+      ) => Parameters<SkyboxLayerHandle['setPalette']>[0])
+    | null
+  >(null)
+  const reducedMotionRef = useRef(false)
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
+    /** Syncs the cached prefers-reduced-motion preference on load and change. */
+    const sync = () => {
+      reducedMotionRef.current = mq.matches
+    }
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [])
   const [busCounts, setBusCounts] = useState<{
     perRoute: Map<string, number>
     shown: number
@@ -1355,7 +1438,7 @@ export function RouteMap({
   const pitchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastGeoJson3DRef = useRef(0)
   const [searchOpen, setSearchOpen] = useState(false)
-  const [, setStopsVersion] = useState(0)
+  const [stopsVersion, setStopsVersion] = useState(0)
   const [stopsLoading, setStopsLoading] = useState(false)
   const openStopPopupRef = useRef<((stop: Stop) => void) | null>(null)
   const openLrtStationPopupRef = useRef<((stop: LrtStop) => void) | null>(null)
@@ -1487,7 +1570,10 @@ export function RouteMap({
         dimOpacity,
       })
       bus3DRef.current?.setLighting(palette.bus3d)
-      skyboxRef.current?.setPalette(skyboxPaletteFromMapTime(palette))
+      const toSkyboxPalette = skyboxPaletteFnRef.current
+      if (toSkyboxPalette) {
+        skyboxRef.current?.setPalette(toSkyboxPalette(palette))
+      }
     })
     return () => {
       if (timeApplyRafRef.current !== 0) {
@@ -1498,28 +1584,32 @@ export function RouteMap({
   }, [ready, palette])
 
   /** Changes the map display mode and persists the rider's choice. */
-  const handleMapModeChange = (next: MapMode) => {
+  const handleMapModeChange = useCallback((next: MapMode) => {
     setMapMode(next)
     saveMapMode(next)
     if (next !== 'auto') setDevMinutes(null)
-  }
+  }, [])
 
   /** Overrides the active clock minute for local dev without touching localStorage. */
-  const handleDevMinutesChange = (minutes: number) => {
+  const handleDevMinutesChange = useCallback((minutes: number) => {
     setDevMinutes(minutes)
-    if (mapMode !== 'auto') setMapMode('auto')
-  }
+    setMapMode((prev) => (prev !== 'auto' ? 'auto' : prev))
+  }, [])
 
   /** Clears the local dev override and returns automatic mode to the device clock. */
-  const handleResetDevTime = () => {
+  const handleResetDevTime = useCallback(() => {
     setDevMinutes(null)
     setLiveMinutes(getDeviceMinutes())
     setMapMode('auto')
-  }
+  }, [])
 
   const rootRef = useRef<HTMLDivElement>(null)
   const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_DEFAULT)
+  const sidebarWidthRef = useRef(SIDEBAR_DEFAULT)
+  sidebarWidthRef.current = sidebarWidth
   const [sidebarHidden, setSidebarHidden] = useState(false)
+  const sidebarHiddenRef = useRef(false)
+  sidebarHiddenRef.current = sidebarHidden
   const [sidebarResizing, setSidebarResizing] = useState(false)
   const [sidebarReady, setSidebarReady] = useState(false)
   const [maxWidth, setMaxWidth] = useState(SIDEBAR_MAX)
@@ -1576,10 +1666,10 @@ export function RouteMap({
   }, [ready, sidebarWidth, sidebarHidden, fullscreen, scheduleMapResize])
 
   /** Syncs fullscreen state and temporarily hides the open desktop sidebar without saving it. */
-  const handleFullscreenChange = (next: boolean) => {
+  const handleFullscreenChange = useCallback((next: boolean) => {
     setFullscreen(next)
     if (next) {
-      if (wide && !sidebarHidden) {
+      if (wideRef.current && !sidebarHiddenRef.current) {
         autoHidSidebarRef.current = true
         setSidebarHidden(true)
       }
@@ -1589,32 +1679,32 @@ export function RouteMap({
       autoHidSidebarRef.current = false
       setSidebarHidden(false)
     }
-  }
+  }, [])
 
   /** Toggles desktop sidebar visibility and persists the preference. */
-  const handleToggleSidebar = () => {
+  const handleToggleSidebar = useCallback(() => {
     autoHidSidebarRef.current = false
-    const next = !sidebarHidden
+    const next = !sidebarHiddenRef.current
     setSidebarHidden(next)
-    saveSidebarPrefs({ width: sidebarWidth, hidden: next })
-  }
+    saveSidebarPrefs({ width: sidebarWidthRef.current, hidden: next })
+  }, [])
 
   /** Updates desktop sidebar width during drag or keyboard adjustment. */
-  const handleWidthChange = (next: number) => {
+  const handleWidthChange = useCallback((next: number) => {
     setSidebarWidth(next)
-  }
+  }, [])
 
   /** Persists a committed desktop sidebar width to localStorage. */
-  const handleWidthCommit = (next: number) => {
-    saveSidebarPrefs({ width: next, hidden: sidebarHidden })
-  }
+  const handleWidthCommit = useCallback((next: number) => {
+    saveSidebarPrefs({ width: next, hidden: sidebarHiddenRef.current })
+  }, [])
 
   /** Resets desktop sidebar width to the default clamped to the viewport. */
-  const handleResetSidebar = () => {
+  const handleResetSidebar = useCallback(() => {
     const next = clampSidebarWidth(SIDEBAR_DEFAULT, window.innerWidth)
     setSidebarWidth(next)
-    saveSidebarPrefs({ width: next, hidden: sidebarHidden })
-  }
+    saveSidebarPrefs({ width: next, hidden: sidebarHiddenRef.current })
+  }, [])
 
   const sheetRef = useRef<HTMLElement>(null)
   const sheetBodyRef = useRef<HTMLDivElement>(null)
@@ -1881,9 +1971,7 @@ export function RouteMap({
       activeCameraModeRef.current = 'free'
       const targetZoom = Math.min(m.getZoom(), MAX_ZOOM)
       const targetPitch = autoPitchForZoom(targetZoom)
-      const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
-        ? 0
-        : durationMs
+      const duration = reducedMotionRef.current ? 0 : durationMs
       if (duration === 0) {
         pitchAnimatingRef.current = false
         m.easeTo({ zoom: targetZoom, pitch: targetPitch, padding, duration: 0 })
@@ -1944,9 +2032,7 @@ export function RouteMap({
       followTimerRef.current = null
     }
     const padding = followPadding(m, followCameraRef.current, expanded)
-    const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
-      ? 0
-      : 280
+    const duration = reducedMotionRef.current ? 0 : 280
     followSettledRef.current = false
     if (duration === 0) {
       m.setPadding(padding)
@@ -2020,648 +2106,1039 @@ export function RouteMap({
   useEffect(() => {
     let cancelled = false
     let cleanupCanvas: (() => void) | undefined
-    void import('maplibre-gl').then(({ Map, Popup, setWorkerUrl }) => {
-      if (cancelled || !container.current) return
-      setWorkerUrl(workerUrl)
-      const m = new Map({
-        container: container.current,
-        style: LIGHT_STYLE_URL,
-        center: [106.8456, -6.2088],
-        zoom: 11,
-        maxZoom: MAX_ZOOM,
-        maxPitch: MAX_PITCH,
-        canvasContextAttributes: { antialias: true },
-        attributionControl: false,
-        // Allow 2D bearing rotation; pitch follows zoom or chase mode automatically.
-        pitchWithRotate: false,
-        touchPitch: false,
-      })
-      // Skip override while easing pitch so camera angles stay exact.
-      m.setTransformCameraUpdate(({ zoom }) => {
-        if (pitchAnimatingRef.current) {
-          return {}
-        }
-        return {
-          pitch:
-            activeCameraModeRef.current === 'chase'
-              ? chasePitchForZoom(zoom)
-              : autoPitchForZoom(zoom),
-        }
-      })
-      // Draw arrows, route chevrons, and composite badges the first time a layer requests them.
-      m.setMissingStyleImageResolver((id) => {
-        if (m.hasImage(id)) return
-        if (id.startsWith('arrow-dark-')) {
-          m.addImage(
-            id,
-            headingArrow(id.slice('arrow-dark-'.length), '#e2e8f0', true),
-            { pixelRatio: 2 },
-          )
-          return
-        }
-        if (id.startsWith('arrow-light-')) {
-          m.addImage(
-            id,
-            headingArrow(id.slice('arrow-light-'.length), '#ffffff'),
-            { pixelRatio: 2 },
-          )
-          return
-        }
-        if (id === 'route-chevron-light') {
-          m.addImage(id, routeChevron('#ffffff', 'rgb(15 23 42 / 0.45)'), {
-            pixelRatio: 2,
-          })
-          return
-        }
-        if (id === 'route-chevron-dark') {
-          m.addImage(id, routeChevron('#e2e8f0', 'rgb(15 20 27 / 0.72)'), {
-            pixelRatio: 2,
-          })
-          return
-        }
-        if (id.startsWith('badge|')) {
-          const parts = id.split('|')
-          if (parts.length !== 5) return
-          const [, tone, label, color, textColor] = parts
-          const isDarkBadge = tone === 'dark'
-          const rim = isDarkBadge ? 'rgba(255, 255, 255, 0.88)' : '#ffffff'
-          m.addImage(id, busBadge(label, color, textColor, rim, isDarkBadge), {
-            pixelRatio: 2,
-          })
-        }
-      })
+    const loadMapLibre = import('maplibre-gl').then(
+      ({ Map, Popup, setWorkerUrl }) => ({ Map, Popup, setWorkerUrl }),
+    )
+    const loadSkybox = import('./SkyboxLayer').then(
+      ({ createSkyboxLayer, skyboxPaletteFromMapTime }) => ({
+        createSkyboxLayer,
+        skyboxPaletteFromMapTime,
+      }),
+    )
+    void Promise.all([loadMapLibre, loadSkybox]).then(
+      ([
+        { Map, Popup, setWorkerUrl },
+        { createSkyboxLayer, skyboxPaletteFromMapTime },
+      ]) => {
+        if (cancelled || !container.current) return
+        skyboxPaletteFnRef.current = skyboxPaletteFromMapTime
+        setWorkerUrl(workerUrl)
+        const m = new Map({
+          container: container.current,
+          style: LIGHT_STYLE_URL,
+          center: [106.8456, -6.2088],
+          zoom: 11,
+          maxZoom: MAX_ZOOM,
+          maxPitch: MAX_PITCH,
+          canvasContextAttributes: { antialias: true },
+          attributionControl: false,
+          // Allow 2D bearing rotation; pitch follows zoom or chase mode automatically.
+          pitchWithRotate: false,
+          touchPitch: false,
+        })
+        // Skip override while easing pitch so camera angles stay exact.
+        m.setTransformCameraUpdate(({ zoom }) => {
+          if (pitchAnimatingRef.current) {
+            return {}
+          }
+          return {
+            pitch:
+              activeCameraModeRef.current === 'chase'
+                ? chasePitchForZoom(zoom)
+                : autoPitchForZoom(zoom),
+          }
+        })
+        // Draw arrows, route chevrons, and composite badges the first time a layer requests them.
+        m.setMissingStyleImageResolver((id) => {
+          if (m.hasImage(id)) return
+          if (id.startsWith('arrow-dark-')) {
+            m.addImage(
+              id,
+              headingArrow(id.slice('arrow-dark-'.length), '#e2e8f0', true),
+              { pixelRatio: 2 },
+            )
+            return
+          }
+          if (id.startsWith('arrow-light-')) {
+            m.addImage(
+              id,
+              headingArrow(id.slice('arrow-light-'.length), '#ffffff'),
+              { pixelRatio: 2 },
+            )
+            return
+          }
+          if (id === 'route-chevron-light') {
+            m.addImage(id, routeChevron('#ffffff', 'rgb(15 23 42 / 0.45)'), {
+              pixelRatio: 2,
+            })
+            return
+          }
+          if (id === 'route-chevron-dark') {
+            m.addImage(id, routeChevron('#e2e8f0', 'rgb(15 20 27 / 0.72)'), {
+              pixelRatio: 2,
+            })
+            return
+          }
+          if (id.startsWith('badge|')) {
+            const parts = id.split('|')
+            if (parts.length !== 5) return
+            const [, tone, label, color, textColor] = parts
+            const isDarkBadge = tone === 'dark'
+            const rim = isDarkBadge ? 'rgba(255, 255, 255, 0.88)' : '#ffffff'
+            m.addImage(
+              id,
+              busBadge(label, color, textColor, rim, isDarkBadge),
+              {
+                pixelRatio: 2,
+              },
+            )
+          }
+        })
 
-      /** Builds all custom sources and layers after the Positron style loads. */
-      const setupMapLayers = () => {
-        if (cancelled) return
-        const christmasMap = isChristmasSeason()
-        const initialPalette = evaluateMapTimePalette(
-          effectiveMinutesRef.current,
-          christmasMap,
-        )
-        const dark = initialPalette.uiTone === 'dark'
-        const halteColor = initialPalette.halteColor
-        const haloColor = initialPalette.labelHalo
-        const stopTextColor = initialPalette.stopText
-        const minorStopTextColor = initialPalette.stopMinorText
-        const routeCasingColor = initialPalette.markerRim
-        const styleLayers = m.getStyle().layers
-        const styleSources = m.getStyle().sources
-        const hasOpenMapTiles = 'openmaptiles' in styleSources
-        const labels = styleLayers.find((l) => l.type === 'symbol')?.id
-        const firstLayerId = styleLayers[0]?.id
-
-        const skybox = createSkyboxLayer()
-        skybox.setPalette(skyboxPaletteFromMapTime(initialPalette))
-        skybox.setEnabled(followVehicleRef.current)
-        skyboxRef.current = skybox
-        m.addLayer(skybox.layer, firstLayerId)
-
-        if (hasOpenMapTiles && !m.getLayer('landcover_grass')) {
-          m.addLayer(
-            {
-              id: 'landcover_grass',
-              type: 'fill',
-              source: 'openmaptiles',
-              'source-layer': 'landcover',
-              filter: [
-                'in',
-                ['get', 'class'],
-                ['literal', ['grass', 'farmland']],
-              ],
-              paint: { 'fill-color': initialPalette.grass },
-            },
-            m.getLayer('water') ? 'water' : labels,
+        /** Builds all custom sources and layers after the Positron style loads. */
+        const setupMapLayers = () => {
+          if (cancelled) return
+          const christmasMap = isChristmasSeason()
+          const initialPalette = evaluateMapTimePalette(
+            effectiveMinutesRef.current,
+            christmasMap,
           )
-        }
+          const dark = initialPalette.uiTone === 'dark'
+          const halteColor = initialPalette.halteColor
+          const haloColor = initialPalette.labelHalo
+          const stopTextColor = initialPalette.stopText
+          const minorStopTextColor = initialPalette.stopMinorText
+          const routeCasingColor = initialPalette.markerRim
+          const styleLayers = m.getStyle().layers
+          const styleSources = m.getStyle().sources
+          const hasOpenMapTiles = 'openmaptiles' in styleSources
+          const labels = styleLayers.find((l) => l.type === 'symbol')?.id
+          const firstLayerId = styleLayers[0]?.id
 
-        // Subtle KRL/MRT/LRT rail overlay below 3D buildings when the basemap lacks native rail layers.
-        if (hasOpenMapTiles) {
-          // No effect at pitch 0; keeps distant pitched tiles at >= z14 buildings in 3D chase mode.
-          m.setSourceTileLodParams(
-            TILE_LOD_MAX_ZOOM_LEVELS,
-            TILE_LOD_COUNT_RATIO,
-            'openmaptiles',
-          )
-          if (!m.getLayer('railway')) {
+          const skybox = createSkyboxLayer()
+          skybox.setPalette(skyboxPaletteFromMapTime(initialPalette))
+          skybox.setEnabled(followVehicleRef.current)
+          skyboxRef.current = skybox
+          m.addLayer(skybox.layer, firstLayerId)
+
+          if (hasOpenMapTiles && !m.getLayer('landcover_grass')) {
             m.addLayer(
               {
-                id: 'transit-rail',
-                type: 'line',
+                id: 'landcover_grass',
+                type: 'fill',
                 source: 'openmaptiles',
-                'source-layer': 'transportation',
-                minzoom: 11,
+                'source-layer': 'landcover',
                 filter: [
                   'in',
                   ['get', 'class'],
-                  ['literal', ['rail', 'transit']],
+                  ['literal', ['grass', 'farmland']],
                 ],
+                paint: { 'fill-color': initialPalette.grass },
+              },
+              m.getLayer('water') ? 'water' : labels,
+            )
+          }
+
+          // Subtle KRL/MRT/LRT rail overlay below 3D buildings when the basemap lacks native rail layers.
+          if (hasOpenMapTiles) {
+            // No effect at pitch 0; keeps distant pitched tiles at >= z14 buildings in 3D chase mode.
+            m.setSourceTileLodParams(
+              TILE_LOD_MAX_ZOOM_LEVELS,
+              TILE_LOD_COUNT_RATIO,
+              'openmaptiles',
+            )
+            if (!m.getLayer('railway')) {
+              m.addLayer(
+                {
+                  id: 'transit-rail',
+                  type: 'line',
+                  source: 'openmaptiles',
+                  'source-layer': 'transportation',
+                  minzoom: 11,
+                  filter: [
+                    'in',
+                    ['get', 'class'],
+                    ['literal', ['rail', 'transit']],
+                  ],
+                  paint: {
+                    'line-color': initialPalette.railway,
+                    'line-width': [
+                      'interpolate',
+                      ['linear'],
+                      ['zoom'],
+                      11,
+                      1,
+                      15,
+                      1.6,
+                      18,
+                      2.2,
+                    ],
+                    'line-dasharray': [4, 3],
+                    'line-opacity': 0.5,
+                  },
+                },
+                labels,
+              )
+            }
+            m.addLayer(
+              {
+                id: '3d-buildings',
+                type: 'fill-extrusion',
+                source: 'openmaptiles',
+                'source-layer': 'building',
+                minzoom: ZOOM_3D_MIN_LAYER,
+                filter: ['!=', ['get', 'hide_3d'], true],
                 paint: {
-                  'line-color': initialPalette.railway,
-                  'line-width': [
+                  'fill-extrusion-color': [
+                    'interpolate',
+                    ['linear'],
+                    ['coalesce', ['get', 'render_height'], 0],
+                    0,
+                    initialPalette.building3d[0],
+                    40,
+                    initialPalette.building3d[1],
+                    120,
+                    initialPalette.building3d[2],
+                  ],
+                  'fill-extrusion-height': [
                     'interpolate',
                     ['linear'],
                     ['zoom'],
-                    11,
-                    1,
-                    15,
-                    1.6,
-                    18,
-                    2.2,
+                    ZOOM_3D_START,
+                    0,
+                    ZOOM_3D_EXTRUDE_FULL,
+                    ['coalesce', ['get', 'render_height'], 0],
                   ],
-                  'line-dasharray': [4, 3],
-                  'line-opacity': 0.5,
+                  'fill-extrusion-base': [
+                    'interpolate',
+                    ['linear'],
+                    ['zoom'],
+                    ZOOM_3D_START,
+                    0,
+                    ZOOM_3D_EXTRUDE_FULL,
+                    ['coalesce', ['get', 'render_min_height'], 0],
+                  ],
+                  'fill-extrusion-opacity': [
+                    'interpolate',
+                    ['linear'],
+                    ['zoom'],
+                    ZOOM_3D_START,
+                    0,
+                    ZOOM_3D_START + 0.6,
+                    initialPalette.building3dOpacity,
+                  ],
+                  'fill-extrusion-vertical-gradient': true,
                 },
               },
               labels,
             )
           }
+
+          // Elevated LRT viaduct deck and piers rise above 3D ground level starting at zoom 16.5.
+          m.addSource('lrt-viaduct-piers', {
+            type: 'geojson',
+            data: viaductRef.current.piers,
+          })
           m.addLayer(
             {
-              id: '3d-buildings',
+              id: 'lrt-viaduct-piers',
               type: 'fill-extrusion',
-              source: 'openmaptiles',
-              'source-layer': 'building',
+              source: 'lrt-viaduct-piers',
               minzoom: ZOOM_3D_MIN_LAYER,
-              filter: ['!=', ['get', 'hide_3d'], true],
               paint: {
-                'fill-extrusion-color': [
-                  'interpolate',
-                  ['linear'],
-                  ['coalesce', ['get', 'render_height'], 0],
-                  0,
-                  initialPalette.building3d[0],
-                  40,
-                  initialPalette.building3d[1],
-                  120,
-                  initialPalette.building3d[2],
-                ],
+                'fill-extrusion-color': dark ? '#1e2532' : '#c3cad3',
+                'fill-extrusion-base': 0,
                 'fill-extrusion-height': [
                   'interpolate',
                   ['linear'],
                   ['zoom'],
-                  ZOOM_3D_START,
+                  LRT_VIADUCT_ZOOM_START,
                   0,
-                  ZOOM_3D_EXTRUDE_FULL,
-                  ['coalesce', ['get', 'render_height'], 0],
-                ],
-                'fill-extrusion-base': [
-                  'interpolate',
-                  ['linear'],
-                  ['zoom'],
-                  ZOOM_3D_START,
-                  0,
-                  ZOOM_3D_EXTRUDE_FULL,
-                  ['coalesce', ['get', 'render_min_height'], 0],
+                  LRT_VIADUCT_ZOOM_FULL,
+                  LRT_VIADUCT_DECK_BASE_M,
                 ],
                 'fill-extrusion-opacity': [
                   'interpolate',
                   ['linear'],
                   ['zoom'],
-                  ZOOM_3D_START,
+                  LRT_VIADUCT_ZOOM_START,
                   0,
-                  ZOOM_3D_START + 0.6,
-                  initialPalette.building3dOpacity,
+                  LRT_VIADUCT_ZOOM_START + 0.5,
+                  0.95,
+                ],
+              },
+            },
+            labels,
+          )
+          m.addSource('lrt-viaduct-deck', {
+            type: 'geojson',
+            data: viaductRef.current.deck,
+          })
+          m.addLayer(
+            {
+              id: 'lrt-viaduct-deck',
+              type: 'fill-extrusion',
+              source: 'lrt-viaduct-deck',
+              minzoom: ZOOM_3D_MIN_LAYER,
+              paint: {
+                'fill-extrusion-color': dark ? '#2d3748' : '#dce1e8',
+                'fill-extrusion-base': [
+                  'interpolate',
+                  ['linear'],
+                  ['zoom'],
+                  LRT_VIADUCT_ZOOM_START,
+                  0,
+                  LRT_VIADUCT_ZOOM_FULL,
+                  ['get', 'base'],
+                ],
+                'fill-extrusion-height': [
+                  'interpolate',
+                  ['linear'],
+                  ['zoom'],
+                  LRT_VIADUCT_ZOOM_START,
+                  0,
+                  LRT_VIADUCT_ZOOM_FULL,
+                  ['get', 'height'],
+                ],
+                'fill-extrusion-opacity': [
+                  'interpolate',
+                  ['linear'],
+                  ['zoom'],
+                  LRT_VIADUCT_ZOOM_START,
+                  0,
+                  LRT_VIADUCT_ZOOM_START + 0.5,
+                  0.95,
                 ],
                 'fill-extrusion-vertical-gradient': true,
               },
             },
             labels,
           )
-        }
 
-        // Elevated LRT viaduct deck and piers rise above 3D ground level starting at zoom 16.5.
-        m.addSource('lrt-viaduct-piers', {
-          type: 'geojson',
-          data: viaductRef.current.piers,
-        })
-        m.addLayer(
-          {
-            id: 'lrt-viaduct-piers',
-            type: 'fill-extrusion',
-            source: 'lrt-viaduct-piers',
-            minzoom: ZOOM_3D_MIN_LAYER,
-            paint: {
-              'fill-extrusion-color': dark ? '#1e2532' : '#c3cad3',
-              'fill-extrusion-base': 0,
-              'fill-extrusion-height': [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                LRT_VIADUCT_ZOOM_START,
-                0,
-                LRT_VIADUCT_ZOOM_FULL,
-                LRT_VIADUCT_DECK_BASE_M,
-              ],
-              'fill-extrusion-opacity': [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                LRT_VIADUCT_ZOOM_START,
-                0,
-                LRT_VIADUCT_ZOOM_START + 0.5,
-                0.95,
-              ],
-            },
-          },
-          labels,
-        )
-        m.addSource('lrt-viaduct-deck', {
-          type: 'geojson',
-          data: viaductRef.current.deck,
-        })
-        m.addLayer(
-          {
-            id: 'lrt-viaduct-deck',
-            type: 'fill-extrusion',
-            source: 'lrt-viaduct-deck',
-            minzoom: ZOOM_3D_MIN_LAYER,
-            paint: {
-              'fill-extrusion-color': dark ? '#2d3748' : '#dce1e8',
-              'fill-extrusion-base': [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                LRT_VIADUCT_ZOOM_START,
-                0,
-                LRT_VIADUCT_ZOOM_FULL,
-                ['get', 'base'],
-              ],
-              'fill-extrusion-height': [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                LRT_VIADUCT_ZOOM_START,
-                0,
-                LRT_VIADUCT_ZOOM_FULL,
-                ['get', 'height'],
-              ],
-              'fill-extrusion-opacity': [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                LRT_VIADUCT_ZOOM_START,
-                0,
-                LRT_VIADUCT_ZOOM_START + 0.5,
-                0.95,
-              ],
-              'fill-extrusion-vertical-gradient': true,
-            },
-          },
-          labels,
-        )
-
-        const motionMs = matchMedia('(prefers-reduced-motion: reduce)').matches
-          ? 0
-          : 400
-        if (hasOpenMapTiles && !m.getLayer('roads-night-glow')) {
-          const roadGlowAnchor = m.getLayer('highway_major_casing')
-            ? 'highway_major_casing'
-            : m.getLayer('highway_major_inner')
-              ? 'highway_major_inner'
-              : labels
+          const motionMs = reducedMotionRef.current ? 0 : 400
+          if (hasOpenMapTiles && !m.getLayer('roads-night-glow')) {
+            const roadGlowAnchor = m.getLayer('highway_major_casing')
+              ? 'highway_major_casing'
+              : m.getLayer('highway_major_inner')
+                ? 'highway_major_inner'
+                : labels
+            m.addLayer(
+              {
+                id: 'roads-night-glow',
+                type: 'line',
+                source: 'openmaptiles',
+                'source-layer': 'transportation',
+                minzoom: 10,
+                filter: [
+                  'in',
+                  ['get', 'class'],
+                  ['literal', ['motorway', 'trunk', 'primary', 'secondary']],
+                ],
+                layout: { 'line-cap': 'round', 'line-join': 'round' },
+                paint: {
+                  'line-color': initialPalette.roadGlowColor,
+                  'line-width': [
+                    'interpolate',
+                    ['linear'],
+                    ['zoom'],
+                    10,
+                    4,
+                    13,
+                    7,
+                    16,
+                    12,
+                    18.5,
+                    18,
+                  ],
+                  'line-blur': [
+                    'interpolate',
+                    ['linear'],
+                    ['zoom'],
+                    10,
+                    4,
+                    14,
+                    6,
+                    18,
+                    9,
+                  ],
+                  'line-opacity': initialPalette.roadGlowOpacity,
+                },
+              },
+              roadGlowAnchor,
+            )
+          }
+          m.addSource('routes', { type: 'geojson', data: data.current })
           m.addLayer(
             {
-              id: 'roads-night-glow',
+              id: 'routes-glow',
               type: 'line',
-              source: 'openmaptiles',
-              'source-layer': 'transportation',
-              minzoom: 10,
-              filter: [
-                'in',
-                ['get', 'class'],
-                ['literal', ['motorway', 'trunk', 'primary', 'secondary']],
-              ],
+              source: 'routes',
               layout: { 'line-cap': 'round', 'line-join': 'round' },
               paint: {
-                'line-color': initialPalette.roadGlowColor,
+                'line-color': ['get', 'darkColor'],
+                'line-width': routeWidthExpression(7.5),
+                'line-blur': [
+                  'interpolate',
+                  ['linear'],
+                  ['zoom'],
+                  10,
+                  4.5,
+                  14,
+                  6.5,
+                  18,
+                  9.5,
+                ],
+                'line-opacity': initialPalette.routeGlowOpacity,
+                'line-opacity-transition': { duration: motionMs },
+              },
+            },
+            labels,
+          )
+          m.addLayer(
+            {
+              id: 'routes-casing',
+              type: 'line',
+              source: 'routes',
+              layout: { 'line-cap': 'round', 'line-join': 'round' },
+              paint: {
+                'line-color': routeCasingColor,
+                'line-width': routeWidthExpression(3),
+                'line-opacity': 0,
+                'line-opacity-transition': { duration: motionMs },
+              },
+            },
+            labels,
+          )
+          m.addLayer(
+            {
+              id: 'routes',
+              type: 'line',
+              source: 'routes',
+              layout: { 'line-cap': 'round', 'line-join': 'round' },
+              paint: {
+                'line-color': ['get', dark ? 'darkColor' : 'color'],
+                'line-width': routeWidthExpression(),
+                'line-opacity': initialPalette.routeOpacity,
+                'line-opacity-transition': { duration: motionMs },
+              },
+            },
+            labels,
+          )
+          m.addLayer(
+            {
+              id: 'picked-route-arrows',
+              type: 'symbol',
+              source: 'routes',
+              layout: {
+                visibility: 'none',
+                'symbol-placement': 'line',
+                'symbol-spacing': 110,
+                'icon-image': dark
+                  ? 'route-chevron-dark'
+                  : 'route-chevron-light',
+                'icon-size': 0.72,
+                'icon-keep-upright': false,
+                'icon-rotation-alignment': 'map',
+                'icon-pitch-alignment': 'map',
+                'icon-allow-overlap': true,
+                'icon-ignore-placement': true,
+              },
+              paint: {
+                'icon-opacity': 0.9,
+              },
+            },
+            labels,
+          )
+
+          // The selected bus's route ahead of it, with glow, casing, and direction chevrons.
+          m.addSource('focus', { type: 'geojson', data: toGeoJSON([]) })
+          m.addLayer(
+            {
+              id: 'route-ahead-glow',
+              type: 'line',
+              source: 'focus',
+              layout: { 'line-cap': 'round', 'line-join': 'round' },
+              paint: {
+                'line-color': ['get', 'darkColor'],
+                'line-width': focusWidthExpression(11),
+                'line-blur': [
+                  'interpolate',
+                  ['linear'],
+                  ['zoom'],
+                  10,
+                  5.5,
+                  15,
+                  8.5,
+                  18.5,
+                  12,
+                ],
+                'line-opacity': initialPalette.focusGlowOpacity,
+              },
+            },
+            labels,
+          )
+          m.addLayer(
+            {
+              id: 'route-ahead-casing',
+              type: 'line',
+              source: 'focus',
+              layout: { 'line-cap': 'round', 'line-join': 'round' },
+              paint: {
+                'line-color': routeCasingColor,
+                'line-width': focusWidthExpression(3.5),
+                'line-opacity': dark ? 0.55 : 0.92,
+              },
+            },
+            labels,
+          )
+          m.addLayer(
+            {
+              id: 'route-ahead',
+              type: 'line',
+              source: 'focus',
+              layout: { 'line-cap': 'round', 'line-join': 'round' },
+              paint: {
+                'line-color': ['get', dark ? 'darkColor' : 'color'],
+                'line-width': focusWidthExpression(),
+              },
+            },
+            labels,
+          )
+          m.addLayer(
+            {
+              id: 'route-ahead-core',
+              type: 'line',
+              source: 'focus',
+              layout: { 'line-cap': 'round', 'line-join': 'round' },
+              paint: {
+                'line-color': '#ffffff',
                 'line-width': [
+                  'interpolate',
+                  ['linear'],
+                  ['zoom'],
+                  10,
+                  1.1,
+                  14,
+                  1.6,
+                  18.5,
+                  2.6,
+                ],
+                'line-blur': 0.6,
+                'line-opacity': initialPalette.focusCoreOpacity,
+              },
+            },
+            labels,
+          )
+          m.addLayer(
+            {
+              id: 'route-arrows',
+              type: 'symbol',
+              source: 'focus',
+              layout: {
+                'symbol-placement': 'line',
+                'symbol-spacing': 85,
+                'icon-image': 'route-chevron-light',
+                'icon-size': 0.78,
+                'icon-keep-upright': false,
+                'icon-rotation-alignment': 'map',
+                'icon-pitch-alignment': 'map',
+                'icon-allow-overlap': true,
+                'icon-ignore-placement': true,
+              },
+              paint: {
+                'icon-opacity': 0.95,
+              },
+            },
+            labels,
+          )
+
+          // Stops; the "Halte" chip shows or hides them.
+          m.addSource('stops', { type: 'geojson', data: stopsToGeoJSON([]) })
+          const halte = (
+            yes: number | string,
+            no: number | string,
+          ): ExpressionSpecification => ['case', ['get', 'halte'], yes, no]
+          const stopVis = showStopsRef.current ? 'visible' : 'none'
+          m.addLayer(
+            {
+              id: 'stops',
+              type: 'circle',
+              source: 'stops',
+              filter: [
+                'any',
+                ['get', 'halte'],
+                ['>=', ['zoom'], BUS_STOP_ZOOM],
+              ],
+              layout: { visibility: stopVis },
+              paint: {
+                'circle-radius': [
+                  'interpolate',
+                  ['linear'],
+                  ['zoom'],
+                  11,
+                  halte(2.5, 2),
+                  16,
+                  halte(7, 4),
+                ],
+                'circle-color': [
+                  'step',
+                  ['zoom'],
+                  dark ? '#18202b' : '#ffffff',
+                  HALTE_LABEL_ZOOM,
+                  halte(halteColor, dark ? '#18202b' : '#ffffff'),
+                ],
+                'circle-stroke-color': [
+                  'step',
+                  ['zoom'],
+                  halte(
+                    dark ? '#94a3b8' : '#5f6368',
+                    dark ? '#64748b' : '#6b7280',
+                  ),
+                  HALTE_LABEL_ZOOM,
+                  halte(haloColor, dark ? '#94a3b8' : '#6b7280'),
+                ],
+                'circle-stroke-width': [
+                  'step',
+                  ['zoom'],
+                  1.25,
+                  HALTE_LABEL_ZOOM,
+                  halte(2, 1.25),
+                ],
+              },
+            },
+            labels,
+          )
+          m.addLayer({
+            id: 'stops-hit',
+            type: 'circle',
+            source: 'stops',
+            filter: ['any', ['get', 'halte'], ['>=', ['zoom'], BUS_STOP_ZOOM]],
+            layout: { visibility: stopVis },
+            paint: { 'circle-radius': 14, 'circle-opacity': 0 },
+          })
+          m.addSource('stop-focus', { type: 'geojson', data: toGeoJSON([]) })
+          m.addLayer({
+            id: 'stop-focus',
+            type: 'circle',
+            source: 'stop-focus',
+            paint: {
+              'circle-radius': 12,
+              'circle-color': halteColor,
+              'circle-opacity': 0.18,
+              'circle-stroke-color': halteColor,
+              'circle-stroke-width': 2,
+            },
+          })
+          m.addLayer({
+            id: 'stop-label',
+            type: 'symbol',
+            source: 'stops',
+            minzoom: HALTE_LABEL_ZOOM,
+            filter: [
+              'any',
+              ['get', 'halte'],
+              ['>=', ['zoom'], STOP_LABEL_ZOOM],
+            ],
+            layout: {
+              visibility: stopVis,
+              'text-field': ['get', 'name'],
+              'text-font': [
+                'case',
+                ['get', 'halte'],
+                ['literal', ['Noto Sans Bold']],
+                ['literal', ['Noto Sans Regular']],
+              ],
+              'text-size': halte(12, 11),
+              'text-max-width': 8,
+              'text-variable-anchor': ['top', 'bottom', 'left', 'right'],
+              'text-radial-offset': 0.8,
+              'symbol-sort-key': halte(0, 1),
+            },
+            paint: {
+              'text-color': halte(stopTextColor, minorStopTextColor),
+              'text-halo-color': haloColor,
+              'text-halo-width': 1.5,
+            },
+          })
+
+          // LRT and MRT stations keep a distinct rail marker style above Transjakarta stops.
+          m.addSource('lrt-stops', {
+            type: 'geojson',
+            data: lrtStopsToGeoJSON([]),
+          })
+          const lrtStationStroke = dark ? '#e2e8f0' : '#1f2937'
+          const mrtStationStroke = dark
+            ? liftColorForDark('#CA2047')
+            : '#CA2047'
+          m.addLayer(
+            {
+              id: 'lrt-stops',
+              type: 'circle',
+              source: 'lrt-stops',
+              layout: { visibility: stopVis },
+              paint: {
+                'circle-radius': [
                   'interpolate',
                   ['linear'],
                   ['zoom'],
                   10,
                   4,
                   13,
-                  7,
+                  5.5,
                   16,
-                  12,
-                  18.5,
-                  18,
+                  7.5,
                 ],
-                'line-blur': [
+                'circle-color': initialPalette.stopFill,
+                'circle-stroke-color': [
+                  'case',
+                  ['==', ['get', 'mode'], 'mrt'],
+                  mrtStationStroke,
+                  lrtStationStroke,
+                ],
+                'circle-stroke-width': [
                   'interpolate',
                   ['linear'],
                   ['zoom'],
                   10,
-                  4,
-                  14,
-                  6,
-                  18,
-                  9,
+                  2,
+                  15,
+                  3,
                 ],
-                'line-opacity': initialPalette.roadGlowOpacity,
               },
             },
-            roadGlowAnchor,
+            labels,
           )
-        }
-        m.addSource('routes', { type: 'geojson', data: data.current })
-        m.addLayer(
-          {
-            id: 'routes-glow',
-            type: 'line',
-            source: 'routes',
-            layout: { 'line-cap': 'round', 'line-join': 'round' },
-            paint: {
-              'line-color': ['get', 'darkColor'],
-              'line-width': routeWidthExpression(7.5),
-              'line-blur': [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                10,
-                4.5,
-                14,
-                6.5,
-                18,
-                9.5,
-              ],
-              'line-opacity': initialPalette.routeGlowOpacity,
-              'line-opacity-transition': { duration: motionMs },
-            },
-          },
-          labels,
-        )
-        m.addLayer(
-          {
-            id: 'routes-casing',
-            type: 'line',
-            source: 'routes',
-            layout: { 'line-cap': 'round', 'line-join': 'round' },
-            paint: {
-              'line-color': routeCasingColor,
-              'line-width': routeWidthExpression(3),
-              'line-opacity': 0,
-              'line-opacity-transition': { duration: motionMs },
-            },
-          },
-          labels,
-        )
-        m.addLayer(
-          {
-            id: 'routes',
-            type: 'line',
-            source: 'routes',
-            layout: { 'line-cap': 'round', 'line-join': 'round' },
-            paint: {
-              'line-color': ['get', dark ? 'darkColor' : 'color'],
-              'line-width': routeWidthExpression(),
-              'line-opacity': initialPalette.routeOpacity,
-              'line-opacity-transition': { duration: motionMs },
-            },
-          },
-          labels,
-        )
-        m.addLayer(
-          {
-            id: 'picked-route-arrows',
-            type: 'symbol',
-            source: 'routes',
-            layout: {
-              visibility: 'none',
-              'symbol-placement': 'line',
-              'symbol-spacing': 110,
-              'icon-image': dark ? 'route-chevron-dark' : 'route-chevron-light',
-              'icon-size': 0.72,
-              'icon-keep-upright': false,
-              'icon-rotation-alignment': 'map',
-              'icon-pitch-alignment': 'map',
-              'icon-allow-overlap': true,
-              'icon-ignore-placement': true,
-            },
-            paint: {
-              'icon-opacity': 0.9,
-            },
-          },
-          labels,
-        )
-
-        // The selected bus's route ahead of it, with glow, casing, and direction chevrons.
-        m.addSource('focus', { type: 'geojson', data: toGeoJSON([]) })
-        m.addLayer(
-          {
-            id: 'route-ahead-glow',
-            type: 'line',
-            source: 'focus',
-            layout: { 'line-cap': 'round', 'line-join': 'round' },
-            paint: {
-              'line-color': ['get', 'darkColor'],
-              'line-width': focusWidthExpression(11),
-              'line-blur': [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                10,
-                5.5,
-                15,
-                8.5,
-                18.5,
-                12,
-              ],
-              'line-opacity': initialPalette.focusGlowOpacity,
-            },
-          },
-          labels,
-        )
-        m.addLayer(
-          {
-            id: 'route-ahead-casing',
-            type: 'line',
-            source: 'focus',
-            layout: { 'line-cap': 'round', 'line-join': 'round' },
-            paint: {
-              'line-color': routeCasingColor,
-              'line-width': focusWidthExpression(3.5),
-              'line-opacity': dark ? 0.55 : 0.92,
-            },
-          },
-          labels,
-        )
-        m.addLayer(
-          {
-            id: 'route-ahead',
-            type: 'line',
-            source: 'focus',
-            layout: { 'line-cap': 'round', 'line-join': 'round' },
-            paint: {
-              'line-color': ['get', dark ? 'darkColor' : 'color'],
-              'line-width': focusWidthExpression(),
-            },
-          },
-          labels,
-        )
-        m.addLayer(
-          {
-            id: 'route-ahead-core',
-            type: 'line',
-            source: 'focus',
-            layout: { 'line-cap': 'round', 'line-join': 'round' },
-            paint: {
-              'line-color': '#ffffff',
-              'line-width': [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                10,
-                1.1,
-                14,
-                1.6,
-                18.5,
-                2.6,
-              ],
-              'line-blur': 0.6,
-              'line-opacity': initialPalette.focusCoreOpacity,
-            },
-          },
-          labels,
-        )
-        m.addLayer(
-          {
-            id: 'route-arrows',
-            type: 'symbol',
-            source: 'focus',
-            layout: {
-              'symbol-placement': 'line',
-              'symbol-spacing': 85,
-              'icon-image': 'route-chevron-light',
-              'icon-size': 0.78,
-              'icon-keep-upright': false,
-              'icon-rotation-alignment': 'map',
-              'icon-pitch-alignment': 'map',
-              'icon-allow-overlap': true,
-              'icon-ignore-placement': true,
-            },
-            paint: {
-              'icon-opacity': 0.95,
-            },
-          },
-          labels,
-        )
-
-        // Stops; the "Halte" chip shows or hides them.
-        m.addSource('stops', { type: 'geojson', data: stopsToGeoJSON([]) })
-        const halte = (
-          yes: number | string,
-          no: number | string,
-        ): ExpressionSpecification => ['case', ['get', 'halte'], yes, no]
-        const stopVis = showStopsRef.current ? 'visible' : 'none'
-        m.addLayer(
-          {
-            id: 'stops',
+          m.addLayer({
+            id: 'lrt-stops-hit',
             type: 'circle',
-            source: 'stops',
-            filter: ['any', ['get', 'halte'], ['>=', ['zoom'], BUS_STOP_ZOOM]],
+            source: 'lrt-stops',
             layout: { visibility: stopVis },
+            paint: { 'circle-radius': 18, 'circle-opacity': 0 },
+          })
+          m.addLayer({
+            id: 'lrt-stop-label',
+            type: 'symbol',
+            source: 'lrt-stops',
+            minzoom: LRT_STATION_LABEL_ZOOM,
+            layout: {
+              visibility: stopVis,
+              'text-field': ['get', 'name'],
+              'text-font': ['Noto Sans Bold'],
+              'text-size': 12,
+              'text-max-width': 9,
+              'text-variable-anchor': ['top', 'bottom', 'left', 'right'],
+              'text-radial-offset': 0.9,
+            },
+            paint: {
+              'text-color': initialPalette.stopText,
+              'text-halo-color': initialPalette.labelHalo,
+              'text-halo-width': 1.75,
+            },
+          })
+
+          // Upcoming stops along the selected bus's route stay bright while others dim.
+          m.addSource('focus-stops', { type: 'geojson', data: toGeoJSON([]) })
+          m.addLayer({
+            id: 'focus-stops',
+            type: 'circle',
+            source: 'focus-stops',
             paint: {
               'circle-radius': [
                 'interpolate',
                 ['linear'],
                 ['zoom'],
                 11,
-                halte(2.5, 2),
+                halte(3.5, 2.5),
                 16,
-                halte(7, 4),
+                halte(6.5, 4.5),
               ],
-              'circle-color': [
-                'step',
-                ['zoom'],
-                dark ? '#18202b' : '#ffffff',
-                HALTE_LABEL_ZOOM,
-                halte(halteColor, dark ? '#18202b' : '#ffffff'),
-              ],
-              'circle-stroke-color': [
-                'step',
-                ['zoom'],
-                halte(
-                  dark ? '#94a3b8' : '#5f6368',
-                  dark ? '#64748b' : '#6b7280',
-                ),
-                HALTE_LABEL_ZOOM,
-                halte(haloColor, dark ? '#94a3b8' : '#6b7280'),
-              ],
-              'circle-stroke-width': [
-                'step',
-                ['zoom'],
-                1.25,
-                HALTE_LABEL_ZOOM,
-                halte(2, 1.25),
-              ],
+              'circle-color': dark ? '#18202b' : '#ffffff',
+              'circle-stroke-color': ['get', dark ? 'darkColor' : 'color'],
+              'circle-stroke-width': 2.5,
             },
-          },
-          labels,
-        )
-        m.addLayer({
-          id: 'stops-hit',
-          type: 'circle',
-          source: 'stops',
-          filter: ['any', ['get', 'halte'], ['>=', ['zoom'], BUS_STOP_ZOOM]],
-          layout: { visibility: stopVis },
-          paint: { 'circle-radius': 14, 'circle-opacity': 0 },
-        })
-        m.addSource('stop-focus', { type: 'geojson', data: toGeoJSON([]) })
-        m.addLayer({
-          id: 'stop-focus',
-          type: 'circle',
-          source: 'stop-focus',
-          paint: {
-            'circle-radius': 12,
-            'circle-color': halteColor,
-            'circle-opacity': 0.18,
-            'circle-stroke-color': halteColor,
-            'circle-stroke-width': 2,
-          },
-        })
-        m.addLayer({
-          id: 'stop-label',
-          type: 'symbol',
-          source: 'stops',
-          minzoom: HALTE_LABEL_ZOOM,
-          filter: ['any', ['get', 'halte'], ['>=', ['zoom'], STOP_LABEL_ZOOM]],
-          layout: {
-            visibility: stopVis,
-            'text-field': ['get', 'name'],
-            'text-font': [
-              'case',
-              ['get', 'halte'],
-              ['literal', ['Noto Sans Bold']],
-              ['literal', ['Noto Sans Regular']],
-            ],
-            'text-size': halte(12, 11),
-            'text-max-width': 8,
-            'text-variable-anchor': ['top', 'bottom', 'left', 'right'],
-            'text-radial-offset': 0.8,
-            'symbol-sort-key': halte(0, 1),
-          },
-          paint: {
-            'text-color': halte(stopTextColor, minorStopTextColor),
-            'text-halo-color': haloColor,
-            'text-halo-width': 1.5,
-          },
-        })
+          })
+          m.addLayer({
+            id: 'focus-stop-label',
+            type: 'symbol',
+            source: 'focus-stops',
+            minzoom: 12.5,
+            layout: {
+              'text-field': ['get', 'name'],
+              'text-font': ['literal', ['Noto Sans Regular']],
+              'text-size': 11,
+              'text-max-width': 8,
+              'text-variable-anchor': ['top', 'bottom', 'left', 'right'],
+              'text-radial-offset': 0.85,
+              'symbol-sort-key': 1,
+            },
+            paint: {
+              'text-color': stopTextColor,
+              'text-halo-color': haloColor,
+              'text-halo-width': 1.75,
+            },
+          })
 
-        // LRT and MRT stations keep a distinct rail marker style above Transjakarta stops.
-        m.addSource('lrt-stops', {
-          type: 'geojson',
-          data: lrtStopsToGeoJSON([]),
-        })
-        const lrtStationStroke = dark ? '#e2e8f0' : '#1f2937'
-        const mrtStationStroke = dark ? liftColorForDark('#CA2047') : '#CA2047'
-        m.addLayer(
-          {
-            id: 'lrt-stops',
+          // Distinct marker and label for the selected bus's next_stop_name.
+          m.addSource('next-stop', { type: 'geojson', data: toGeoJSON([]) })
+          m.addLayer({
+            id: 'next-stop-ring',
             type: 'circle',
-            source: 'lrt-stops',
-            layout: { visibility: stopVis },
+            source: 'next-stop',
+            paint: {
+              'circle-radius': 15,
+              'circle-color': ['get', dark ? 'darkColor' : 'color'],
+              'circle-opacity': dark ? 0.34 : 0.22,
+              'circle-blur': dark ? 0.45 : 0,
+              'circle-stroke-color': ['get', dark ? 'darkColor' : 'color'],
+              'circle-stroke-width': 2,
+            },
+          })
+          m.addLayer({
+            id: 'next-stop-dot',
+            type: 'circle',
+            source: 'next-stop',
+            paint: {
+              'circle-radius': 7,
+              'circle-color': dark ? '#18202b' : '#ffffff',
+              'circle-stroke-color': ['get', dark ? 'darkColor' : 'color'],
+              'circle-stroke-width': 3.5,
+            },
+          })
+          m.addLayer({
+            id: 'next-stop-label',
+            type: 'symbol',
+            source: 'next-stop',
+            layout: {
+              'text-field': ['get', 'name'],
+              'text-font': ['literal', ['Noto Sans Bold']],
+              'text-size': 13,
+              'text-max-width': 10,
+              'text-anchor': 'bottom',
+              'text-offset': [0, -1.25],
+              'text-allow-overlap': true,
+            },
+            paint: {
+              'text-color': stopTextColor,
+              'text-halo-color': haloColor,
+              'text-halo-width': 2.2,
+            },
+          })
+
+          // How far off the user's location may be, drawn under the buses.
+          m.addSource('user-accuracy', { type: 'geojson', data: toGeoJSON([]) })
+          m.addLayer({
+            id: 'user-accuracy',
+            type: 'circle',
+            source: 'user-accuracy',
+            paint: {
+              'circle-color': USER_COLOR,
+              'circle-opacity': 0.12,
+              'circle-stroke-color': USER_COLOR,
+              'circle-stroke-opacity': 0.3,
+              'circle-stroke-width': 1,
+              'circle-pitch-alignment': 'map',
+            },
+          })
+          if (lastAccuracyRef.current) {
+            const { at, accuracy } = lastAccuracyRef.current
+            m.getSource<GeoJSONSource>('user-accuracy')?.setData({
+              type: 'Feature',
+              properties: {},
+              geometry: { type: 'Point', coordinates: at },
+            })
+            const r0 =
+              accuracy / (M_PER_PX_Z0 * Math.cos((at[1] * Math.PI) / 180))
+            m.setPaintProperty('user-accuracy', 'circle-radius', [
+              'interpolate',
+              ['exponential', 2],
+              ['zoom'],
+              0,
+              r0,
+              22,
+              r0 * 2 ** 22,
+            ])
+          }
+
+          // 2D GPS update glow fades out before 3D mode where Bus3DLayer draws the ground ring.
+          m.addSource('pings', {
+            type: 'geojson',
+            data: busesToGeoJSON([]),
+            promoteId: 'no',
+          })
+          m.addLayer({
+            id: 'bus-ping',
+            type: 'circle',
+            source: 'pings',
+            maxzoom: VEHICLE_3D_ZOOM[1],
+            paint: {
+              'circle-color': ['get', dark ? 'darkColor' : 'color'],
+              'circle-blur': PING_BLUR,
+              'circle-pitch-alignment': 'map',
+            },
+          })
+          // 2D moving trail ribbons behind LRT trains fade out across VEHICLE_3D_ZOOM.
+          m.addSource('train-trails', {
+            type: 'geojson',
+            data: { type: 'FeatureCollection', features: [] },
+          })
+          m.addLayer({
+            id: 'train-trails-glow',
+            type: 'line',
+            source: 'train-trails',
+            maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
+            layout: { 'line-cap': 'round', 'line-join': 'round' },
+            paint: {
+              'line-color': ['get', 'darkColor'],
+              'line-width': [
+                'interpolate',
+                ['linear'],
+                ['get', 't'],
+                0,
+                9,
+                1,
+                2.5,
+              ],
+              'line-blur': 4,
+              'line-opacity': 0,
+            },
+          })
+          m.addLayer({
+            id: 'train-trails',
+            type: 'line',
+            source: 'train-trails',
+            maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
+            layout: { 'line-cap': 'round', 'line-join': 'round' },
+            paint: {
+              'line-color': ['get', dark ? 'darkColor' : 'color'],
+              'line-width': [
+                'interpolate',
+                ['linear'],
+                ['get', 't'],
+                0,
+                4.5,
+                1,
+                1,
+              ],
+              'line-opacity': 0,
+            },
+          })
+          const initialBuses = busesToGeoJSON([])
+          if (busFeatures.current.size) {
+            initialBuses.features = [...busFeatures.current.values()].map(
+              (x) => x.feature,
+            )
+          }
+          busData.current = initialBuses
+          m.addSource('buses', {
+            type: 'geojson',
+            data: busData.current,
+            promoteId: 'no',
+          })
+          m.addLayer({
+            id: 'bus-glow',
+            type: 'circle',
+            source: 'buses',
+            maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
+            layout: {
+              'circle-sort-key': ['get', 'sortKey'],
+            },
+            paint: {
+              'circle-radius': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                10,
+                6,
+                12,
+                9,
+                LABEL_ZOOM[0],
+                14,
+                LABEL_ZOOM[1],
+                ['+', ['get', 'radius'], 9],
+                VEHICLE_3D_ZOOM[0],
+                ['+', ['get', 'radius'], 11],
+              ],
+              'circle-color': ['get', 'darkColor'],
+              'circle-blur': 0.85,
+              'circle-opacity': 0,
+            },
+          })
+          m.addLayer({
+            id: 'buses',
+            type: 'circle',
+            source: 'buses',
+            maxzoom: LABEL_ZOOM[1],
+            layout: {
+              'circle-sort-key': ['get', 'sortKey'],
+            },
+            paint: {
+              'circle-radius': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                11,
+                1.75,
+                12,
+                2.5,
+                LABEL_ZOOM[0],
+                5,
+                LABEL_ZOOM[1],
+                ['get', 'radius'],
+              ],
+              'circle-color': ['get', dark ? 'darkColor' : 'color'],
+              'circle-stroke-width': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                10,
+                0.75,
+                LABEL_ZOOM[1],
+                2,
+              ],
+              'circle-stroke-color': initialPalette.busRim,
+            },
+          })
+          const initialTrains = trainsToGeoJSON([])
+          if (trainFeatures.current.size) {
+            initialTrains.features = [...trainFeatures.current.values()].map(
+              (x) => x.feature,
+            )
+          }
+          trainData.current = initialTrains
+          m.addSource('trains', {
+            type: 'geojson',
+            data: trainData.current,
+            promoteId: 'no',
+          })
+          m.addLayer({
+            id: 'train-glow',
+            type: 'circle',
+            source: 'trains',
+            maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
+            layout: { 'circle-sort-key': ['get', 'sortKey'] },
+            paint: {
+              'circle-radius': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                10,
+                9,
+                11.5,
+                14,
+                12.8,
+                ['+', ['get', 'radius'], 9],
+              ],
+              'circle-color': ['get', 'darkColor'],
+              'circle-blur': 0.85,
+              'circle-opacity': initialPalette.busGlowOpacity,
+            },
+          })
+          m.addLayer({
+            id: 'trains',
+            type: 'circle',
+            source: 'trains',
+            maxzoom: 12.8,
+            layout: { 'circle-sort-key': ['get', 'sortKey'] },
             paint: {
               'circle-radius': [
                 'interpolate',
@@ -2669,813 +3146,508 @@ export function RouteMap({
                 ['zoom'],
                 10,
                 4,
-                13,
-                5.5,
-                16,
-                7.5,
+                11.5,
+                6,
+                12.8,
+                ['get', 'radius'],
               ],
-              'circle-color': initialPalette.stopFill,
-              'circle-stroke-color': [
-                'case',
-                ['==', ['get', 'mode'], 'mrt'],
-                mrtStationStroke,
-                lrtStationStroke,
+              'circle-color': ['get', dark ? 'darkColor' : 'color'],
+              'circle-stroke-width': 2,
+              'circle-stroke-color': initialPalette.busRim,
+            },
+          })
+          const bus3D = createBus3DLayer(
+            {
+              forEachVehicle: (visit, visualScale) => {
+                const now = performance.now()
+                for (const entry of busFeatures.current.values()) {
+                  const p = entry.feature.properties
+                  const c = entry.feature.geometry.coordinates
+                  const t0 = pings.current.get(p.no)
+                  const pingProgress =
+                    t0 !== undefined && now - t0 < PING_MS
+                      ? Math.max(0, (now - t0) / PING_MS)
+                      : 0
+                  visit(
+                    `bus:${p.no}`,
+                    c[0],
+                    c[1],
+                    p.bearing,
+                    p.color,
+                    p.textColor,
+                    p.label,
+                    p.kind,
+                    pingProgress,
+                  )
+                }
+                const metrics = trackMetricsRef.current
+                for (const entry of trainFeatures.current.values()) {
+                  const p = entry.feature.properties
+                  const t = entry.train
+                  const c = entry.feature.geometry.coordinates
+                  const track = resolveTrainTrack(t, metrics)
+                  const isAtGrade = p.kind === 'krl' || p.kind === 'whoosh'
+                  const carCount = isAtGrade
+                    ? 8
+                    : p.kind === 'lrt_jabodebek' || p.kind === 'mrt'
+                      ? 6
+                      : 2
+                  const cars = sampleArticulatedCars(
+                    [c[0], c[1]],
+                    p.bearing,
+                    track,
+                    carCount,
+                    visualScale,
+                  )
+                  const trainElevationFactor = isAtGrade
+                    ? 0
+                    : (cars[Math.floor(cars.length / 2)]?.elevationFactor ?? 1)
+                  const trail =
+                    t.vehicle_status === 'in_transit'
+                      ? sampleRearTrail(
+                          [c[0], c[1]],
+                          p.bearing,
+                          track,
+                          carCount,
+                          visualScale,
+                          TRAIL_3D_POINTS,
+                          TRAIL_3D_BASE_LENGTH_M * visualScale,
+                        )
+                      : undefined
+                  visit(
+                    `train:${p.no}`,
+                    c[0],
+                    c[1],
+                    p.bearing,
+                    p.color,
+                    p.textColor,
+                    p.label,
+                    p.kind,
+                    0,
+                    cars,
+                    trail,
+                    trainElevationFactor,
+                  )
+                }
+              },
+            },
+            {
+              dimOpacity: followVehicleRef.current
+                ? FOLLOW_DIM_BUS_3D_OPACITY
+                : DIM_BUS_3D_OPACITY,
+              occludedOutline: true,
+            },
+          )
+          bus3D.setSelected(selected3DId(selectedVehicleRef.current))
+          bus3D.setLighting(initialPalette.bus3d)
+          bus3DRef.current = bus3D
+          m.addLayer(bus3D.layer)
+          m.addLayer({
+            id: 'bus-heading',
+            type: 'symbol',
+            source: 'buses',
+            minzoom: ARROW_ZOOM[0],
+            maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
+            layout: {
+              'icon-image': busHeadingIconExpr(initialPalette.uiTone),
+              'icon-rotate': ['get', 'bearing'],
+              'icon-rotation-alignment': 'map',
+              'icon-pitch-alignment': 'viewport',
+              'icon-offset': [
+                'interpolate',
+                ['linear'],
+                ['+', ['get', 'radius'], 5],
+                0,
+                ['literal', [0, 0]],
+                100,
+                ['literal', [0, -100]],
               ],
-              'circle-stroke-width': [
+              'icon-allow-overlap': true,
+              'icon-ignore-placement': true,
+              'symbol-z-order': 'source',
+              'symbol-sort-key': ['get', 'sortKey'],
+            },
+            paint: {
+              'icon-opacity': fadeInOut(ARROW_ZOOM, VEHICLE_3D_ZOOM),
+            },
+          })
+          m.addLayer({
+            id: 'bus-badge',
+            type: 'symbol',
+            source: 'buses',
+            minzoom: LABEL_FADE[0],
+            maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
+            layout: {
+              'icon-image': busBadgeIconExpr(initialPalette.uiTone),
+              'icon-size': [
                 'interpolate',
                 ['linear'],
                 ['zoom'],
-                10,
-                2,
-                15,
-                3,
+                LABEL_FADE[0],
+                0.75,
+                LABEL_FADE[1],
+                1,
               ],
+              'icon-allow-overlap': true,
+              'icon-ignore-placement': true,
+              'symbol-z-order': 'source',
+              'symbol-sort-key': ['get', 'sortKey'],
             },
-          },
-          labels,
-        )
-        m.addLayer({
-          id: 'lrt-stops-hit',
-          type: 'circle',
-          source: 'lrt-stops',
-          layout: { visibility: stopVis },
-          paint: { 'circle-radius': 18, 'circle-opacity': 0 },
-        })
-        m.addLayer({
-          id: 'lrt-stop-label',
-          type: 'symbol',
-          source: 'lrt-stops',
-          minzoom: LRT_STATION_LABEL_ZOOM,
-          layout: {
-            visibility: stopVis,
-            'text-field': ['get', 'name'],
-            'text-font': ['Noto Sans Bold'],
-            'text-size': 12,
-            'text-max-width': 9,
-            'text-variable-anchor': ['top', 'bottom', 'left', 'right'],
-            'text-radial-offset': 0.9,
-          },
-          paint: {
-            'text-color': initialPalette.stopText,
-            'text-halo-color': initialPalette.labelHalo,
-            'text-halo-width': 1.75,
-          },
-        })
+            paint: {
+              'icon-opacity': fadeInOut(LABEL_FADE, VEHICLE_3D_ZOOM),
+            },
+          })
+          m.addLayer({
+            id: 'buses-hit',
+            type: 'circle',
+            source: 'buses',
+            layout: {
+              'circle-sort-key': ['get', 'sortKey'],
+            },
+            paint: {
+              'circle-radius': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                16,
+                12,
+                18,
+                20,
+                19,
+                26,
+              ],
+              'circle-opacity': 0,
+            },
+          })
+          // LRT badges and hit targets sit above street buses at transit interchanges.
+          m.addLayer({
+            id: 'train-heading',
+            type: 'symbol',
+            source: 'trains',
+            minzoom: LRT_ARROW_ZOOM[0],
+            maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
+            layout: {
+              'icon-image': busHeadingIconExpr(initialPalette.uiTone),
+              'icon-rotate': ['get', 'bearing'],
+              'icon-rotation-alignment': 'map',
+              'icon-pitch-alignment': 'viewport',
+              'icon-offset': [
+                'interpolate',
+                ['linear'],
+                ['+', ['get', 'radius'], 5],
+                0,
+                ['literal', [0, 0]],
+                100,
+                ['literal', [0, -100]],
+              ],
+              'icon-allow-overlap': true,
+              'icon-ignore-placement': true,
+              'symbol-z-order': 'source',
+              'symbol-sort-key': ['get', 'sortKey'],
+            },
+            paint: {
+              'icon-opacity': fadeInOut(LRT_ARROW_ZOOM, VEHICLE_3D_ZOOM),
+            },
+          })
+          m.addLayer({
+            id: 'train-badge',
+            type: 'symbol',
+            source: 'trains',
+            minzoom: LRT_LABEL_FADE[0],
+            maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
+            layout: {
+              'icon-image': busBadgeIconExpr(initialPalette.uiTone),
+              'icon-size': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                LRT_LABEL_FADE[0],
+                0.78,
+                LRT_LABEL_FADE[1],
+                1,
+              ],
+              'icon-allow-overlap': true,
+              'icon-ignore-placement': true,
+              'symbol-z-order': 'source',
+              'symbol-sort-key': ['get', 'sortKey'],
+            },
+            paint: {
+              'icon-opacity': fadeInOut(LRT_LABEL_FADE, VEHICLE_3D_ZOOM),
+            },
+          })
+          m.addLayer({
+            id: 'trains-hit',
+            type: 'circle',
+            source: 'trains',
+            layout: {
+              'circle-sort-key': ['get', 'sortKey'],
+            },
+            paint: {
+              'circle-radius': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                12,
+                14,
+                16,
+                18,
+                18,
+                24,
+                19,
+                28,
+              ],
+              'circle-opacity': 0,
+            },
+          })
+          // The city names sit where every route meets, so they go back on
+          // top of the buses. Positron uses label_city*, dark uses place_city*.
+          for (const id of [
+            'label_city',
+            'label_city_capital',
+            'place_city',
+            'place_city_large',
+          ])
+            if (m.getLayer(id)) m.moveLayer(id)
+          const sel = selectedVehicleRef.current
+          const initDim = followVehicleRef.current
+            ? FOLLOW_DIM_BUS_OPACITY
+            : DIM_BUS_OPACITY
+          applyMapTimePalette(m, initialPalette, {
+            hasSelectedBus: sel !== null,
+            selectedBusId: sel?.kind === 'bus' ? sel.id : '__none__',
+            hasPickedRoutes: pickedRef.current.size > 0,
+            pickedRouteOpacity: PICKED_ROUTE_OPACITY,
+            dimBusOpacity: initDim,
+            bus3DZoom: VEHICLE_3D_ZOOM,
+          })
+          applyLrtLayerPalette(m, initialPalette, {
+            hasSelection: sel !== null,
+            selectedTrainId: sel?.kind === 'train' ? sel.id : null,
+            dimOpacity: initDim,
+          })
+          setReady(true)
+        }
 
-        // Upcoming stops along the selected bus's route stay bright while others dim.
-        m.addSource('focus-stops', { type: 'geojson', data: toGeoJSON([]) })
-        m.addLayer({
-          id: 'focus-stops',
-          type: 'circle',
-          source: 'focus-stops',
-          paint: {
-            'circle-radius': [
-              'interpolate',
-              ['linear'],
-              ['zoom'],
-              11,
-              halte(3.5, 2.5),
-              16,
-              halte(6.5, 4.5),
-            ],
-            'circle-color': dark ? '#18202b' : '#ffffff',
-            'circle-stroke-color': ['get', dark ? 'darkColor' : 'color'],
-            'circle-stroke-width': 2.5,
-          },
-        })
-        m.addLayer({
-          id: 'focus-stop-label',
-          type: 'symbol',
-          source: 'focus-stops',
-          minzoom: 12.5,
-          layout: {
-            'text-field': ['get', 'name'],
-            'text-font': ['literal', ['Noto Sans Regular']],
-            'text-size': 11,
-            'text-max-width': 8,
-            'text-variable-anchor': ['top', 'bottom', 'left', 'right'],
-            'text-radial-offset': 0.85,
-            'symbol-sort-key': 1,
-          },
-          paint: {
-            'text-color': stopTextColor,
-            'text-halo-color': haloColor,
-            'text-halo-width': 1.75,
-          },
-        })
+        m.on('style.load', setupMapLayers)
+        /** Opens a popup with `el` at `at` and returns it. */
+        const popup = (
+          at: Parameters<InstanceType<typeof Popup>['setLngLat']>[0],
+          el: HTMLElement,
+          offset = 0,
+        ) =>
+          attachCrispPopup(
+            m,
+            new Popup({ closeButton: false, maxWidth: '260px', offset })
+              .setLngLat(at)
+              .setDOMContent(el)
+              .addTo(m),
+          )
+        let stopPopup: InstanceType<typeof Popup> | null = null
+        let vehiclePopup: InstanceType<typeof Popup> | null = null
+        let etaTimer: ReturnType<typeof setInterval> | null = null
+        let etaCtrl: AbortController | null = null
 
-        // Distinct marker and label for the selected bus's next_stop_name.
-        m.addSource('next-stop', { type: 'geojson', data: toGeoJSON([]) })
-        m.addLayer({
-          id: 'next-stop-ring',
-          type: 'circle',
-          source: 'next-stop',
-          paint: {
-            'circle-radius': 15,
-            'circle-color': ['get', dark ? 'darkColor' : 'color'],
-            'circle-opacity': dark ? 0.34 : 0.22,
-            'circle-blur': dark ? 0.45 : 0,
-            'circle-stroke-color': ['get', dark ? 'darkColor' : 'color'],
-            'circle-stroke-width': 2,
-          },
-        })
-        m.addLayer({
-          id: 'next-stop-dot',
-          type: 'circle',
-          source: 'next-stop',
-          paint: {
-            'circle-radius': 7,
-            'circle-color': dark ? '#18202b' : '#ffffff',
-            'circle-stroke-color': ['get', dark ? 'darkColor' : 'color'],
-            'circle-stroke-width': 3.5,
-          },
-        })
-        m.addLayer({
-          id: 'next-stop-label',
-          type: 'symbol',
-          source: 'next-stop',
-          layout: {
-            'text-field': ['get', 'name'],
-            'text-font': ['literal', ['Noto Sans Bold']],
-            'text-size': 13,
-            'text-max-width': 10,
-            'text-anchor': 'bottom',
-            'text-offset': [0, -1.25],
-            'text-allow-overlap': true,
-          },
-          paint: {
-            'text-color': stopTextColor,
-            'text-halo-color': haloColor,
-            'text-halo-width': 2.2,
-          },
-        })
+        /** Cancels any active LRT station ETA fetch and periodic refresh timer. */
+        const clearEtaRefresh = () => {
+          if (etaTimer) {
+            clearInterval(etaTimer)
+            etaTimer = null
+          }
+          etaCtrl?.abort()
+          etaCtrl = null
+        }
 
-        // How far off the user's location may be, drawn under the buses.
-        m.addSource('user-accuracy', { type: 'geojson', data: toGeoJSON([]) })
-        m.addLayer({
-          id: 'user-accuracy',
-          type: 'circle',
-          source: 'user-accuracy',
-          paint: {
-            'circle-color': USER_COLOR,
-            'circle-opacity': 0.12,
-            'circle-stroke-color': USER_COLOR,
-            'circle-stroke-opacity': 0.3,
-            'circle-stroke-width': 1,
-            'circle-pitch-alignment': 'map',
-          },
+        /** Collects unique buses and trains hit by a 3D balloon or hit-target circle. */
+        const vehicleItemsAtPoint = (point: { x: number; y: number }) => {
+          const seen = new Set<string>()
+          const items: Array<VehiclePickerItem> = []
+          const isDark = paletteRef.current.uiTone === 'dark'
+          for (const rawId of bus3DRef.current?.hitTestBalloon(
+            point.x,
+            point.y,
+          ) ?? []) {
+            const parsed = parse3DId(rawId)
+            if (!parsed) continue
+            const key = `${parsed.kind}:${parsed.id}`
+            if (seen.has(key)) continue
+            if (parsed.kind === 'bus') {
+              const entry = busFeatures.current.get(parsed.id)
+              if (!entry) continue
+              const p = entry.feature.properties
+              seen.add(key)
+              items.push({
+                kind: 'bus',
+                no: parsed.id,
+                code: p.code,
+                headsign: p.headsign,
+                color: isDark ? p.darkColor : p.color,
+                textColor: isDark ? p.darkTextColor : p.textColor,
+              })
+            } else {
+              const entry = trainFeatures.current.get(parsed.id)
+              if (!entry) continue
+              const p = entry.feature.properties
+              seen.add(key)
+              items.push({
+                kind: 'train',
+                mode:
+                  entry.train.mode ??
+                  inferRailMode(entry.train.operator, entry.train.route_code),
+                no: parsed.id,
+                code: p.code,
+                headsign: p.headsign,
+                color: isDark ? p.darkColor : p.color,
+                textColor: isDark ? p.darkTextColor : p.textColor,
+              })
+            }
+          }
+          const trainHits = m.getLayer('trains-hit')
+            ? m.queryRenderedFeatures([point.x, point.y], {
+                layers: ['trains-hit'],
+              })
+            : []
+          for (const f of trainHits) {
+            const p = f.properties
+            const no = String(p.no ?? '')
+            const key = `train:${no}`
+            if (!no || seen.has(key)) continue
+            seen.add(key)
+            const rawMode = String(p.mode ?? '')
+            const itemMode: RailMode =
+              rawMode === 'mrt' ||
+              rawMode === 'krl' ||
+              rawMode === 'whoosh' ||
+              rawMode === 'lrt'
+                ? rawMode
+                : inferRailMode(undefined, String(p.code ?? ''))
+            items.push({
+              kind: 'train',
+              mode: itemMode,
+              no,
+              code: String(p.code ?? ''),
+              headsign: String(p.headsign ?? ''),
+              color: String((isDark ? p.darkColor : p.color) ?? '#555555'),
+              textColor: String(
+                (isDark ? p.darkTextColor : p.textColor) ?? '#ffffff',
+              ),
+            })
+          }
+          const busHits = m.getLayer('buses-hit')
+            ? m.queryRenderedFeatures([point.x, point.y], {
+                layers: ['buses-hit'],
+              })
+            : []
+          for (const f of busHits) {
+            const p = f.properties
+            const no = String(p.no ?? '')
+            const key = `bus:${no}`
+            if (!no || seen.has(key)) continue
+            seen.add(key)
+            items.push({
+              kind: 'bus',
+              no,
+              code: String(p.code ?? ''),
+              headsign: String(p.headsign ?? ''),
+              color: String((isDark ? p.darkColor : p.color) ?? '#555555'),
+              textColor: String(
+                (isDark ? p.darkTextColor : p.textColor) ?? '#ffffff',
+              ),
+            })
+          }
+          return items
+        }
+        m.on('click', 'routes', (e) => {
+          if (suppressMapClickRef.current) return
+          // A click on a vehicle, stop, or station over a route goes to it.
+          if (vehicleItemsAtPoint(e.point).length) return
+          if (
+            m.getLayer('lrt-stops-hit') &&
+            m.queryRenderedFeatures(e.point, { layers: ['lrt-stops-hit'] })
+              .length
+          )
+            return
+          if (
+            m.getLayer('stops-hit') &&
+            m.queryRenderedFeatures(e.point, { layers: ['stops-hit'] }).length
+          )
+            return
+          const p = e.features?.[0]?.properties
+          if (p) popup(e.lngLat, textCard(String(p.code), String(p.name)))
         })
-        if (lastAccuracyRef.current) {
-          const { at, accuracy } = lastAccuracyRef.current
-          m.getSource<GeoJSONSource>('user-accuracy')?.setData({
+        /** Highlights a Transjakarta stop on the map and opens its interactive route card popup. */
+        const showStopPopup = (
+          at: [number, number],
+          name: string,
+          halte: boolean,
+          codes: Array<string>,
+        ) => {
+          vehiclePopup?.remove()
+          vehiclePopup = null
+          clearEtaRefresh()
+          const focus = m.getSource<GeoJSONSource>('stop-focus')
+          focus?.setData({
             type: 'Feature',
             properties: {},
             geometry: { type: 'Point', coordinates: at },
           })
-          const r0 =
-            accuracy / (M_PER_PX_Z0 * Math.cos((at[1] * Math.PI) / 180))
-          m.setPaintProperty('user-accuracy', 'circle-radius', [
-            'interpolate',
-            ['exponential', 2],
-            ['zoom'],
-            0,
-            r0,
-            22,
-            r0 * 2 ** 22,
-          ])
-        }
-
-        // 2D GPS update glow fades out before 3D mode where Bus3DLayer draws the ground ring.
-        m.addSource('pings', {
-          type: 'geojson',
-          data: busesToGeoJSON([]),
-          promoteId: 'no',
-        })
-        m.addLayer({
-          id: 'bus-ping',
-          type: 'circle',
-          source: 'pings',
-          maxzoom: VEHICLE_3D_ZOOM[1],
-          paint: {
-            'circle-color': ['get', dark ? 'darkColor' : 'color'],
-            'circle-blur': PING_BLUR,
-            'circle-pitch-alignment': 'map',
-          },
-        })
-        // 2D moving trail ribbons behind LRT trains fade out across VEHICLE_3D_ZOOM.
-        m.addSource('train-trails', {
-          type: 'geojson',
-          data: { type: 'FeatureCollection', features: [] },
-        })
-        m.addLayer({
-          id: 'train-trails-glow',
-          type: 'line',
-          source: 'train-trails',
-          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
-          layout: { 'line-cap': 'round', 'line-join': 'round' },
-          paint: {
-            'line-color': ['get', 'darkColor'],
-            'line-width': [
-              'interpolate',
-              ['linear'],
-              ['get', 't'],
-              0,
-              9,
-              1,
-              2.5,
-            ],
-            'line-blur': 4,
-            'line-opacity': 0,
-          },
-        })
-        m.addLayer({
-          id: 'train-trails',
-          type: 'line',
-          source: 'train-trails',
-          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
-          layout: { 'line-cap': 'round', 'line-join': 'round' },
-          paint: {
-            'line-color': ['get', dark ? 'darkColor' : 'color'],
-            'line-width': [
-              'interpolate',
-              ['linear'],
-              ['get', 't'],
-              0,
-              4.5,
-              1,
-              1,
-            ],
-            'line-opacity': 0,
-          },
-        })
-        m.addSource('buses', {
-          type: 'geojson',
-          data: busData.current,
-          promoteId: 'no',
-        })
-        m.addLayer({
-          id: 'bus-glow',
-          type: 'circle',
-          source: 'buses',
-          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
-          layout: {
-            'circle-sort-key': ['get', 'sortKey'],
-          },
-          paint: {
-            'circle-radius': [
-              'interpolate',
-              ['linear'],
-              ['zoom'],
-              10,
-              6,
-              12,
-              9,
-              LABEL_ZOOM[0],
-              14,
-              LABEL_ZOOM[1],
-              ['+', ['get', 'radius'], 9],
-              VEHICLE_3D_ZOOM[0],
-              ['+', ['get', 'radius'], 11],
-            ],
-            'circle-color': ['get', 'darkColor'],
-            'circle-blur': 0.85,
-            'circle-opacity': 0,
-          },
-        })
-        m.addLayer({
-          id: 'buses',
-          type: 'circle',
-          source: 'buses',
-          maxzoom: LABEL_ZOOM[1],
-          layout: {
-            'circle-sort-key': ['get', 'sortKey'],
-          },
-          paint: {
-            'circle-radius': [
-              'interpolate',
-              ['linear'],
-              ['zoom'],
-              11,
-              1.75,
-              12,
-              2.5,
-              LABEL_ZOOM[0],
-              5,
-              LABEL_ZOOM[1],
-              ['get', 'radius'],
-            ],
-            'circle-color': ['get', dark ? 'darkColor' : 'color'],
-            'circle-stroke-width': [
-              'interpolate',
-              ['linear'],
-              ['zoom'],
-              10,
-              0.75,
-              LABEL_ZOOM[1],
-              2,
-            ],
-            'circle-stroke-color': initialPalette.busRim,
-          },
-        })
-        m.addSource('trains', {
-          type: 'geojson',
-          data: trainData.current,
-          promoteId: 'no',
-        })
-        m.addLayer({
-          id: 'train-glow',
-          type: 'circle',
-          source: 'trains',
-          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
-          layout: { 'circle-sort-key': ['get', 'sortKey'] },
-          paint: {
-            'circle-radius': [
-              'interpolate',
-              ['linear'],
-              ['zoom'],
-              10,
-              9,
-              11.5,
-              14,
-              12.8,
-              ['+', ['get', 'radius'], 9],
-            ],
-            'circle-color': ['get', 'darkColor'],
-            'circle-blur': 0.85,
-            'circle-opacity': initialPalette.busGlowOpacity,
-          },
-        })
-        m.addLayer({
-          id: 'trains',
-          type: 'circle',
-          source: 'trains',
-          maxzoom: 12.8,
-          layout: { 'circle-sort-key': ['get', 'sortKey'] },
-          paint: {
-            'circle-radius': [
-              'interpolate',
-              ['linear'],
-              ['zoom'],
-              10,
-              4,
-              11.5,
-              6,
-              12.8,
-              ['get', 'radius'],
-            ],
-            'circle-color': ['get', dark ? 'darkColor' : 'color'],
-            'circle-stroke-width': 2,
-            'circle-stroke-color': initialPalette.busRim,
-          },
-        })
-        const bus3D = createBus3DLayer(
-          {
-            forEachVehicle: (visit, visualScale) => {
-              const now = performance.now()
-              for (const entry of busFeatures.current.values()) {
-                const p = entry.feature.properties
-                const c = entry.feature.geometry.coordinates
-                const t0 = pings.current.get(p.no)
-                const pingProgress =
-                  t0 !== undefined && now - t0 < PING_MS
-                    ? Math.max(0, (now - t0) / PING_MS)
-                    : 0
-                visit(
-                  `bus:${p.no}`,
-                  c[0],
-                  c[1],
-                  p.bearing,
-                  p.color,
-                  p.textColor,
-                  p.label,
-                  p.kind,
-                  pingProgress,
-                )
-              }
-              const metrics = trackMetricsRef.current
-              for (const entry of trainFeatures.current.values()) {
-                const p = entry.feature.properties
-                const t = entry.train
-                const c = entry.feature.geometry.coordinates
-                const track = resolveTrainTrack(t, metrics)
-                const isAtGrade = p.kind === 'krl' || p.kind === 'whoosh'
-                const carCount = isAtGrade
-                  ? 8
-                  : p.kind === 'lrt_jabodebek' || p.kind === 'mrt'
-                    ? 6
-                    : 2
-                const cars = sampleArticulatedCars(
-                  [c[0], c[1]],
-                  p.bearing,
-                  track,
-                  carCount,
-                  visualScale,
-                )
-                const trainElevationFactor = isAtGrade
-                  ? 0
-                  : (cars[Math.floor(cars.length / 2)]?.elevationFactor ?? 1)
-                const trail =
-                  t.vehicle_status === 'in_transit'
-                    ? sampleRearTrail(
-                        [c[0], c[1]],
-                        p.bearing,
-                        track,
-                        carCount,
-                        visualScale,
-                        TRAIL_3D_POINTS,
-                        TRAIL_3D_BASE_LENGTH_M * visualScale,
-                      )
-                    : undefined
-                visit(
-                  `train:${p.no}`,
-                  c[0],
-                  c[1],
-                  p.bearing,
-                  p.color,
-                  p.textColor,
-                  p.label,
-                  p.kind,
-                  0,
-                  cars,
-                  trail,
-                  trainElevationFactor,
-                )
-              }
-            },
-          },
-          {
-            dimOpacity: followVehicleRef.current
-              ? FOLLOW_DIM_BUS_3D_OPACITY
-              : DIM_BUS_3D_OPACITY,
-            occludedOutline: true,
-          },
-        )
-        bus3D.setSelected(selected3DId(selectedVehicleRef.current))
-        bus3D.setLighting(initialPalette.bus3d)
-        bus3DRef.current = bus3D
-        m.addLayer(bus3D.layer)
-        m.addLayer({
-          id: 'bus-heading',
-          type: 'symbol',
-          source: 'buses',
-          minzoom: ARROW_ZOOM[0],
-          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
-          layout: {
-            'icon-image': busHeadingIconExpr(initialPalette.uiTone),
-            'icon-rotate': ['get', 'bearing'],
-            'icon-rotation-alignment': 'map',
-            'icon-pitch-alignment': 'viewport',
-            'icon-offset': [
-              'interpolate',
-              ['linear'],
-              ['+', ['get', 'radius'], 5],
-              0,
-              ['literal', [0, 0]],
-              100,
-              ['literal', [0, -100]],
-            ],
-            'icon-allow-overlap': true,
-            'icon-ignore-placement': true,
-            'symbol-z-order': 'source',
-            'symbol-sort-key': ['get', 'sortKey'],
-          },
-          paint: {
-            'icon-opacity': fadeInOut(ARROW_ZOOM, VEHICLE_3D_ZOOM),
-          },
-        })
-        m.addLayer({
-          id: 'bus-badge',
-          type: 'symbol',
-          source: 'buses',
-          minzoom: LABEL_FADE[0],
-          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
-          layout: {
-            'icon-image': busBadgeIconExpr(initialPalette.uiTone),
-            'icon-size': [
-              'interpolate',
-              ['linear'],
-              ['zoom'],
-              LABEL_FADE[0],
-              0.75,
-              LABEL_FADE[1],
-              1,
-            ],
-            'icon-allow-overlap': true,
-            'icon-ignore-placement': true,
-            'symbol-z-order': 'source',
-            'symbol-sort-key': ['get', 'sortKey'],
-          },
-          paint: {
-            'icon-opacity': fadeInOut(LABEL_FADE, VEHICLE_3D_ZOOM),
-          },
-        })
-        m.addLayer({
-          id: 'buses-hit',
-          type: 'circle',
-          source: 'buses',
-          layout: {
-            'circle-sort-key': ['get', 'sortKey'],
-          },
-          paint: {
-            'circle-radius': [
-              'interpolate',
-              ['linear'],
-              ['zoom'],
-              16,
-              12,
-              18,
-              20,
-              19,
-              26,
-            ],
-            'circle-opacity': 0,
-          },
-        })
-        // LRT badges and hit targets sit above street buses at transit interchanges.
-        m.addLayer({
-          id: 'train-heading',
-          type: 'symbol',
-          source: 'trains',
-          minzoom: LRT_ARROW_ZOOM[0],
-          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
-          layout: {
-            'icon-image': busHeadingIconExpr(initialPalette.uiTone),
-            'icon-rotate': ['get', 'bearing'],
-            'icon-rotation-alignment': 'map',
-            'icon-pitch-alignment': 'viewport',
-            'icon-offset': [
-              'interpolate',
-              ['linear'],
-              ['+', ['get', 'radius'], 5],
-              0,
-              ['literal', [0, 0]],
-              100,
-              ['literal', [0, -100]],
-            ],
-            'icon-allow-overlap': true,
-            'icon-ignore-placement': true,
-            'symbol-z-order': 'source',
-            'symbol-sort-key': ['get', 'sortKey'],
-          },
-          paint: {
-            'icon-opacity': fadeInOut(LRT_ARROW_ZOOM, VEHICLE_3D_ZOOM),
-          },
-        })
-        m.addLayer({
-          id: 'train-badge',
-          type: 'symbol',
-          source: 'trains',
-          minzoom: LRT_LABEL_FADE[0],
-          maxzoom: VEHICLE_3D_ZOOM[1] + 0.05,
-          layout: {
-            'icon-image': busBadgeIconExpr(initialPalette.uiTone),
-            'icon-size': [
-              'interpolate',
-              ['linear'],
-              ['zoom'],
-              LRT_LABEL_FADE[0],
-              0.78,
-              LRT_LABEL_FADE[1],
-              1,
-            ],
-            'icon-allow-overlap': true,
-            'icon-ignore-placement': true,
-            'symbol-z-order': 'source',
-            'symbol-sort-key': ['get', 'sortKey'],
-          },
-          paint: {
-            'icon-opacity': fadeInOut(LRT_LABEL_FADE, VEHICLE_3D_ZOOM),
-          },
-        })
-        m.addLayer({
-          id: 'trains-hit',
-          type: 'circle',
-          source: 'trains',
-          layout: {
-            'circle-sort-key': ['get', 'sortKey'],
-          },
-          paint: {
-            'circle-radius': [
-              'interpolate',
-              ['linear'],
-              ['zoom'],
-              12,
-              14,
-              16,
-              18,
-              18,
-              24,
-              19,
-              28,
-            ],
-            'circle-opacity': 0,
-          },
-        })
-        // The city names sit where every route meets, so they go back on
-        // top of the buses. Positron uses label_city*, dark uses place_city*.
-        for (const id of [
-          'label_city',
-          'label_city_capital',
-          'place_city',
-          'place_city_large',
-        ])
-          if (m.getLayer(id)) m.moveLayer(id)
-        const sel = selectedVehicleRef.current
-        const initDim = followVehicleRef.current
-          ? FOLLOW_DIM_BUS_OPACITY
-          : DIM_BUS_OPACITY
-        applyMapTimePalette(m, initialPalette, {
-          hasSelectedBus: sel !== null,
-          selectedBusId: sel?.kind === 'bus' ? sel.id : '__none__',
-          hasPickedRoutes: pickedRef.current.size > 0,
-          pickedRouteOpacity: PICKED_ROUTE_OPACITY,
-          dimBusOpacity: initDim,
-          bus3DZoom: VEHICLE_3D_ZOOM,
-        })
-        applyLrtLayerPalette(m, initialPalette, {
-          hasSelection: sel !== null,
-          selectedTrainId: sel?.kind === 'train' ? sel.id : null,
-          dimOpacity: initDim,
-        })
-        setReady(true)
-      }
-
-      m.on('style.load', setupMapLayers)
-      /** Opens a popup with `el` at `at` and returns it. */
-      const popup = (
-        at: Parameters<InstanceType<typeof Popup>['setLngLat']>[0],
-        el: HTMLElement,
-        offset = 0,
-      ) =>
-        attachCrispPopup(
-          m,
-          new Popup({ closeButton: false, maxWidth: '260px', offset })
-            .setLngLat(at)
-            .setDOMContent(el)
-            .addTo(m),
-        )
-      let stopPopup: InstanceType<typeof Popup> | null = null
-      let vehiclePopup: InstanceType<typeof Popup> | null = null
-      let etaTimer: ReturnType<typeof setInterval> | null = null
-      let etaCtrl: AbortController | null = null
-
-      /** Cancels any active LRT station ETA fetch and periodic refresh timer. */
-      const clearEtaRefresh = () => {
-        if (etaTimer) {
-          clearInterval(etaTimer)
-          etaTimer = null
-        }
-        etaCtrl?.abort()
-        etaCtrl = null
-      }
-
-      /** Collects unique buses and trains hit by a 3D balloon or hit-target circle. */
-      const vehicleItemsAtPoint = (point: { x: number; y: number }) => {
-        const seen = new Set<string>()
-        const items: Array<VehiclePickerItem> = []
-        const isDark = paletteRef.current.uiTone === 'dark'
-        for (const rawId of bus3DRef.current?.hitTestBalloon(
-          point.x,
-          point.y,
-        ) ?? []) {
-          const parsed = parse3DId(rawId)
-          if (!parsed) continue
-          const key = `${parsed.kind}:${parsed.id}`
-          if (seen.has(key)) continue
-          if (parsed.kind === 'bus') {
-            const entry = busFeatures.current.get(parsed.id)
-            if (!entry) continue
-            const p = entry.feature.properties
-            seen.add(key)
-            items.push({
-              kind: 'bus',
-              no: parsed.id,
-              code: p.code,
-              headsign: p.headsign,
-              color: isDark ? p.darkColor : p.color,
-              textColor: isDark ? p.darkTextColor : p.textColor,
-            })
-          } else {
-            const entry = trainFeatures.current.get(parsed.id)
-            if (!entry) continue
-            const p = entry.feature.properties
-            seen.add(key)
-            items.push({
-              kind: 'train',
-              mode:
-                entry.train.mode ??
-                inferRailMode(entry.train.operator, entry.train.route_code),
-              no: parsed.id,
-              code: p.code,
-              headsign: p.headsign,
-              color: isDark ? p.darkColor : p.color,
-              textColor: isDark ? p.darkTextColor : p.textColor,
-            })
+          const targetName = normalizeStopName(name)
+          let incoming = 0
+          if (targetName) {
+            for (const b of fleetRef.current.values()) {
+              if (normalizeStopName(b.next_stop_name) === targetName) incoming++
+            }
           }
-        }
-        const trainHits = m.getLayer('trains-hit')
-          ? m.queryRenderedFeatures([point.x, point.y], {
-              layers: ['trains-hit'],
-            })
-          : []
-        for (const f of trainHits) {
-          const p = f.properties
-          const no = String(p.no ?? '')
-          const key = `train:${no}`
-          if (!no || seen.has(key)) continue
-          seen.add(key)
-          const rawMode = String(p.mode ?? '')
-          const itemMode: RailMode =
-            rawMode === 'mrt' ||
-            rawMode === 'krl' ||
-            rawMode === 'whoosh' ||
-            rawMode === 'lrt'
-              ? rawMode
-              : inferRailMode(undefined, String(p.code ?? ''))
-          items.push({
-            kind: 'train',
-            mode: itemMode,
-            no,
-            code: String(p.code ?? ''),
-            headsign: String(p.headsign ?? ''),
-            color: String((isDark ? p.darkColor : p.color) ?? '#555555'),
-            textColor: String(
-              (isDark ? p.darkTextColor : p.textColor) ?? '#ffffff',
+          const opened = popup(
+            at,
+            stopCard(
+              name,
+              halte,
+              codes,
+              routesRef.current,
+              incoming,
+              paletteRef.current.uiTone === 'dark',
+              (code) => {
+                opened.remove()
+                stopFollowVehicle()
+                vehicleSheetOpenRef.current = true
+                setVehicleSheetOpen(true)
+                setSelectedVehicle(null)
+                onRoutesChangeRef.current([code])
+              },
             ),
+            14,
+          )
+          stopPopup = opened
+          opened.on('close', () => {
+            if (stopPopup === opened) focus?.setData(toGeoJSON([]))
           })
         }
-        const busHits = m.getLayer('buses-hit')
-          ? m.queryRenderedFeatures([point.x, point.y], {
-              layers: ['buses-hit'],
-            })
-          : []
-        for (const f of busHits) {
-          const p = f.properties
-          const no = String(p.no ?? '')
-          const key = `bus:${no}`
-          if (!no || seen.has(key)) continue
-          seen.add(key)
-          items.push({
-            kind: 'bus',
-            no,
-            code: String(p.code ?? ''),
-            headsign: String(p.headsign ?? ''),
-            color: String((isDark ? p.darkColor : p.color) ?? '#555555'),
-            textColor: String(
-              (isDark ? p.darkTextColor : p.textColor) ?? '#ffffff',
-            ),
+        /** Highlights a rail station and opens its live ETA card refreshed every 30s. */
+        const showLrtStationPopup = (
+          at: [number, number],
+          stopId: string,
+          name: string,
+          operator: string,
+          hasPid: boolean,
+          codes: Array<string>,
+          stationMode: RailMode = 'lrt',
+          elevation?: 'elevated' | 'underground',
+        ) => {
+          vehiclePopup?.remove()
+          vehiclePopup = null
+          clearEtaRefresh()
+          const focusSource = m.getSource<GeoJSONSource>('stop-focus')
+          focusSource?.setData({
+            type: 'Feature',
+            properties: {},
+            geometry: { type: 'Point', coordinates: at },
           })
-        }
-        return items
-      }
-      m.on('click', 'routes', (e) => {
-        if (suppressMapClickRef.current) return
-        // A click on a vehicle, stop, or station over a route goes to it.
-        if (vehicleItemsAtPoint(e.point).length) return
-        if (
-          m.getLayer('lrt-stops-hit') &&
-          m.queryRenderedFeatures(e.point, { layers: ['lrt-stops-hit'] }).length
-        )
-          return
-        if (
-          m.getLayer('stops-hit') &&
-          m.queryRenderedFeatures(e.point, { layers: ['stops-hit'] }).length
-        )
-          return
-        const p = e.features?.[0]?.properties
-        if (p) popup(e.lngLat, textCard(String(p.code), String(p.name)))
-      })
-      /** Highlights a Transjakarta stop on the map and opens its interactive route card popup. */
-      const showStopPopup = (
-        at: [number, number],
-        name: string,
-        halte: boolean,
-        codes: Array<string>,
-      ) => {
-        vehiclePopup?.remove()
-        vehiclePopup = null
-        clearEtaRefresh()
-        const focus = m.getSource<GeoJSONSource>('stop-focus')
-        focus?.setData({
-          type: 'Feature',
-          properties: {},
-          geometry: { type: 'Point', coordinates: at },
-        })
-        const targetName = normalizeStopName(name)
-        let incoming = 0
-        if (targetName) {
-          for (const b of fleetRef.current.values()) {
-            if (normalizeStopName(b.next_stop_name) === targetName) incoming++
-          }
-        }
-        const opened = popup(
-          at,
-          stopCard(
+          const { el, etaBox } = stationCard(
             name,
-            halte,
+            operator,
+            hasPid,
             codes,
-            routesRef.current,
-            incoming,
+            railRoutesRef.current,
             paletteRef.current.uiTone === 'dark',
             (code) => {
               opened.remove()
@@ -3485,358 +3657,365 @@ export function RouteMap({
               setSelectedVehicle(null)
               onRoutesChangeRef.current([code])
             },
-          ),
-          14,
-        )
-        stopPopup = opened
-        opened.on('close', () => {
-          if (stopPopup === opened) focus?.setData(toGeoJSON([]))
+            stationMode,
+            elevation,
+          )
+          const opened = popup(at, el, 14)
+          stopPopup = opened
+          const etaPrefix =
+            stationMode === 'mrt'
+              ? '/mrt'
+              : stationMode === 'krl' || stationMode === 'whoosh'
+                ? '/rail'
+                : '/lrt'
+
+          /** Fetches live station ETA and renders arrival rows inside the popup. */
+          const loadEta = () => {
+            etaCtrl?.abort()
+            const ctrl = new AbortController()
+            etaCtrl = ctrl
+            fetch(
+              `${API}${etaPrefix}/stops/${encodeURIComponent(stopId)}/eta`,
+              {
+                signal: ctrl.signal,
+              },
+            )
+              .then((r) => (r.ok ? r.json() : Promise.reject(r)))
+              .then((eta: StopEtaResponse) => {
+                if (ctrl.signal.aborted || stopPopup !== opened) return
+                renderStationEta(
+                  etaBox,
+                  eta,
+                  paletteRef.current.uiTone === 'dark',
+                  (trainId) => {
+                    opened.remove()
+                    focusSource?.setData(toGeoJSON([]))
+                    stopFollowVehicle()
+                    vehicleSheetOpenRef.current = true
+                    setVehicleSheetOpen(true)
+                    setSelectedVehicle({
+                      kind: 'train',
+                      id: trainId,
+                      mode: stationMode,
+                    })
+                  },
+                )
+              })
+              .catch(() => {
+                if (ctrl.signal.aborted || stopPopup !== opened) return
+                etaBox.replaceChildren()
+                const err = document.createElement('p')
+                err.className = 'stop-eta-status'
+                err.textContent = 'Gagal memuat jadwal kedatangan.'
+                etaBox.append(err)
+              })
+          }
+
+          loadEta()
+          etaTimer = setInterval(loadEta, ETA_REFRESH_MS)
+          opened.on('close', () => {
+            if (stopPopup === opened) {
+              clearEtaRefresh()
+              focusSource?.setData(toGeoJSON([]))
+            }
+          })
+        }
+        openStopPopupRef.current = (stop) => {
+          showStopPopup(
+            [stop.lon, stop.lat],
+            stop.name,
+            stop.type === 'halte',
+            stop.routes,
+          )
+        }
+        openLrtStationPopupRef.current = (stop) => {
+          const stationMode: RailMode =
+            stop.mode ?? inferRailMode(stop.operator, stop.routes[0], stop.type)
+          showLrtStationPopup(
+            [stop.lon, stop.lat],
+            stop.stop_id,
+            stop.name,
+            stop.operator,
+            stop.has_pid,
+            stop.routes,
+            stationMode,
+            stop.elevation,
+          )
+        }
+        m.on('click', 'lrt-stops-hit', (e) => {
+          if (suppressMapClickRef.current) return
+          if (vehicleItemsAtPoint(e.point).length) return
+          const f = e.features?.[0]
+          if (f?.geometry.type !== 'Point') return
+          const stopId = String(f.properties.stop_id ?? '')
+          if (!stopId) return
+          const rawMode = String(f.properties.mode ?? '')
+          const stationMode: RailMode =
+            rawMode === 'mrt' ||
+            rawMode === 'krl' ||
+            rawMode === 'whoosh' ||
+            rawMode === 'lrt'
+              ? rawMode
+              : inferRailMode(
+                  String(f.properties.operator ?? ''),
+                  String(f.properties.routes ?? '').split(',')[0],
+                  String(f.properties.type ?? ''),
+                )
+          const rawElev = String(f.properties.elevation ?? '')
+          const elevation =
+            rawElev === 'elevated' || rawElev === 'underground'
+              ? rawElev
+              : undefined
+          showLrtStationPopup(
+            f.geometry.coordinates as [number, number],
+            stopId,
+            String(f.properties.name ?? ''),
+            String(
+              f.properties.operator ??
+                (stationMode === 'mrt'
+                  ? 'MRT Jakarta'
+                  : stationMode === 'whoosh'
+                    ? 'Whoosh'
+                    : stationMode === 'krl'
+                      ? 'KRL Commuter Line'
+                      : 'LRT'),
+            ),
+            Boolean(f.properties.has_pid),
+            String(f.properties.routes ?? '')
+              .split(',')
+              .filter(Boolean),
+            stationMode,
+            elevation,
+          )
         })
-      }
-      /** Highlights a rail station and opens its live ETA card refreshed every 30s. */
-      const showLrtStationPopup = (
-        at: [number, number],
-        stopId: string,
-        name: string,
-        operator: string,
-        hasPid: boolean,
-        codes: Array<string>,
-        stationMode: RailMode = 'lrt',
-        elevation?: 'elevated' | 'underground',
-      ) => {
-        vehiclePopup?.remove()
-        vehiclePopup = null
-        clearEtaRefresh()
-        const focusSource = m.getSource<GeoJSONSource>('stop-focus')
-        focusSource?.setData({
-          type: 'Feature',
-          properties: {},
-          geometry: { type: 'Point', coordinates: at },
+        m.on('click', 'stops-hit', (e) => {
+          if (suppressMapClickRef.current) return
+          if (vehicleItemsAtPoint(e.point).length) return
+          if (
+            m.getLayer('lrt-stops-hit') &&
+            m.queryRenderedFeatures(e.point, { layers: ['lrt-stops-hit'] })
+              .length
+          )
+            return
+          const f = e.features?.[0]
+          if (f?.geometry.type !== 'Point') return
+          showStopPopup(
+            f.geometry.coordinates as [number, number],
+            String(f.properties.name),
+            Boolean(f.properties.halte),
+            String(f.properties.routes).split(',').filter(Boolean),
+          )
         })
-        const { el, etaBox } = stationCard(
-          name,
-          operator,
-          hasPid,
-          codes,
-          railRoutesRef.current,
-          paletteRef.current.uiTone === 'dark',
-          (code) => {
-            opened.remove()
+        // Handle bus, train, and 3D balloon clicks together so overlapping hits fire once.
+        m.on('click', (e) => {
+          if (suppressMapClickRef.current) return
+          setTab('map')
+          const items = vehicleItemsAtPoint(e.point)
+          if (!items.length) {
+            vehiclePopup?.remove()
+            vehiclePopup = null
+            // On mobile while following, an empty map tap collapses the detail
+            // sheet or leaves the compact follow bar active instead of exiting.
+            if (!wideRef.current && followVehicleRef.current) {
+              if (vehicleSheetOpenRef.current) minimizeVehicleSheet()
+              return
+            }
             stopFollowVehicle()
             vehicleSheetOpenRef.current = true
             setVehicleSheetOpen(true)
             setSelectedVehicle(null)
-            onRoutesChangeRef.current([code])
-          },
-          stationMode,
-          elevation,
-        )
-        const opened = popup(at, el, 14)
-        stopPopup = opened
-        const etaPrefix =
-          stationMode === 'mrt'
-            ? '/mrt'
-            : stationMode === 'krl' || stationMode === 'whoosh'
-              ? '/rail'
-              : '/lrt'
-
-        /** Fetches live station ETA and renders arrival rows inside the popup. */
-        const loadEta = () => {
-          etaCtrl?.abort()
-          const ctrl = new AbortController()
-          etaCtrl = ctrl
-          fetch(`${API}${etaPrefix}/stops/${encodeURIComponent(stopId)}/eta`, {
-            signal: ctrl.signal,
-          })
-            .then((r) => (r.ok ? r.json() : Promise.reject(r)))
-            .then((eta: StopEtaResponse) => {
-              if (ctrl.signal.aborted || stopPopup !== opened) return
-              renderStationEta(
-                etaBox,
-                eta,
-                paletteRef.current.uiTone === 'dark',
-                (trainId) => {
-                  opened.remove()
-                  focusSource?.setData(toGeoJSON([]))
-                  stopFollowVehicle()
-                  vehicleSheetOpenRef.current = true
-                  setVehicleSheetOpen(true)
-                  setSelectedVehicle({
-                    kind: 'train',
-                    id: trainId,
-                    mode: stationMode,
-                  })
-                },
-              )
-            })
-            .catch(() => {
-              if (ctrl.signal.aborted || stopPopup !== opened) return
-              etaBox.replaceChildren()
-              const err = document.createElement('p')
-              err.className = 'stop-eta-status'
-              err.textContent = 'Gagal memuat jadwal kedatangan.'
-              etaBox.append(err)
-            })
-        }
-
-        loadEta()
-        etaTimer = setInterval(loadEta, ETA_REFRESH_MS)
-        opened.on('close', () => {
-          if (stopPopup === opened) {
-            clearEtaRefresh()
-            focusSource?.setData(toGeoJSON([]))
+            return
           }
-        })
-      }
-      openStopPopupRef.current = (stop) => {
-        showStopPopup(
-          [stop.lon, stop.lat],
-          stop.name,
-          stop.type === 'halte',
-          stop.routes,
-        )
-      }
-      openLrtStationPopupRef.current = (stop) => {
-        const stationMode: RailMode =
-          stop.mode ?? inferRailMode(stop.operator, stop.routes[0], stop.type)
-        showLrtStationPopup(
-          [stop.lon, stop.lat],
-          stop.stop_id,
-          stop.name,
-          stop.operator,
-          stop.has_pid,
-          stop.routes,
-          stationMode,
-          stop.elevation,
-        )
-      }
-      m.on('click', 'lrt-stops-hit', (e) => {
-        if (suppressMapClickRef.current) return
-        if (vehicleItemsAtPoint(e.point).length) return
-        const f = e.features?.[0]
-        if (f?.geometry.type !== 'Point') return
-        const stopId = String(f.properties.stop_id ?? '')
-        if (!stopId) return
-        const rawMode = String(f.properties.mode ?? '')
-        const stationMode: RailMode =
-          rawMode === 'mrt' ||
-          rawMode === 'krl' ||
-          rawMode === 'whoosh' ||
-          rawMode === 'lrt'
-            ? rawMode
-            : inferRailMode(
-                String(f.properties.operator ?? ''),
-                String(f.properties.routes ?? '').split(',')[0],
-                String(f.properties.type ?? ''),
-              )
-        const rawElev = String(f.properties.elevation ?? '')
-        const elevation =
-          rawElev === 'elevated' || rawElev === 'underground'
-            ? rawElev
-            : undefined
-        showLrtStationPopup(
-          f.geometry.coordinates as [number, number],
-          stopId,
-          String(f.properties.name ?? ''),
-          String(
-            f.properties.operator ??
-              (stationMode === 'mrt'
-                ? 'MRT Jakarta'
-                : stationMode === 'whoosh'
-                  ? 'Whoosh'
-                  : stationMode === 'krl'
-                    ? 'KRL Commuter Line'
-                    : 'LRT'),
-          ),
-          Boolean(f.properties.has_pid),
-          String(f.properties.routes ?? '')
-            .split(',')
-            .filter(Boolean),
-          stationMode,
-          elevation,
-        )
-      })
-      m.on('click', 'stops-hit', (e) => {
-        if (suppressMapClickRef.current) return
-        if (vehicleItemsAtPoint(e.point).length) return
-        if (
-          m.getLayer('lrt-stops-hit') &&
-          m.queryRenderedFeatures(e.point, { layers: ['lrt-stops-hit'] }).length
-        )
-          return
-        const f = e.features?.[0]
-        if (f?.geometry.type !== 'Point') return
-        showStopPopup(
-          f.geometry.coordinates as [number, number],
-          String(f.properties.name),
-          Boolean(f.properties.halte),
-          String(f.properties.routes).split(',').filter(Boolean),
-        )
-      })
-      // Handle bus, train, and 3D balloon clicks together so overlapping hits fire once.
-      m.on('click', (e) => {
-        if (suppressMapClickRef.current) return
-        setTab('map')
-        const items = vehicleItemsAtPoint(e.point)
-        if (!items.length) {
           vehiclePopup?.remove()
           vehiclePopup = null
-          // On mobile while following, an empty map tap collapses the detail
-          // sheet or leaves the compact follow bar active instead of exiting.
-          if (!wideRef.current && followVehicleRef.current) {
-            if (vehicleSheetOpenRef.current) minimizeVehicleSheet()
-            return
-          }
-          stopFollowVehicle()
-          vehicleSheetOpenRef.current = true
-          setVehicleSheetOpen(true)
-          setSelectedVehicle(null)
-          return
-        }
-        vehiclePopup?.remove()
-        vehiclePopup = null
-        const pickItem = (item: {
-          kind: 'bus' | 'train'
-          mode?: RailMode
-          no: string
-        }) => {
-          const cur = selectedVehicleRef.current
-          if (cur && cur.kind === item.kind && cur.id === item.no) {
-            if (!wideRef.current && !vehicleSheetOpenRef.current) {
-              expandVehicleSheet()
+          const pickItem = (item: {
+            kind: 'bus' | 'train'
+            mode?: RailMode
+            no: string
+          }) => {
+            const cur = selectedVehicleRef.current
+            if (cur && cur.kind === item.kind && cur.id === item.no) {
+              if (!wideRef.current && !vehicleSheetOpenRef.current) {
+                expandVehicleSheet()
+              }
+              return
             }
+            stopFollowVehicle()
+            vehicleSheetOpenRef.current = true
+            setVehicleSheetOpen(true)
+            setSelectedVehicle(
+              item.kind === 'train'
+                ? { kind: 'train', id: item.no, mode: item.mode ?? 'lrt' }
+                : { kind: 'bus', id: item.no },
+            )
+          }
+          if (items.length === 1) {
+            pickItem(items[0])
             return
           }
-          stopFollowVehicle()
-          vehicleSheetOpenRef.current = true
-          setVehicleSheetOpen(true)
-          setSelectedVehicle(
-            item.kind === 'train'
-              ? { kind: 'train', id: item.no, mode: item.mode ?? 'lrt' }
-              : { kind: 'bus', id: item.no },
+          const opened = popup(
+            e.lngLat,
+            vehiclePickerCard(items, (item) => {
+              opened.remove()
+              pickItem(item)
+            }),
+            12,
+          )
+          vehiclePopup = opened
+          opened.on('close', () => {
+            if (vehiclePopup === opened) vehiclePopup = null
+          })
+        })
+        m.on('zoomstart', () => {
+          zoomingRef.current = true
+        })
+        m.on('zoomend', () => {
+          zoomingRef.current = false
+        })
+        m.on('moveend', () => {
+          if (followVehicleRef.current && !pitchAnimatingRef.current) {
+            followSettledRef.current = true
+          }
+          // Flush only dirty buses that are now inside the viewport after pan/zoom finishes.
+          const busSource = m.getSource<GeoJSONSource>('buses')
+          const dirty = geoDirtyBusesRef.current
+          if (!busSource || !dirty.size) return
+          const curSel = selectedVehicleRef.current
+          const selBusId = curSel?.kind === 'bus' ? curSel.id : null
+          const b = m.getBounds()
+          const minLng = b.getWest() - VIEWPORT_PAD_DEG
+          const maxLng = b.getEast() + VIEWPORT_PAD_DEG
+          const minLat = b.getSouth() - VIEWPORT_PAD_DEG
+          const maxLat = b.getNorth() + VIEWPORT_PAD_DEG
+          const updates: Array<GeoJSONFeatureDiff> = []
+          for (const no of dirty) {
+            const entry = busFeatures.current.get(no)
+            if (!entry) {
+              dirty.delete(no)
+              continue
+            }
+            const c = entry.feature.geometry.coordinates
+            if (
+              no !== selBusId &&
+              (c[0] < minLng || c[0] > maxLng || c[1] < minLat || c[1] > maxLat)
+            ) {
+              continue
+            }
+            dirty.delete(no)
+            deferred3DBusesRef.current.delete(no)
+            updates.push({
+              id: no,
+              newGeometry: { type: 'Point', coordinates: c },
+              addOrUpdateProperties: [
+                { key: 'bearing', value: entry.feature.properties.bearing },
+              ],
+            })
+          }
+          if (updates.length) void busSource.updateData({ update: updates })
+        })
+        const interactiveLayers = [
+          'routes',
+          'stops-hit',
+          'lrt-stops-hit',
+          'buses-hit',
+          'trains-hit',
+        ]
+        const canvas = m.getCanvas()
+        let hoverRaf = 0
+        let lastHoverPoint: { x: number; y: number } | null = null
+        let lastCursor = ''
+        /** Runs at most one hover hit-test per animation frame and updates cursor only on change. */
+        const flushHover = () => {
+          hoverRaf = 0
+          const pt = lastHoverPoint
+          if (
+            !pt ||
+            pointerDownRef.current ||
+            draggingRef.current ||
+            zoomingRef.current
+          ) {
+            return
+          }
+          const hitBalloon =
+            (bus3DRef.current?.hitTestBalloon(pt.x, pt.y).length ?? 0) > 0
+          let hit = hitBalloon
+          if (!hit) {
+            const layers = interactiveLayers.filter((id) => m.getLayer(id))
+            hit =
+              layers.length > 0 &&
+              m.queryRenderedFeatures([pt.x, pt.y], { layers }).length > 0
+          }
+          const nextCursor = hit ? 'pointer' : ''
+          if (nextCursor !== lastCursor) {
+            lastCursor = nextCursor
+            canvas.style.cursor = nextCursor
+          }
+        }
+        m.on('mousemove', (e) => {
+          if (
+            pointerDownRef.current ||
+            draggingRef.current ||
+            zoomingRef.current
+          ) {
+            return
+          }
+          lastHoverPoint = e.point
+          if (hoverRaf === 0) {
+            hoverRaf = requestAnimationFrame(flushHover)
+          }
+        })
+        /** Tracks pointer gestures so drags never jump follow cameras or trigger clicks. */
+        const onPointerDown = () => {
+          pointerDownRef.current = true
+          if (suppressClickTimerRef.current) {
+            clearTimeout(suppressClickTimerRef.current)
+            suppressClickTimerRef.current = null
+          }
+          suppressMapClickRef.current = false
+        }
+        /** Resumes follow camera updates once the pointer gesture finishes. */
+        const onPointerUp = () => {
+          pointerDownRef.current = false
+          if (draggingRef.current || suppressMapClickRef.current) {
+            markDragClickSuppressed(true)
+          }
+        }
+        /** Lets the browser restore a dropped WebGL context and warns the user. */
+        const onContextLost = (e: Event) => {
+          e.preventDefault()
+          setNotice(
+            'Tampilan peta terganggu. Muat ulang halaman jika peta tetap kosong.',
           )
         }
-        if (items.length === 1) {
-          pickItem(items[0])
-          return
+        /** Clears the WebGL warning and redraws the map once the context returns. */
+        const onContextRestored = () => {
+          setNotice(null)
+          m.triggerRepaint()
         }
-        const opened = popup(
-          e.lngLat,
-          vehiclePickerCard(items, (item) => {
-            opened.remove()
-            pickItem(item)
-          }),
-          12,
-        )
-        vehiclePopup = opened
-        opened.on('close', () => {
-          if (vehiclePopup === opened) vehiclePopup = null
-        })
-      })
-      m.on('zoomstart', () => {
-        zoomingRef.current = true
-      })
-      m.on('zoomend', () => {
-        zoomingRef.current = false
-      })
-      m.on('moveend', () => {
-        if (followVehicleRef.current && !pitchAnimatingRef.current) {
-          followSettledRef.current = true
-        }
-        // Flush buses that entered the viewport after pan/zoom finishes.
-        const busSource = m.getSource<GeoJSONSource>('buses')
-        if (!busSource || !busFeatures.current.size) return
-        const curSel = selectedVehicleRef.current
-        const selBusId = curSel?.kind === 'bus' ? curSel.id : null
-        const b = m.getBounds()
-        const minLng = b.getWest() - VIEWPORT_PAD_DEG
-        const maxLng = b.getEast() + VIEWPORT_PAD_DEG
-        const minLat = b.getSouth() - VIEWPORT_PAD_DEG
-        const maxLat = b.getNorth() + VIEWPORT_PAD_DEG
-        const updates: Array<GeoJSONFeatureDiff> = []
-        for (const [no, entry] of busFeatures.current) {
-          const c = entry.feature.geometry.coordinates
-          if (
-            no !== selBusId &&
-            (c[0] < minLng || c[0] > maxLng || c[1] < minLat || c[1] > maxLat)
-          ) {
-            continue
+        canvas.addEventListener('pointerdown', onPointerDown)
+        window.addEventListener('pointerup', onPointerUp)
+        window.addEventListener('pointercancel', onPointerUp)
+        window.addEventListener('blur', onPointerUp)
+        canvas.addEventListener('webglcontextlost', onContextLost)
+        canvas.addEventListener('webglcontextrestored', onContextRestored)
+        cleanupCanvas = () => {
+          if (hoverRaf !== 0) {
+            cancelAnimationFrame(hoverRaf)
+            hoverRaf = 0
           }
-          updates.push({
-            id: no,
-            newGeometry: { type: 'Point', coordinates: c },
-            addOrUpdateProperties: [
-              { key: 'bearing', value: entry.feature.properties.bearing },
-            ],
-          })
+          clearEtaRefresh()
+          stopPopup?.remove()
+          vehiclePopup?.remove()
+          canvas.removeEventListener('pointerdown', onPointerDown)
+          window.removeEventListener('pointerup', onPointerUp)
+          window.removeEventListener('pointercancel', onPointerUp)
+          window.removeEventListener('blur', onPointerUp)
+          canvas.removeEventListener('webglcontextlost', onContextLost)
+          canvas.removeEventListener('webglcontextrestored', onContextRestored)
         }
-        if (updates.length) void busSource.updateData({ update: updates })
-      })
-      const interactiveLayers = [
-        'routes',
-        'stops-hit',
-        'lrt-stops-hit',
-        'buses-hit',
-        'trains-hit',
-      ]
-      m.on('mousemove', (e) => {
-        const layers = interactiveLayers.filter((id) => m.getLayer(id))
-        const hitBalloon =
-          (bus3DRef.current?.hitTestBalloon(e.point.x, e.point.y).length ?? 0) >
-          0
-        const hitLayer =
-          layers.length > 0 &&
-          m.queryRenderedFeatures(e.point, { layers }).length > 0
-        m.getCanvas().style.cursor = hitBalloon || hitLayer ? 'pointer' : ''
-      })
-      const canvas = m.getCanvas()
-      /** Tracks pointer gestures so drags never jump follow cameras or trigger clicks. */
-      const onPointerDown = () => {
-        pointerDownRef.current = true
-        if (suppressClickTimerRef.current) {
-          clearTimeout(suppressClickTimerRef.current)
-          suppressClickTimerRef.current = null
-        }
-        suppressMapClickRef.current = false
-      }
-      /** Resumes follow camera updates once the pointer gesture finishes. */
-      const onPointerUp = () => {
-        pointerDownRef.current = false
-        if (draggingRef.current || suppressMapClickRef.current) {
-          markDragClickSuppressed(true)
-        }
-      }
-      /** Lets the browser restore a dropped WebGL context and warns the user. */
-      const onContextLost = (e: Event) => {
-        e.preventDefault()
-        setNotice(
-          'Tampilan peta terganggu. Muat ulang halaman jika peta tetap kosong.',
-        )
-      }
-      /** Clears the WebGL warning and redraws the map once the context returns. */
-      const onContextRestored = () => {
-        setNotice(null)
-        m.triggerRepaint()
-      }
-      canvas.addEventListener('pointerdown', onPointerDown)
-      window.addEventListener('pointerup', onPointerUp)
-      window.addEventListener('pointercancel', onPointerUp)
-      window.addEventListener('blur', onPointerUp)
-      canvas.addEventListener('webglcontextlost', onContextLost)
-      canvas.addEventListener('webglcontextrestored', onContextRestored)
-      cleanupCanvas = () => {
-        clearEtaRefresh()
-        stopPopup?.remove()
-        vehiclePopup?.remove()
-        canvas.removeEventListener('pointerdown', onPointerDown)
-        window.removeEventListener('pointerup', onPointerUp)
-        window.removeEventListener('pointercancel', onPointerUp)
-        window.removeEventListener('blur', onPointerUp)
-        canvas.removeEventListener('webglcontextlost', onContextLost)
-        canvas.removeEventListener('webglcontextrestored', onContextRestored)
-      }
-      map.current = m
-    })
+        map.current = m
+      },
+    )
     return () => {
       cancelled = true
       cancelAnimationFrame(frame.current)
@@ -3844,6 +4023,7 @@ export function RouteMap({
       cleanupCanvas?.()
       bus3DRef.current = null
       skyboxRef.current = null
+      skyboxPaletteFnRef.current = null
       map.current?.remove()
       map.current = null
     }
@@ -3858,9 +4038,13 @@ export function RouteMap({
     if (!busFeedUrl) {
       fleetRef.current = new Map()
       glides.current.clear()
+      activeBusGlidesRef.current.clear()
+      geoDirtyBusesRef.current.clear()
+      deferred3DBusesRef.current.clear()
       busFeatures.current.clear()
       busBearingsRef.current.clear()
       pings.current.clear()
+      pingsWasEmptyRef.current = true
       ringsRef.current = { type: 'FeatureCollection', features: [] }
       busData.current = busesToGeoJSON([])
       const empty = { perRoute: new Map<string, number>(), shown: 0 }
@@ -4298,9 +4482,43 @@ export function RouteMap({
     lat: NaN,
     lon: NaN,
   })
+  const focusGeoJsonRef = useRef<FeatureCollection>({
+    type: 'FeatureCollection',
+    features: [],
+  })
   const ensureAnimLoop = useRef<() => void>(() => {})
   const syncBuses = useRef<() => void>(() => {})
   const syncTrains = useRef<() => void>(() => {})
+
+  useEffect(() => {
+    /** Pauses animation when hidden and flushes deferred SSE syncs on return. */
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (frame.current !== 0) {
+          cancelAnimationFrame(frame.current)
+          frame.current = 0
+        }
+        return
+      }
+      if (hiddenSyncPendingRef.current.buses) {
+        hiddenSyncPendingRef.current.buses = false
+        syncBuses.current()
+      }
+      if (hiddenSyncPendingRef.current.trains) {
+        hiddenSyncPendingRef.current.trains = false
+        syncTrains.current()
+      }
+      if (
+        activeBusGlidesRef.current.size > 0 ||
+        activeTrainGlidesRef.current.size > 0 ||
+        pings.current.size > 0
+      ) {
+        ensureAnimLoop.current()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [])
 
   /** Returns the current coordinates and bearing for the selected bus or train. */
   const getSelectedEntry = useCallback((): {
@@ -4364,7 +4582,7 @@ export function RouteMap({
         drawnCoords && trip.tail.length > 0
           ? [drawnCoords, ...trip.tail]
           : focusPath
-      m?.getSource<GeoJSONSource>('focus')?.setData({
+      focusGeoJsonRef.current = {
         type: 'FeatureCollection',
         features:
           initialFocusPath.length > 1
@@ -4379,7 +4597,8 @@ export function RouteMap({
                 },
               ]
             : [],
-      })
+      }
+      m?.getSource<GeoJSONSource>('focus')?.setData(focusGeoJsonRef.current)
     },
     [],
   )
@@ -4397,8 +4616,9 @@ export function RouteMap({
       lat: NaN,
       lon: NaN,
     }
+    focusGeoJsonRef.current = { type: 'FeatureCollection', features: [] }
     const m = map.current
-    m?.getSource<GeoJSONSource>('focus')?.setData(toGeoJSON([]))
+    m?.getSource<GeoJSONSource>('focus')?.setData(focusGeoJsonRef.current)
     m?.getSource<GeoJSONSource>('focus-stops')?.setData(toGeoJSON([]))
     m?.getSource<GeoJSONSource>('next-stop')?.setData(toGeoJSON([]))
   }, [])
@@ -4406,16 +4626,20 @@ export function RouteMap({
   /** Starts the shared animation loop when idle so buses and trains advance together. */
   ensureAnimLoop.current = () => {
     const m = map.current
-    if (!m || frame.current !== 0) return
+    if (!m || frame.current !== 0 || document.hidden) return
     /** Advances active bus and LRT glides, trails, pings, and follow cameras in one frame. */
     function draw(t: number) {
+      if (document.hidden) {
+        frame.current = 0
+        return
+      }
       let busy = false
       const mm = map.current
       if (!mm) {
         frame.current = 0
         return
       }
-      const still = matchMedia('(prefers-reduced-motion: reduce)').matches
+      const still = reducedMotionRef.current
       const zoom = mm.getZoom()
       const in3D = zoom > VEHICLE_3D_ZOOM[1] + 0.05
       const allowGeoJsonFlush =
@@ -4438,9 +4662,13 @@ export function RouteMap({
       let selectedMovedAt: Vec | null = null
       let selectedBearing: number | null = null
 
-      for (const [no, entry] of busFeatures.current) {
+      for (const no of activeBusGlidesRef.current) {
+        const entry = busFeatures.current.get(no)
         const g = glides.current.get(no)
-        if (!g) continue
+        if (!entry || !g) {
+          activeBusGlidesRef.current.delete(no)
+          continue
+        }
         const { at, heading } = glideAt(g, t)
         const prevCoords = entry.feature.geometry.coordinates
         const coordChanged =
@@ -4462,14 +4690,19 @@ export function RouteMap({
           anyMoved = true
         }
         if (no === selBusId) selectedBearing = g.h
-        if (allowGeoJsonFlush && (coordChanged || bearingChanged)) {
+        if (coordChanged || bearingChanged) {
           const inViewport =
             no === selBusId ||
             (at[0] >= minLng &&
               at[0] <= maxLng &&
               at[1] >= minLat &&
               at[1] <= maxLat)
-          if (inViewport) {
+          if (!inViewport) {
+            geoDirtyBusesRef.current.add(no)
+            deferred3DBusesRef.current.delete(no)
+          } else if (allowGeoJsonFlush) {
+            geoDirtyBusesRef.current.delete(no)
+            deferred3DBusesRef.current.delete(no)
             busUpdates.push({
               id: no,
               ...(coordChanged
@@ -4479,14 +4712,23 @@ export function RouteMap({
                 ? { addOrUpdateProperties: [{ key: 'bearing', value: g.h }] }
                 : {}),
             })
+          } else {
+            deferred3DBusesRef.current.add(no)
+            geoDirtyBusesRef.current.delete(no)
           }
         }
-        busy ||= heading !== null || Math.abs(diff) > 0.5
+        const stillActive = heading !== null || (!still && Math.abs(diff) > 0.5)
+        if (stillActive) busy = true
+        else activeBusGlidesRef.current.delete(no)
       }
 
-      for (const [id, entry] of trainFeatures.current) {
+      for (const id of activeTrainGlidesRef.current) {
+        const entry = trainFeatures.current.get(id)
         const g = trainGlides.current.get(id)
-        if (!g) continue
+        if (!entry || !g) {
+          activeTrainGlidesRef.current.delete(id)
+          continue
+        }
         const { at, heading } = glideAt(g, t)
         const prevCoords = entry.feature.geometry.coordinates
         const coordChanged =
@@ -4521,7 +4763,36 @@ export function RouteMap({
               : {}),
           })
         }
-        busy ||= heading !== null || Math.abs(diff) > 0.5
+        const stillActive = heading !== null || (!still && Math.abs(diff) > 0.5)
+        if (stillActive) busy = true
+        else activeTrainGlidesRef.current.delete(id)
+      }
+
+      // Flush in-viewport buses deferred by the 3D throttle without scanning off-screen dirty buses.
+      if ((allowGeoJsonFlush || !busy) && deferred3DBusesRef.current.size > 0) {
+        for (const no of deferred3DBusesRef.current) {
+          deferred3DBusesRef.current.delete(no)
+          const entry = busFeatures.current.get(no)
+          if (!entry) continue
+          const c = entry.feature.geometry.coordinates
+          const inViewport =
+            no === selBusId ||
+            (c[0] >= minLng &&
+              c[0] <= maxLng &&
+              c[1] >= minLat &&
+              c[1] <= maxLat)
+          if (!inViewport) {
+            geoDirtyBusesRef.current.add(no)
+            continue
+          }
+          busUpdates.push({
+            id: no,
+            newGeometry: { type: 'Point', coordinates: c },
+            addOrUpdateProperties: [
+              { key: 'bearing', value: entry.feature.properties.bearing },
+            ],
+          })
+        }
       }
 
       if (anyMoved) bus3DRef.current?.repaint()
@@ -4535,32 +4806,31 @@ export function RouteMap({
         void mm.getSource<GeoJSONSource>('trains')?.updateData({
           update: trainUpdates,
         })
-        if (trainsMoved && zoom < VEHICLE_3D_ZOOM[1] + 0.05) {
-          mm.getSource<GeoJSONSource>('train-trails')?.setData(
-            buildTrailsGeoJSON(
-              trainFeatures.current.values(),
-              trackMetricsRef.current,
-            ),
-          )
-        }
+      }
+      if (trainsMoved) trainsDirtyTrailsRef.current = true
+      if (
+        trainsDirtyTrailsRef.current &&
+        zoom < VEHICLE_3D_ZOOM[1] + 0.05 &&
+        (!busy || t - lastTrailsFlushRef.current >= TRAIN_TRAILS_THROTTLE_MS)
+      ) {
+        trainsDirtyTrailsRef.current = false
+        lastTrailsFlushRef.current = t
+        mm.getSource<GeoJSONSource>('train-trails')?.setData(
+          buildTrailsGeoJSON(
+            trainFeatures.current.values(),
+            trackMetricsRef.current,
+          ),
+        )
       }
       if (selectedMovedAt && focusRef.current.tail.length > 0) {
-        mm.getSource<GeoJSONSource>('focus')?.setData({
-          type: 'FeatureCollection',
-          features: [
-            {
-              type: 'Feature',
-              properties: {
-                color: focusRef.current.color,
-                darkColor: focusRef.current.darkColor,
-              },
-              geometry: {
-                type: 'LineString',
-                coordinates: [selectedMovedAt, ...focusRef.current.tail],
-              },
-            },
-          ],
-        })
+        const focusFeatures = focusGeoJsonRef.current.features
+        if (
+          focusFeatures.length > 0 &&
+          focusFeatures[0].geometry.type === 'LineString'
+        ) {
+          focusFeatures[0].geometry.coordinates[0] = selectedMovedAt
+          mm.getSource<GeoJSONSource>('focus')?.setData(focusGeoJsonRef.current)
+        }
       }
       if (
         sel &&
@@ -4632,7 +4902,14 @@ export function RouteMap({
             mm.setPaintProperty('bus-ping', 'circle-opacity', opacity)
           }
         }
-        busy ||= [...pings.current.values()].some((t0) => t - t0 < PING_MS)
+        let hasActivePing = false
+        for (const t0 of pings.current.values()) {
+          if (t - t0 < PING_MS) {
+            hasActivePing = true
+            break
+          }
+        }
+        busy ||= hasActivePing
       }
       frame.current = busy ? requestAnimationFrame(draw) : 0
     }
@@ -4642,6 +4919,10 @@ export function RouteMap({
 
   /** Syncs the live Transjakarta fleet to counts, the focus line, and MapLibre via updateData. */
   syncBuses.current = () => {
+    if (document.hidden) {
+      hiddenSyncPendingRef.current.buses = true
+      return
+    }
     const codes = tjRouteCodesRef.current
     const pick = pickedRef.current
     const perRoute = new Map<string, number>()
@@ -4669,10 +4950,10 @@ export function RouteMap({
       ? shown.find((b) => b.bus_body_no === selBusId)
       : undefined
     const focusTripData = focusBus
-      ? focusTrip(focusBus, routesRef.current)
+      ? focusTrip(focusBus, routeIndexRef.current)
       : null
 
-    const still = matchMedia('(prefers-reduced-motion: reduce)').matches
+    const still = reducedMotionRef.current
     const now = performance.now()
     const seen = new Set<string>()
     const add: Array<BusFeature> = []
@@ -4689,7 +4970,8 @@ export function RouteMap({
       const k = Math.cos((bus.latitude * Math.PI) / 180)
       const g = glides.current.get(no)
       const last = g?.path[g.path.length - 1]
-      if (!g || last![0] !== to[0] || last![1] !== to[1]) {
+      const posChanged = !g || last![0] !== to[0] || last![1] !== to[1]
+      if (posChanged) {
         const at = g ? glideAt(g, now).at : to
         const gap = g ? now - g.t0 : 0
         const iv =
@@ -4703,8 +4985,10 @@ export function RouteMap({
           still ||
           d > JUMP_M ||
           (d > 250 && d / Math.max(1, gap / 1000) > JUMP_SPEED)
-        const dir = jump ? undefined : vehicleDirection(bus, routesRef.current)
-        const line = dir?.path.map(([lat, lon]): Vec => [lon, lat]) ?? null
+        const dir = jump
+          ? undefined
+          : vehicleDirection(bus, routeIndexRef.current)
+        const line = dir?.lonLatPath ?? null
         glides.current.set(
           no,
           makeGlide(jump ? [to] : glidePath(at, to, line, k), k, {
@@ -4719,6 +5003,12 @@ export function RouteMap({
         )
       }
       const g2 = glides.current.get(no)!
+      if (
+        posChanged ||
+        (!g2.moved && Math.abs(shortestAngleDelta(g2.h, bearing)) > 0.5)
+      ) {
+        activeBusGlidesRef.current.add(no)
+      }
       const at = glideAt(g2, now).at
       const existing = busFeatures.current.get(no)
       if (!existing) {
@@ -4726,6 +5016,8 @@ export function RouteMap({
         feature.geometry.coordinates = at
         feature.properties.bearing = g2.h
         busFeatures.current.set(no, { feature, bus })
+        geoDirtyBusesRef.current.delete(no)
+        deferred3DBusesRef.current.delete(no)
         add.push(feature)
       } else {
         const prevBus = existing.bus
@@ -4807,6 +5099,9 @@ export function RouteMap({
     for (const no of busFeatures.current.keys()) {
       if (!seen.has(no)) {
         busFeatures.current.delete(no)
+        activeBusGlidesRef.current.delete(no)
+        geoDirtyBusesRef.current.delete(no)
+        deferred3DBusesRef.current.delete(no)
         remove.push(no)
       }
     }
@@ -4817,9 +5112,6 @@ export function RouteMap({
     ) {
       stopFollowVehicle()
     }
-    busData.current.features = [...busFeatures.current.values()].map(
-      (x) => x.feature,
-    )
     const m = map.current
     const busSource = m?.getSource<GeoJSONSource>('buses')
     if (busSource && (add.length || remove.length || update.length)) {
@@ -4851,29 +5143,46 @@ export function RouteMap({
 
     for (const [no, t0] of pings.current)
       if (now - t0 >= PING_MS || still) pings.current.delete(no)
-    const rings: FeatureCollection<Point, BusProperties & { t0: number }> = {
-      type: 'FeatureCollection',
-      features: [...pings.current.entries()]
-        .filter(([no]) => busFeatures.current.has(no))
-        .map(([no, t0]) => {
-          const f = busFeatures.current.get(no)!.feature
-          return {
-            type: 'Feature' as const,
+    const hasPings = pings.current.size > 0
+    if (hasPings || !pingsWasEmptyRef.current) {
+      const ringFeatures: Array<
+        Feature<Point, BusProperties & { t0: number }>
+      > = []
+      if (hasPings) {
+        for (const [no, t0] of pings.current) {
+          const entry = busFeatures.current.get(no)
+          if (!entry) continue
+          const f = entry.feature
+          ringFeatures.push({
+            type: 'Feature',
             properties: { ...f.properties, t0 },
             geometry: {
-              type: 'Point' as const,
-              coordinates: [...f.geometry.coordinates],
+              type: 'Point',
+              coordinates: [
+                f.geometry.coordinates[0],
+                f.geometry.coordinates[1],
+              ],
             },
-          }
-        }),
+          })
+        }
+      }
+      const rings: FeatureCollection<Point, BusProperties & { t0: number }> = {
+        type: 'FeatureCollection',
+        features: ringFeatures,
+      }
+      ringsRef.current = rings
+      m?.getSource<GeoJSONSource>('pings')?.setData(rings)
+      pingsWasEmptyRef.current = ringFeatures.length === 0
     }
-    ringsRef.current = rings
-    m?.getSource<GeoJSONSource>('pings')?.setData(rings)
     ensureAnimLoop.current()
   }
 
   /** Syncs live LRT, MRT, KRL, and Whoosh fleets to counts, trails, focus line, and MapLibre via updateData. */
   syncTrains.current = () => {
+    if (document.hidden) {
+      hiddenSyncPendingRef.current.trains = true
+      return
+    }
     const lrtCodes = lrtRouteCodesRef.current
     const mrtCodes = mrtRouteCodesRef.current
     const trainCodes = railRouteCodesRef.current
@@ -4936,10 +5245,10 @@ export function RouteMap({
       stopFollowVehicle()
     }
     const focusTripData = focusTrain
-      ? focusTrip(focusTrain, railRoutesRef.current)
+      ? focusTrip(focusTrain, railRouteIndexRef.current)
       : null
 
-    const still = matchMedia('(prefers-reduced-motion: reduce)').matches
+    const still = reducedMotionRef.current
     const now = performance.now()
     const seen = new Set<string>()
     const add: Array<TrainFeature> = []
@@ -4956,7 +5265,8 @@ export function RouteMap({
       const k = Math.cos((train.latitude * Math.PI) / 180)
       const g = trainGlides.current.get(id)
       const last = g?.path[g.path.length - 1]
-      if (!g || last![0] !== to[0] || last![1] !== to[1]) {
+      const posChanged = !g || last![0] !== to[0] || last![1] !== to[1]
+      if (posChanged) {
         const at = g ? glideAt(g, now).at : to
         const gap = g ? now - g.t0 : 0
         const iv =
@@ -4972,8 +5282,8 @@ export function RouteMap({
           (d > 250 && d / Math.max(1, gap / 1000) > LRT_JUMP_SPEED)
         const dir = jump
           ? undefined
-          : vehicleDirection(train, railRoutesRef.current)
-        const line = dir?.path.map(([lat, lon]): Vec => [lon, lat]) ?? null
+          : vehicleDirection(train, railRouteIndexRef.current)
+        const line = dir?.lonLatPath ?? null
         trainGlides.current.set(
           id,
           makeGlide(
@@ -4995,6 +5305,12 @@ export function RouteMap({
         )
       }
       const g2 = trainGlides.current.get(id)!
+      if (
+        posChanged ||
+        (!g2.moved && Math.abs(shortestAngleDelta(g2.h, bearing)) > 0.5)
+      ) {
+        activeTrainGlidesRef.current.add(id)
+      }
       const at = glideAt(g2, now).at
       const existing = trainFeatures.current.get(id)
       if (!existing) {
@@ -5089,12 +5405,10 @@ export function RouteMap({
     for (const id of trainFeatures.current.keys()) {
       if (!seen.has(id)) {
         trainFeatures.current.delete(id)
+        activeTrainGlidesRef.current.delete(id)
         remove.push(id)
       }
     }
-    trainData.current.features = [...trainFeatures.current.values()].map(
-      (x) => x.feature,
-    )
     const m = map.current
     const trainSource = m?.getSource<GeoJSONSource>('trains')
     if (trainSource && (add.length || remove.length || update.length)) {
@@ -5293,9 +5607,7 @@ export function RouteMap({
     const padding = desktop
       ? { top: 60, right: 60, bottom: 60, left: 380 }
       : { top: 40, right: 40, bottom: innerHeight * 0.45 + 56, left: 40 }
-    const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
-      ? 0
-      : 600
+    const duration = reducedMotionRef.current ? 0 : 600
     if (path.length > 1) {
       const b = pathBounds(path)
       if (b)
@@ -5311,69 +5623,70 @@ export function RouteMap({
   }, [selectedKey, ready])
 
   /** Animates the map camera into free or chase follow mode. */
-  const applyFollowCamera = (mode: FollowCameraMode, durationMs: number) => {
-    const m = map.current
-    const entry = getSelectedEntry()
-    if (!m || !entry) return
-    if (pitchTimerRef.current) {
-      clearTimeout(pitchTimerRef.current)
-      pitchTimerRef.current = null
-    }
-    if (followTimerRef.current) {
-      clearTimeout(followTimerRef.current)
-      followTimerRef.current = null
-    }
-    pendingPitchResetRef.current = false
-    activeCameraModeRef.current = mode
-    pitchAnimatingRef.current = true
-    followSettledRef.current = false
-    const at = entry.coords
-    const targetBearing = entry.bearing
-    const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
-      ? 0
-      : durationMs
-    if (mode === 'chase') {
-      m.easeTo({
-        center: at,
-        zoom: CHASE_BUS_ZOOM,
-        pitch: CHASE_PITCH,
-        bearing:
-          m.getBearing() + shortestAngleDelta(m.getBearing(), targetBearing),
-        padding: followPadding(m, 'chase', vehicleSheetOpenRef.current),
-        duration,
-      })
-    } else {
-      const targetZoom = Math.min(
-        Math.max(m.getZoom(), FOLLOW_BUS_ZOOM),
-        MAX_ZOOM,
-      )
-      m.easeTo({
-        center: at,
-        zoom: targetZoom,
-        pitch: autoPitchForZoom(targetZoom),
-        padding: followPadding(m, 'free', vehicleSheetOpenRef.current),
-        duration,
-      })
-    }
-    const settle = () => {
-      pitchAnimatingRef.current = false
-      if (followVehicleRef.current) {
-        followSettledRef.current = true
-        ensureAnimLoop.current()
+  const applyFollowCamera = useCallback(
+    (mode: FollowCameraMode, durationMs: number) => {
+      const m = map.current
+      const entry = getSelectedEntry()
+      if (!m || !entry) return
+      if (pitchTimerRef.current) {
+        clearTimeout(pitchTimerRef.current)
+        pitchTimerRef.current = null
       }
-    }
-    if (duration === 0) {
-      settle()
-    } else {
-      followTimerRef.current = setTimeout(() => {
+      if (followTimerRef.current) {
+        clearTimeout(followTimerRef.current)
         followTimerRef.current = null
+      }
+      pendingPitchResetRef.current = false
+      activeCameraModeRef.current = mode
+      pitchAnimatingRef.current = true
+      followSettledRef.current = false
+      const at = entry.coords
+      const targetBearing = entry.bearing
+      const duration = reducedMotionRef.current ? 0 : durationMs
+      if (mode === 'chase') {
+        m.easeTo({
+          center: at,
+          zoom: CHASE_BUS_ZOOM,
+          pitch: CHASE_PITCH,
+          bearing:
+            m.getBearing() + shortestAngleDelta(m.getBearing(), targetBearing),
+          padding: followPadding(m, 'chase', vehicleSheetOpenRef.current),
+          duration,
+        })
+      } else {
+        const targetZoom = Math.min(
+          Math.max(m.getZoom(), FOLLOW_BUS_ZOOM),
+          MAX_ZOOM,
+        )
+        m.easeTo({
+          center: at,
+          zoom: targetZoom,
+          pitch: autoPitchForZoom(targetZoom),
+          padding: followPadding(m, 'free', vehicleSheetOpenRef.current),
+          duration,
+        })
+      }
+      const settle = () => {
+        pitchAnimatingRef.current = false
+        if (followVehicleRef.current) {
+          followSettledRef.current = true
+          ensureAnimLoop.current()
+        }
+      }
+      if (duration === 0) {
         settle()
-      }, duration + 50)
-    }
-  }
+      } else {
+        followTimerRef.current = setTimeout(() => {
+          followTimerRef.current = null
+          settle()
+        }, duration + 50)
+      }
+    },
+    [getSelectedEntry],
+  )
 
   /** Toggles live 3D camera follow mode on the currently selected vehicle. */
-  const toggleFollowVehicle = () => {
+  const toggleFollowVehicle = useCallback(() => {
     const m = map.current
     if (!m || !selectedVehicleRef.current) return
     if (followVehicleRef.current) {
@@ -5389,22 +5702,22 @@ export function RouteMap({
     followVehicleRef.current = true
     setFollowVehicle(true)
     applyFollowCamera(followCameraRef.current, 650)
-  }
+  }, [applyFollowCamera, getSelectedEntry, stopFollowVehicle])
 
   /** Toggles third-person forward chase camera while following a vehicle. */
-  const toggleChaseCamera = () => {
+  const toggleChaseCamera = useCallback(() => {
     const next: FollowCameraMode =
       followCameraRef.current === 'chase' ? 'free' : 'chase'
     followCameraRef.current = next
     setFollowCamera(next)
     if (followVehicleRef.current) applyFollowCamera(next, 500)
-  }
+  }, [applyFollowCamera])
 
   /**
    * Switches off chase camera when the compass is clicked while following.
    * Returns true when this handler also runs the combined reset animation.
    */
-  const handleCompassResetNorth = (): boolean => {
+  const handleCompassResetNorth = useCallback((): boolean => {
     const m = map.current
     if (followVehicleRef.current && followCameraRef.current !== 'free' && m) {
       if (pitchTimerRef.current) {
@@ -5421,9 +5734,7 @@ export function RouteMap({
       pitchAnimatingRef.current = true
       followSettledRef.current = false
       const targetZoom = Math.min(m.getZoom(), MAX_ZOOM)
-      const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
-        ? 0
-        : 400
+      const duration = reducedMotionRef.current ? 0 : 400
       m.easeTo({
         bearing: 0,
         zoom: targetZoom,
@@ -5450,7 +5761,12 @@ export function RouteMap({
     }
     if (followVehicleRef.current) setFreeCamera()
     return false
-  }
+  }, [setFreeCamera])
+
+  /** Closes the active vehicle detail sheet and eases back out of follow mode. */
+  const handleCloseVehicle = useCallback(() => {
+    selectVehicle(null, { easeOut: true })
+  }, [selectVehicle])
 
   useEffect(
     () => () => {
@@ -5616,6 +5932,8 @@ export function RouteMap({
       lrtRoutesRef.current = nextLrtRoutes
       mrtRoutesRef.current = nextMrtRoutes
       railRoutesRef.current = nextRailRoutes
+      routeIndexRef.current = buildRouteIndex(nextTjRoutes)
+      railRouteIndexRef.current = buildRouteIndex(nextRailRoutes)
       trackMetricsRef.current = buildTrackMetricMap(nextRailRoutes)
       setRouteList(nextTjRoutes)
       setLrtRouteList(nextLrtRoutes)
@@ -5706,9 +6024,7 @@ export function RouteMap({
       padding: desktop
         ? { top: 140, right: 60, bottom: 60, left: 60 }
         : { top: 130, right: 32, bottom: 88, left: 32 },
-      duration: matchMedia('(prefers-reduced-motion: reduce)').matches
-        ? 0
-        : 600,
+      duration: reducedMotionRef.current ? 0 : 600,
       bearing: m.getBearing(),
     })
   }
@@ -5899,48 +6215,62 @@ export function RouteMap({
     return () => ctrl.abort()
   }, [ready, typeKey, showStops, searchOpen, attempt])
 
+  /** Opens the search overlay. */
+  const handleOpenSearch = useCallback(() => {
+    setSearchOpen(true)
+  }, [])
+
+  /** Closes the search overlay. */
+  const handleCloseSearch = useCallback(() => {
+    setSearchOpen(false)
+  }, [])
+
   /** Flies to a halte or rail station selected from search and opens its popup. */
-  const handleSelectSearchStop = (stop: SearchStopItem) => {
-    if (!showStopsRef.current) onShowStopsChangeRef.current(true)
-    selectVehicle(null)
-    const m = map.current
-    if (!m) return
-    const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
-      ? 0
-      : 600
-    m.flyTo({
-      center: [stop.lon, stop.lat],
-      zoom: Math.max(m.getZoom(), 16.5),
-      duration,
-    })
-    if (
-      stop.type === 'lrt_station' ||
-      stop.type === 'mrt_station' ||
-      stop.type === 'train_station'
-    ) {
-      const pool =
-        stop.type === 'mrt_station'
-          ? mrtStopsRef.current
-          : stop.type === 'train_station'
-            ? trainStopsRef.current
-            : lrtStopsRef.current
-      const matched = pool.find((s) => s.stop_id === stop.stop_id)
-      if (matched) openLrtStationPopupRef.current?.(matched)
-      return
-    }
-    openStopPopupRef.current?.(stop)
-  }
+  const handleSelectSearchStop = useCallback(
+    (stop: SearchStopItem) => {
+      if (!showStopsRef.current) onShowStopsChangeRef.current(true)
+      selectVehicle(null)
+      const m = map.current
+      if (!m) return
+      const duration = reducedMotionRef.current ? 0 : 600
+      m.flyTo({
+        center: [stop.lon, stop.lat],
+        zoom: Math.max(m.getZoom(), 16.5),
+        duration,
+      })
+      if (
+        stop.type === 'lrt_station' ||
+        stop.type === 'mrt_station' ||
+        stop.type === 'train_station'
+      ) {
+        const pool =
+          stop.type === 'mrt_station'
+            ? mrtStopsRef.current
+            : stop.type === 'train_station'
+              ? trainStopsRef.current
+              : lrtStopsRef.current
+        const matched = pool.find((s) => s.stop_id === stop.stop_id)
+        if (matched) openLrtStationPopupRef.current?.(matched)
+        return
+      }
+      openStopPopupRef.current?.(stop)
+    },
+    [selectVehicle],
+  )
 
   /** Filters the map to a single route or corridor selected from search. */
-  const handleSelectSearchRoute = (routeCode: string) => {
-    selectVehicle(null)
-    onRoutesChangeRef.current([routeCode])
-  }
+  const handleSelectSearchRoute = useCallback(
+    (routeCode: string) => {
+      selectVehicle(null)
+      onRoutesChangeRef.current([routeCode])
+    },
+    [selectVehicle],
+  )
 
   /** Clears all active route filters from search or mobile filter chips. */
-  const handleClearSearchRoutes = () => {
-    onRoutesChange([])
-  }
+  const handleClearSearchRoutes = useCallback(() => {
+    onRoutesChangeRef.current([])
+  }, [])
 
   const searchRoutes = useMemo<Array<SearchRouteItem>>(
     () => [
@@ -5982,7 +6312,7 @@ export function RouteMap({
       ...lrtStopsRef.current,
       ...stopsRef.current,
     ],
-    [routeList, lrtRouteList, mrtRouteList, railRouteList, stopsLoading],
+    [stopsVersion, routeList, lrtRouteList, mrtRouteList, railRouteList],
   )
   const mergedPerRoute = useMemo(() => {
     const out = new Map<string, number>()
@@ -6000,16 +6330,22 @@ export function RouteMap({
     'outline-none focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]'
   /** The Disqus thread; called only in the browser, since it reads window. */
   const discussion = () => (
-    <DiscussionEmbed
-      shortname="transjakarta"
-      config={{
-        // One thread for the whole map, whatever ?type is set.
-        url: `${window.location.origin}/`,
-        identifier: 'peta-rute',
-        title: 'Rute Transjakarta',
-        language: 'id',
-      }}
-    />
+    <Suspense
+      fallback={
+        <p className="m-0 text-sm text-[var(--ink-soft)]">Memuat diskusi…</p>
+      }
+    >
+      <LazyDiscussionEmbed
+        shortname="transjakarta"
+        config={{
+          // One thread for the whole map, whatever ?type is set.
+          url: `${window.location.origin}/`,
+          identifier: 'peta-rute',
+          title: 'Rute Transjakarta',
+          language: 'id',
+        }}
+      />
+    </Suspense>
   )
   const tjServiceNames = typeList.map((t) => t.type)
   const lrtServiceNames = lrtOperatorList.length
@@ -6243,9 +6579,7 @@ export function RouteMap({
       22,
       r0 * 2 ** 22,
     ])
-    const duration = matchMedia('(prefers-reduced-motion: reduce)').matches
-      ? 0
-      : undefined
+    const duration = reducedMotionRef.current ? 0 : undefined
     if (locMode.current === 'searching') {
       setLocMode('follow')
       // Close enough to see the buses with their heading arrows.
@@ -6805,14 +7139,18 @@ export function RouteMap({
           controlsId="desktop-sidebar"
           onToggle={handleToggleSidebar}
         />
-        {christmas && <ChristmasSnow />}
+        {christmas && (
+          <Suspense fallback={null}>
+            <LazyChristmasSnow />
+          </Suspense>
+        )}
         {sidebarHidden && <MapAttribution variant={attributionVariant} />}
         <MapSearch
           open={searchOpen}
           wide={wide}
           dark={palette.uiTone === 'dark'}
-          onOpen={() => setSearchOpen(true)}
-          onClose={() => setSearchOpen(false)}
+          onOpen={handleOpenSearch}
+          onClose={handleCloseSearch}
           routes={searchRoutes}
           perRoute={mergedPerRoute}
           pickedRoutes={pickedRouteItems}
@@ -6834,7 +7172,7 @@ export function RouteMap({
             hidden={!wide && tab !== 'map'}
             onMinimize={!wide ? minimizeVehicleSheet : undefined}
             onExpand={!wide ? expandVehicleSheet : undefined}
-            onClose={() => selectVehicle(null, { easeOut: true })}
+            onClose={handleCloseVehicle}
           />
         )}
         {selectedVehicle?.kind === 'train' && (
@@ -6857,18 +7195,20 @@ export function RouteMap({
             hidden={!wide && tab !== 'map'}
             onMinimize={!wide ? minimizeVehicleSheet : undefined}
             onExpand={!wide ? expandVehicleSheet : undefined}
-            onClose={() => selectVehicle(null, { easeOut: true })}
+            onClose={handleCloseVehicle}
           />
         )}
-        {import.meta.env.DEV && (wide || !selectedVehicle) && (
-          <DevTimeSlider
-            minutes={effectiveMinutes}
-            phaseLabel={phase.label}
-            isManual={devMinutes !== null}
-            mode={mapMode}
-            onMinutesChange={handleDevMinutesChange}
-            onResetLive={handleResetDevTime}
-          />
+        {LazyDevTimeSlider && (wide || !selectedVehicle) && (
+          <Suspense fallback={null}>
+            <LazyDevTimeSlider
+              minutes={effectiveMinutes}
+              phaseLabel={phase.label}
+              isManual={devMinutes !== null}
+              mode={mapMode}
+              onMinutesChange={handleDevMinutesChange}
+              onResetLive={handleResetDevTime}
+            />
+          </Suspense>
         )}
       </div>
 

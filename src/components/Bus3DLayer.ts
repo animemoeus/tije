@@ -2,7 +2,11 @@ import type { CustomLayerInterface, Map as MlMap } from 'maplibre-gl'
 import { DAY_MINUTES, evaluateMapTimePalette, liftRgbForDark } from '#/mapTime'
 import type { Bus3DLighting } from '#/mapTime'
 import { BalloonPhysicsWorld, paintBalloonSprite } from './balloonPhysics'
-import type { BalloonCollisionBody, BalloonSprite } from './balloonPhysics'
+import type {
+  BalloonCollisionBody,
+  BalloonPose,
+  BalloonSprite,
+} from './balloonPhysics'
 import { getLrtCarMeshes, getVehicleMeshes } from './vehicleMeshes'
 import type { LrtCarKind, VehicleKind, VehicleMeshData } from './vehicleMeshes'
 
@@ -792,6 +796,13 @@ type BalloonDrawItem = {
   selected: number
 }
 
+type ProjectedPoint = {
+  ndcX: number
+  ndcY: number
+  ndcZ: number
+  clipW: number
+}
+
 type FrameVehicle = {
   id: string
   kind: VehicleKind
@@ -1044,7 +1055,7 @@ function uploadInstanceBuffer(
     gl.bufferData(gl.ARRAY_BUFFER, buf.data, gl.DYNAMIC_DRAW)
     buf.gpuCapacityFloats = buf.data.length
   } else {
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, buf.data.subarray(0, usedFloats))
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, buf.data, 0, usedFloats)
   }
 }
 
@@ -1321,27 +1332,27 @@ function evalKnots(zoom: number, knots: Array<[number, number]>): number {
   return knots[knots.length - 1][1]
 }
 
-/** Projects a Relative-to-Center 3D point through a column-major 4x4 matrix. */
+/** Projects a Relative-to-Center 3D point into out; returns false when behind the near plane. */
 function projectPoint(
   m: Float64Array,
   x: number,
   y: number,
   z: number,
-): { ndcX: number; ndcY: number; ndcZ: number; clipW: number } | null {
+  out: ProjectedPoint,
+): boolean {
   const clipX = m[0] * x + m[4] * y + m[8] * z + m[12]
   const clipY = m[1] * x + m[5] * y + m[9] * z + m[13]
   const clipZ = m[2] * x + m[6] * y + m[10] * z + m[14]
   const clipW = m[3] * x + m[7] * y + m[11] * z + m[15]
-  if (clipW <= 0.0001) return null
-  return {
-    ndcX: clipX / clipW,
-    ndcY: clipY / clipW,
-    ndcZ: clipZ / clipW,
-    clipW,
-  }
+  if (clipW <= 0.0001) return false
+  out.ndcX = clipX / clipW
+  out.ndcY = clipY / clipW
+  out.ndcZ = clipZ / clipW
+  out.clipW = clipW
+  return true
 }
 
-/** Uploads a painted balloon sprite into a WebGL2 texture with bounded LRU-style eviction. */
+/** Uploads a painted balloon sprite into a WebGL2 texture with bounded LRU eviction. */
 function getOrCreateBalloonTexture(
   res: GlResources,
   label: string,
@@ -1351,7 +1362,12 @@ function getOrCreateBalloonTexture(
 ): BalloonTexture | null {
   const key = `${dark ? 'dark' : 'light'}|${label}|${color}|${textColor}`
   const existing = res.balloonTextures.get(key)
-  if (existing) return existing
+  if (existing) {
+    // Refresh insertion order so active routes stay resident under LRU eviction.
+    res.balloonTextures.delete(key)
+    res.balloonTextures.set(key, existing)
+    return existing
+  }
 
   const { gl } = res
   if (res.balloonTextures.size >= MAX_BALLOON_TEXTURES) {
@@ -1595,6 +1611,14 @@ function writeTrailVertex(
   data[offset + 6] = a
 }
 
+type TrailScratch = {
+  xs: Array<number>
+  ys: Array<number>
+  zs: Array<number>
+  halfWs: Array<number>
+  alphas: Array<number>
+}
+
 /** Emits tapered ribbon quads along a polyline ordered from rear bumper backward. */
 function appendTrailRibbon(
   res: GlResources,
@@ -1608,6 +1632,7 @@ function appendTrailRibbon(
   b: number,
   baseAlpha: number,
   neonGlow: number,
+  scratch: TrailScratch,
 ): void {
   const n = trail.length
   if (n < 2 || baseAlpha <= 0.001) return
@@ -1615,11 +1640,7 @@ function appendTrailRibbon(
   const neededVerts = res.trailVertexCount + (n - 1) * 6
   ensureTrailCapacity(res, neededVerts * TRAIL_VERTEX_FLOATS)
 
-  const xs = new Array<number>(n)
-  const ys = new Array<number>(n)
-  const zs = new Array<number>(n)
-  const halfWs = new Array<number>(n)
-  const alphas = new Array<number>(n)
+  const { xs, ys, zs, halfWs, alphas } = scratch
   const peakAlpha = baseAlpha * (0.52 + 0.28 * neonGlow)
 
   for (let i = 0; i < n; i++) {
@@ -2052,10 +2073,11 @@ function restoreGlState(gl: WebGL2RenderingContext): void {
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
 }
 
-/** Resets per-frame instance counts and selection scratch state before collecting vehicles. */
+/** Resets per-frame instance counts and scratch state before collecting vehicles. */
 function resetFrameBuffers(
   res: GlResources,
   selected: SelectedVehicle & { visible: boolean },
+  elevationState: { anyRailElevated: boolean },
 ): void {
   for (const kind of VEHICLE_KINDS) {
     res.meshes[kind].instances.count = 0
@@ -2069,6 +2091,7 @@ function resetFrameBuffers(
   res.trailVertexCount = 0
   selected.visible = false
   selected.articulated = false
+  elevationState.anyRailElevated = false
 }
 
 /**
@@ -2111,9 +2134,32 @@ export function createBus3DLayer(
   }> = []
   let selectedCarCount = 0
   const balloonItems: Array<BalloonDrawItem> = []
+  const balloonOrder: Array<BalloonDrawItem> = []
+  let balloonItemCount = 0
   const screenBalloons: Array<ScreenBalloonHit> = []
+  let screenBalloonCount = 0
   const frameVehicles: Array<FrameVehicle> = []
+  let frameVehicleCount = 0
   const collisionBodies: Array<BalloonCollisionBody> = []
+  let collisionBodyCount = 0
+  const projPoint0: ProjectedPoint = { ndcX: 0, ndcY: 0, ndcZ: 0, clipW: 0 }
+  const projPoint2: ProjectedPoint = { ndcX: 0, ndcY: 0, ndcZ: 0, clipW: 0 }
+  const poseScratch: BalloonPose = {
+    ox: 0,
+    oy: 0,
+    oz: 0,
+    tilt: 0,
+    squash: 0,
+    roofZ: 0,
+  }
+  const trailScratch: TrailScratch = {
+    xs: [],
+    ys: [],
+    zs: [],
+    halfWs: [],
+    alphas: [],
+  }
+  const elevationState = { anyRailElevated: false }
   const selectedScratch: SelectedVehicle & { visible: boolean } = {
     visible: false,
     id: '',
@@ -2146,6 +2192,11 @@ export function createBus3DLayer(
   /** Tracks changes to the user's reduced-motion preference. */
   const onReducedMotionChange = (e: MediaQueryListEvent) => {
     reducedMotion = e.matches
+  }
+
+  /** Resumes the balloon physics loop when returning to a visible tab. */
+  const onVisibilityChange = () => {
+    if (!document.hidden && !reducedMotion) repaint()
   }
 
   /** Requests a map repaint only when the camera is zoomed in enough to render 3D vehicles. */
@@ -2181,7 +2232,7 @@ export function createBus3DLayer(
   function hitTestBalloon(screenX: number, screenY: number): Array<string> {
     const hits: Array<string> = []
     // Traverse in reverse draw order so the topmost visible balloon wins.
-    for (let i = screenBalloons.length - 1; i >= 0; i--) {
+    for (let i = screenBalloonCount - 1; i >= 0; i--) {
       const b = screenBalloons[i]
       const dx = screenX - b.cssX
       const dy = screenY - b.cssY
@@ -2203,8 +2254,8 @@ export function createBus3DLayer(
     type: 'custom',
     renderingMode: '3d',
 
-    /** Captures the map handle and compiles WebGL2 shaders and buffers. */
-    onAdd(addedMap: MlMap, gl: WebGL2RenderingContext): void {
+    /** Captures the map handle and defers WebGL2 shader compilation until zoomed into 3D view. */
+    onAdd(addedMap: MlMap): void {
       map = addedMap
       initFailed = false
       lastFrameMs = 0
@@ -2216,8 +2267,9 @@ export function createBus3DLayer(
         reducedMotion = reducedMotionMq.matches
         reducedMotionMq.addEventListener('change', onReducedMotionChange)
       }
-      resources = initGlResources(gl)
-      if (!resources) initFailed = true
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibilityChange)
+      }
     },
 
     /** Releases all WebGL2 resources and drops the map reference. */
@@ -2226,13 +2278,19 @@ export function createBus3DLayer(
         reducedMotionMq.removeEventListener('change', onReducedMotionChange)
         reducedMotionMq = null
       }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
       if (resources) {
         if (resources.gl === gl) disposeGlResources(resources)
         resources = null
       }
       physics.clear()
-      screenBalloons.length = 0
-      balloonItems.length = 0
+      screenBalloonCount = 0
+      balloonItemCount = 0
+      balloonOrder.length = 0
+      frameVehicleCount = 0
+      collisionBodyCount = 0
       initFailed = false
       map = null
     },
@@ -2243,13 +2301,19 @@ export function createBus3DLayer(
       if (gl.isContextLost()) {
         resources = null
         initFailed = false
-        screenBalloons.length = 0
+        screenBalloonCount = 0
         return
       }
 
       const zoom = map.getZoom()
       if (zoom < minZoom) {
-        screenBalloons.length = 0
+        screenBalloonCount = 0
+        return
+      }
+
+      const fadeOpacity = smoothstep(minZoom, fadeEndZoom, zoom)
+      if (fadeOpacity <= 0.001) {
+        screenBalloonCount = 0
         return
       }
 
@@ -2261,21 +2325,16 @@ export function createBus3DLayer(
         resources = initGlResources(gl)
         if (!resources) {
           initFailed = true
-          screenBalloons.length = 0
+          screenBalloonCount = 0
           return
         }
       }
       if (!resources) {
-        screenBalloons.length = 0
+        screenBalloonCount = 0
         return
       }
 
       const rawMatrix = renderOptions.defaultProjectionData.mainMatrix
-      const fadeOpacity = smoothstep(minZoom, fadeEndZoom, zoom)
-      if (fadeOpacity <= 0.001) {
-        screenBalloons.length = 0
-        return
-      }
 
       const nowMs = performance.now()
       const frameDt =
@@ -2316,12 +2375,12 @@ export function createBus3DLayer(
       const minLat = bounds.getSouth() - BOUNDS_PAD_DEG
       const maxLat = bounds.getNorth() + BOUNDS_PAD_DEG
 
-      resetFrameBuffers(resources, selectedScratch)
+      resetFrameBuffers(resources, selectedScratch, elevationState)
       selectedCarCount = 0
-      balloonItems.length = 0
-      screenBalloons.length = 0
-      frameVehicles.length = 0
-      collisionBodies.length = 0
+      balloonItemCount = 0
+      screenBalloonCount = 0
+      frameVehicleCount = 0
+      collisionBodyCount = 0
 
       buildRteMatrix(rawMatrix, originX, originY, rteMatrix64, rteMatrix32)
       extractCameraPosFromMatrix(rteMatrix64, cameraPos32)
@@ -2344,21 +2403,24 @@ export function createBus3DLayer(
         const p2y = v.offsetY + sy * v.scale
         const p2z = v.baseZMerc + (v.roofZ + oz) * v.scale
 
-        const s0 = projectPoint(rteMatrix64, v.offsetX, v.offsetY, p0z)
-        const s2 = projectPoint(rteMatrix64, p2x, p2y, p2z)
-        if (!s0 || !s2) return
+        if (
+          !projectPoint(rteMatrix64, v.offsetX, v.offsetY, p0z, projPoint0) ||
+          !projectPoint(rteMatrix64, p2x, p2y, p2z, projPoint2)
+        ) {
+          return
+        }
 
-        const a0x = (s0.ndcX * 0.5 + 0.5) * viewW
-        const a0y = (1 - (s0.ndcY * 0.5 + 0.5)) * viewH
-        const a2x = (s2.ndcX * 0.5 + 0.5) * viewW
-        const a2y = (1 - (s2.ndcY * 0.5 + 0.5)) * viewH
+        const a0x = (projPoint0.ndcX * 0.5 + 0.5) * viewW
+        const a0y = (1 - (projPoint0.ndcY * 0.5 + 0.5)) * viewH
+        const a2x = (projPoint2.ndcX * 0.5 + 0.5) * viewW
+        const a2y = (1 - (projPoint2.ndcY * 0.5 + 0.5)) * viewH
 
         // Softplus lift preserves visible string height in top-down pre-zoom without snapping.
         const risePx = a0y - a2y
         const deficit = minRisePx - risePx
         const extraLiftPx =
           deficit > -8 ? 0.5 * (deficit + Math.hypot(deficit, 3)) : 0
-        const liftedNdcY = s2.ndcY + extraLiftPx * (2 / viewH)
+        const liftedNdcY = projPoint2.ndcY + extraLiftPx * (2 / viewH)
         const liftedCssY = a2y - extraLiftPx
 
         const targetBuf =
@@ -2393,25 +2455,45 @@ export function createBus3DLayer(
           maxTilt,
         )
 
-        balloonItems.push({
-          id: v.id,
-          label: v.label,
-          color: v.color,
-          textColor: v.textColor,
-          anchorNdcX: s2.ndcX,
-          anchorNdcY: liftedNdcY,
-          anchorCssX: a2x,
-          anchorCssY: liftedCssY,
-          ndcZ: s2.ndcZ,
-          tilt,
-          squash,
-          alpha: v.alpha,
-          selected: v.selected,
-        })
+        let item =
+          balloonItemCount < balloonItems.length
+            ? balloonItems[balloonItemCount]
+            : null
+        if (!item) {
+          item = {
+            id: '',
+            label: '',
+            color: '',
+            textColor: '',
+            anchorNdcX: 0,
+            anchorNdcY: 0,
+            anchorCssX: 0,
+            anchorCssY: 0,
+            ndcZ: 0,
+            tilt: 0,
+            squash: 0,
+            alpha: 0,
+            selected: 0,
+          }
+          balloonItems.push(item)
+        }
+        item.id = v.id
+        item.label = v.label
+        item.color = v.color
+        item.textColor = v.textColor
+        item.anchorNdcX = projPoint2.ndcX
+        item.anchorNdcY = liftedNdcY
+        item.anchorCssX = a2x
+        item.anchorCssY = liftedCssY
+        item.ndcZ = projPoint2.ndcZ
+        item.tilt = tilt
+        item.squash = squash
+        item.alpha = v.alpha
+        item.selected = v.selected
+        balloonItemCount += 1
       }
 
       const lrtElevationM = lrtElevationForZoom(zoom)
-      const elevationState = { anyRailElevated: false }
       const { meshes, carMeshes, shadowInstances } = resources
       source.forEachVehicle(
         (
@@ -2470,6 +2552,7 @@ export function createBus3DLayer(
             kind,
             nowMs,
             reducedMotion,
+            poseScratch,
           )
           const hasCars = cars !== undefined && cars.length > 0
           const isSelectedVehicle = hasSelection && busId === selectedId
@@ -2495,6 +2578,7 @@ export function createBus3DLayer(
               b,
               isSelectedVehicle ? fadeOpacity : unselectedAlpha,
               lighting.neonGlow,
+              trailScratch,
             )
           }
 
@@ -2643,26 +2727,54 @@ export function createBus3DLayer(
               0,
             )
           }
-          frameVehicles.push({
-            id: busId,
-            kind,
-            offsetX,
-            offsetY,
-            baseZMerc,
-            scale,
-            roofZ: pose.roofZ,
-            alpha: unselectedAlpha,
-            selected: 0,
-            color,
-            textColor,
-            label,
-          })
-          collisionBodies.push({
-            id: busId,
-            anchorX: offsetX / scale,
-            anchorY: offsetY / scale,
-            roofZ: pose.roofZ + baseZMerc / scale,
-          })
+          let fv =
+            frameVehicleCount < frameVehicles.length
+              ? frameVehicles[frameVehicleCount]
+              : null
+          if (!fv) {
+            fv = {
+              id: '',
+              kind: 'bus',
+              offsetX: 0,
+              offsetY: 0,
+              baseZMerc: 0,
+              scale: 0,
+              roofZ: 0,
+              alpha: 0,
+              selected: 0,
+              color: '',
+              textColor: '',
+              label: '',
+            }
+            frameVehicles.push(fv)
+          }
+          fv.id = busId
+          fv.kind = kind
+          fv.offsetX = offsetX
+          fv.offsetY = offsetY
+          fv.baseZMerc = baseZMerc
+          fv.scale = scale
+          fv.roofZ = pose.roofZ
+          fv.alpha = unselectedAlpha
+          fv.selected = 0
+          fv.color = color
+          fv.textColor = textColor
+          fv.label = label
+          frameVehicleCount += 1
+
+          let cb =
+            collisionBodyCount < collisionBodies.length
+              ? collisionBodies[collisionBodyCount]
+              : null
+          if (!cb) {
+            cb = { id: '', anchorX: 0, anchorY: 0, roofZ: 0 }
+            collisionBodies.push(cb)
+          }
+          cb.id = busId
+          cb.anchorX = offsetX / scale
+          cb.anchorY = offsetY / scale
+          cb.roofZ = pose.roofZ + baseZMerc / scale
+          collisionBodyCount += 1
         },
         visualScale,
       )
@@ -2734,37 +2846,67 @@ export function createBus3DLayer(
           selectedInstanceData[8] = fadeOpacity
           selectedInstanceData[9] = 1
         }
-        frameVehicles.push({
-          id: selectedScratch.id,
-          kind: selectedScratch.kind,
-          offsetX,
-          offsetY,
-          baseZMerc: selectedScratch.baseZMerc,
-          scale: selectedScratch.scale,
-          roofZ: selectedScratch.roofZ,
-          alpha: fadeOpacity,
-          selected: 1,
-          color: selectedScratch.color,
-          textColor: selectedScratch.textColor,
-          label: selectedScratch.label,
-        })
-        collisionBodies.push({
-          id: selectedScratch.id,
-          anchorX: offsetX / selectedScratch.scale,
-          anchorY: offsetY / selectedScratch.scale,
-          roofZ:
-            selectedScratch.roofZ +
-            selectedScratch.baseZMerc / selectedScratch.scale,
-        })
+        let fv =
+          frameVehicleCount < frameVehicles.length
+            ? frameVehicles[frameVehicleCount]
+            : null
+        if (!fv) {
+          fv = {
+            id: '',
+            kind: 'bus',
+            offsetX: 0,
+            offsetY: 0,
+            baseZMerc: 0,
+            scale: 0,
+            roofZ: 0,
+            alpha: 0,
+            selected: 0,
+            color: '',
+            textColor: '',
+            label: '',
+          }
+          frameVehicles.push(fv)
+        }
+        fv.id = selectedScratch.id
+        fv.kind = selectedScratch.kind
+        fv.offsetX = offsetX
+        fv.offsetY = offsetY
+        fv.baseZMerc = selectedScratch.baseZMerc
+        fv.scale = selectedScratch.scale
+        fv.roofZ = selectedScratch.roofZ
+        fv.alpha = fadeOpacity
+        fv.selected = 1
+        fv.color = selectedScratch.color
+        fv.textColor = selectedScratch.textColor
+        fv.label = selectedScratch.label
+        frameVehicleCount += 1
+
+        let cb =
+          collisionBodyCount < collisionBodies.length
+            ? collisionBodies[collisionBodyCount]
+            : null
+        if (!cb) {
+          cb = { id: '', anchorX: 0, anchorY: 0, roofZ: 0 }
+          collisionBodies.push(cb)
+        }
+        cb.id = selectedScratch.id
+        cb.anchorX = offsetX / selectedScratch.scale
+        cb.anchorY = offsetY / selectedScratch.scale
+        cb.roofZ =
+          selectedScratch.roofZ +
+          selectedScratch.baseZMerc / selectedScratch.scale
+        collisionBodyCount += 1
       }
 
       physics.resolveCollisions(
         collisionBodies,
         collisionRadiusM,
         reducedMotion,
+        collisionBodyCount,
       )
-      for (const v of frameVehicles) {
-        const pose = physics.getPose(v.id, v.kind)
+      for (let i = 0; i < frameVehicleCount; i++) {
+        const v = frameVehicles[i]
+        const pose = physics.getPose(v.id, v.kind, poseScratch)
         if (!pose) continue
         collectTetherAndBalloon(v, pose.ox, pose.oy, pose.oz, pose.squash)
       }
@@ -2822,7 +2964,9 @@ export function createBus3DLayer(
           gl.bufferSubData(
             gl.ARRAY_BUFFER,
             0,
-            resources.trailData.subarray(0, usedTrailFloats),
+            resources.trailData,
+            0,
+            usedTrailFloats,
           )
         }
         gl.drawArrays(gl.TRIANGLES, 0, resources.trailVertexCount)
@@ -3359,8 +3503,12 @@ export function createBus3DLayer(
       }
 
       // Sort balloons back-to-front with the selected bus drawn last on top.
-      if (balloonItems.length > 0) {
-        balloonItems.sort((a, b) => {
+      if (balloonItemCount > 0) {
+        balloonOrder.length = balloonItemCount
+        for (let i = 0; i < balloonItemCount; i++) {
+          balloonOrder[i] = balloonItems[i]
+        }
+        balloonOrder.sort((a, b) => {
           if (a.selected !== b.selected) return a.selected - b.selected
           return b.ndcZ - a.ndcZ
         })
@@ -3386,7 +3534,8 @@ export function createBus3DLayer(
         gl.bindVertexArray(resources.balloonVao)
 
         const darkBalloon = lighting.neonGlow >= 0.45
-        for (const item of balloonItems) {
+        for (let i = 0; i < balloonItemCount; i++) {
+          const item = balloonOrder[i]
           const entry = getOrCreateBalloonTexture(
             resources,
             item.label,
@@ -3425,21 +3574,29 @@ export function createBus3DLayer(
           const by = (entry.bellyYCss - entry.knotYCss) * balloonScale
           const c = Math.cos(item.tilt)
           const s = Math.sin(item.tilt)
-          screenBalloons.push({
-            id: item.id,
-            cssX: item.anchorCssX - by * s,
-            cssY: item.anchorCssY + by * c,
-            rx: entry.bellyRxCss * balloonScale,
-            ry: entry.bellyRyCss * balloonScale,
-            tilt: item.tilt,
-          })
+          let hit =
+            screenBalloonCount < screenBalloons.length
+              ? screenBalloons[screenBalloonCount]
+              : null
+          if (!hit) {
+            hit = { id: '', cssX: 0, cssY: 0, rx: 0, ry: 0, tilt: 0 }
+            screenBalloons.push(hit)
+          }
+          hit.id = item.id
+          hit.cssX = item.anchorCssX - by * s
+          hit.cssY = item.anchorCssY + by * c
+          hit.rx = entry.bellyRxCss * balloonScale
+          hit.ry = entry.bellyRyCss * balloonScale
+          hit.tilt = item.tilt
+          screenBalloonCount += 1
         }
       }
 
       restoreGlState(gl)
 
-      // Keep physics swinging smoothly while 3D vehicles are visible.
-      if (!reducedMotion) {
+      // Keep physics swinging smoothly while 3D vehicles are visible and tab is active.
+      const isHidden = typeof document !== 'undefined' && document.hidden
+      if (!reducedMotion && frameVehicleCount > 0 && !isHidden) {
         map.triggerRepaint()
       }
     },

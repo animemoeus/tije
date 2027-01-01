@@ -78,7 +78,7 @@ const MAX_SQUASH = 0.15
 const MAX_COLLISION_BODIES = 120
 const COLLISION_ITERATIONS = 2
 const COLLISION_BOUNCINESS = 0.55
-const BELLY_OFFSET_Z = 1.6
+const PRUNE_INTERVAL_MS = 1000
 
 /** Computes a deterministic phase offset in [0, 2*PI) from a bus body number. */
 function hashPhase(id: string): number {
@@ -102,8 +102,9 @@ function enforceTether(s: BalloonState, avx?: number, avy?: number): void {
     if (s.vz < 0) s.vz = 0
   }
 
-  const dist = Math.hypot(s.ox, s.oy, s.oz)
-  if (dist > BALLOON_STRING_LENGTH) {
+  const distSq = s.ox * s.ox + s.oy * s.oy + s.oz * s.oz
+  if (distSq > BALLOON_STRING_LENGTH * BALLOON_STRING_LENGTH) {
+    const dist = Math.sqrt(distSq)
     const inv = 1 / dist
     const nx = s.ox * inv
     const ny = s.oy * inv
@@ -124,6 +125,31 @@ function enforceTether(s: BalloonState, avx?: number, avy?: number): void {
   }
 }
 
+/** Copies a balloon state's render pose into out or returns a fresh object. */
+function writePose(
+  out: BalloonPose | undefined,
+  s: BalloonState,
+  roofZ: number,
+): BalloonPose {
+  if (out) {
+    out.ox = s.ox
+    out.oy = s.oy
+    out.oz = s.oz
+    out.tilt = s.tilt
+    out.squash = s.squash
+    out.roofZ = roofZ
+    return out
+  }
+  return {
+    ox: s.ox,
+    oy: s.oy,
+    oz: s.oz,
+    tilt: s.tilt,
+    squash: s.squash,
+    roofZ,
+  }
+}
+
 /**
  * Per-vehicle tethered helium balloon simulation using world-space velocity,
  * buoyancy, exponential aerodynamic drag, an inextensible distance constraint,
@@ -131,6 +157,11 @@ function enforceTether(s: BalloonState, avx?: number, avy?: number): void {
  */
 export class BalloonPhysicsWorld {
   private states = new Map<string, BalloonState>()
+  private lastPruneMs = 0
+  private colStates: Array<BalloonState> = []
+  private colBaseX: Array<number> = []
+  private colBaseY: Array<number> = []
+  private colBaseZ: Array<number> = []
 
   /** Advances the physics state for one vehicle and returns its relative balloon pose. */
   stepVehicle(
@@ -140,6 +171,7 @@ export class BalloonPhysicsWorld {
     kind: VehicleKind,
     nowMs: number,
     reducedMotion: boolean,
+    out?: BalloonPose,
   ): BalloonPose {
     const roofZ = VEHICLE_ROOF_Z[kind]
     let s = this.states.get(id)
@@ -161,14 +193,7 @@ export class BalloonPhysicsWorld {
         lastMs: nowMs,
       }
       this.states.set(id, s)
-      return {
-        ox: s.ox,
-        oy: s.oy,
-        oz: s.oz,
-        tilt: s.tilt,
-        squash: s.squash,
-        roofZ,
-      }
+      return writePose(out, s, roofZ)
     }
 
     const dt = clamp((nowMs - s.lastMs) / 1000, 0.001, 0.05)
@@ -181,7 +206,7 @@ export class BalloonPhysicsWorld {
     s.lng = lng
     s.lat = lat
 
-    if (Math.hypot(dx, dy) > TELEPORT_M) {
+    if (dx * dx + dy * dy > TELEPORT_M * TELEPORT_M) {
       s.ox = 0
       s.oy = 0
       s.oz = BALLOON_STRING_LENGTH
@@ -192,14 +217,7 @@ export class BalloonPhysicsWorld {
       s.tiltVel = 0
       s.squash = 0
       s.squashVel = 0
-      return {
-        ox: s.ox,
-        oy: s.oy,
-        oz: s.oz,
-        tilt: s.tilt,
-        squash: s.squash,
-        roofZ,
-      }
+      return writePose(out, s, roofZ)
     }
 
     if (reducedMotion) {
@@ -213,14 +231,7 @@ export class BalloonPhysicsWorld {
       s.tiltVel = 0
       s.squash = 0
       s.squashVel = 0
-      return {
-        ox: s.ox,
-        oy: s.oy,
-        oz: s.oz,
-        tilt: s.tilt,
-        squash: s.squash,
-        roofZ,
-      }
+      return writePose(out, s, roofZ)
     }
 
     // Shift relative offset inversely to the anchor motion so inertia lags behind the bus.
@@ -253,14 +264,7 @@ export class BalloonPhysicsWorld {
     s.squashVel += squashAcc * dt
     s.squash = clamp(s.squash + s.squashVel * dt, -MAX_SQUASH, MAX_SQUASH)
 
-    return {
-      ox: s.ox,
-      oy: s.oy,
-      oz: s.oz,
-      tilt: s.tilt,
-      squash: s.squash,
-      roofZ,
-    }
+    return writePose(out, s, roofZ)
   }
 
   /**
@@ -271,33 +275,46 @@ export class BalloonPhysicsWorld {
     bodies: Array<BalloonCollisionBody>,
     radiusM: number,
     reducedMotion: boolean,
+    bodyCount = bodies.length,
   ): void {
-    const count = Math.min(bodies.length, MAX_COLLISION_BODIES)
-    if (count < 2 || radiusM <= 0) return
+    const limit = Math.min(bodyCount, bodies.length, MAX_COLLISION_BODIES)
+    if (limit < 2 || radiusM <= 0) return
+
+    // Resolve state references once so the pairwise loop avoids repeated Map lookups.
+    const states = this.colStates
+    const baseX = this.colBaseX
+    const baseY = this.colBaseY
+    const baseZ = this.colBaseZ
+    let count = 0
+    for (let i = 0; i < limit; i++) {
+      const b = bodies[i]
+      const s = this.states.get(b.id)
+      if (!s) continue
+      states[count] = s
+      baseX[count] = b.anchorX
+      baseY[count] = b.anchorY
+      baseZ[count] = b.roofZ
+      count += 1
+    }
+    if (count < 2) return
 
     const minDist = radiusM * 2
     const minDistSq = minDist * minDist
 
     for (let iter = 0; iter < COLLISION_ITERATIONS; iter++) {
       for (let i = 0; i < count; i++) {
-        const bA = bodies[i]
-        const sA = this.states.get(bA.id)
-        if (!sA) continue
+        const sA = states[i]
+        const ax0 = baseX[i]
+        const ay0 = baseY[i]
+        const az0 = baseZ[i]
 
         for (let j = i + 1; j < count; j++) {
-          const bB = bodies[j]
-          const sB = this.states.get(bB.id)
-          if (!sB) continue
-
-          const dx = bB.anchorX + sB.ox - (bA.anchorX + sA.ox)
+          const sB = states[j]
+          const dx = baseX[j] + sB.ox - (ax0 + sA.ox)
           if (Math.abs(dx) >= minDist) continue
-          const dy = bB.anchorY + sB.oy - (bA.anchorY + sA.oy)
+          const dy = baseY[j] + sB.oy - (ay0 + sA.oy)
           if (Math.abs(dy) >= minDist) continue
-          const dz =
-            bB.roofZ +
-            sB.oz +
-            BELLY_OFFSET_Z -
-            (bA.roofZ + sA.oz + BELLY_OFFSET_Z)
+          const dz = baseZ[j] + sB.oz - (az0 + sA.oz)
           if (Math.abs(dz) >= minDist) continue
 
           const distSq = dx * dx + dy * dy + dz * dz
@@ -368,17 +385,14 @@ export class BalloonPhysicsWorld {
   }
 
   /** Returns the current relative balloon pose after stepping and collision resolution. */
-  getPose(id: string, kind: VehicleKind): BalloonPose | null {
+  getPose(
+    id: string,
+    kind: VehicleKind,
+    out?: BalloonPose,
+  ): BalloonPose | null {
     const s = this.states.get(id)
     if (!s) return null
-    return {
-      ox: s.ox,
-      oy: s.oy,
-      oz: s.oz,
-      tilt: s.tilt,
-      squash: s.squash,
-      roofZ: VEHICLE_ROOF_Z[kind],
-    }
+    return writePose(out, s, VEHICLE_ROOF_Z[kind])
   }
 
   /** Steps the secondary angular spring driving screen-space balloon tilt. */
@@ -405,8 +419,16 @@ export class BalloonPhysicsWorld {
     return s.tilt
   }
 
-  /** Removes vehicle states that have not been stepped within maxAgeMs. */
+  /** Removes vehicle states that have not been stepped within maxAgeMs, throttled periodically. */
   prune(nowMs: number, maxAgeMs = 5000): void {
+    if (
+      this.lastPruneMs > 0 &&
+      nowMs >= this.lastPruneMs &&
+      nowMs - this.lastPruneMs < PRUNE_INTERVAL_MS
+    ) {
+      return
+    }
+    this.lastPruneMs = nowMs
     for (const [id, s] of this.states) {
       if (nowMs - s.lastMs > maxAgeMs) this.states.delete(id)
     }
@@ -415,6 +437,8 @@ export class BalloonPhysicsWorld {
   /** Drops all simulated vehicle states. */
   clear(): void {
     this.states.clear()
+    this.lastPruneMs = 0
+    this.colStates.length = 0
   }
 }
 

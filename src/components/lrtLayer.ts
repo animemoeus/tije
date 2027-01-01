@@ -190,6 +190,11 @@ const BOGIE_HALF_M = 3.2
 const TRACK_SNAP_M = 60
 const TRAIL_2D_SEGMENTS = 5
 const TRAIL_2D_LENGTH_M = 200
+const TRAIL_2D_T = Array.from(
+  { length: TRAIL_2D_SEGMENTS },
+  (_, s) => s / Math.max(1, TRAIL_2D_SEGMENTS - 1),
+)
+const lrtPropCache = new WeakMap<MlMap, Map<string, string>>()
 const VIADUCT_SAMPLE_M = 14
 const VIADUCT_HALF_WIDTH_M = 3.4
 const VIADUCT_MITER_CLAMP = 1.6
@@ -217,24 +222,36 @@ function metres(a: Vec, b: Vec, k: number) {
  * index, cumulative distance along the line, and perpendicular offset in metres.
  */
 function projectOnLine(line: Array<Vec>, p: Vec, k: number) {
-  let best = { i: 0, along: 0, off: Infinity }
+  let bestI = 0
+  let bestAlong = 0
+  let bestOff = Infinity
   let run = 0
+  const px = p[0] * k
+  const py = p[1]
   for (let i = 0; i + 1 < line.length; i++) {
-    const [ax, ay] = [line[i][0] * k, line[i][1]]
-    const [dx, dy] = [line[i + 1][0] * k - ax, line[i + 1][1] - ay]
+    const a = line[i]
+    const b = line[i + 1]
+    const ax = a[0] * k
+    const ay = a[1]
+    const dx = b[0] * k - ax
+    const dy = b[1] - ay
     const l2 = dx * dx + dy * dy
     const u = l2
-      ? Math.min(1, Math.max(0, ((p[0] * k - ax) * dx + (p[1] - ay) * dy) / l2))
+      ? Math.min(1, Math.max(0, ((px - ax) * dx + (py - ay) * dy) / l2))
       : 0
-    const off = Math.hypot(p[0] * k - ax - u * dx, p[1] - ay - u * dy)
+    const off = Math.hypot(px - ax - u * dx, py - ay - u * dy)
     const seg = Math.sqrt(l2)
-    if (off < best.off) best = { i, along: run + u * seg, off }
+    if (off < bestOff) {
+      bestI = i
+      bestAlong = run + u * seg
+      bestOff = off
+    }
     run += seg
   }
   return {
-    i: best.i,
-    along: best.along * M_PER_DEG,
-    off: best.off * M_PER_DEG,
+    i: bestI,
+    along: bestAlong * M_PER_DEG,
+    off: bestOff * M_PER_DEG,
   }
 }
 
@@ -483,6 +500,48 @@ export function buildTrackMetricMap(
 }
 
 /**
+ * Writes the [lon, lat] point at `distM` along `track` into `out`, linearly
+ * extrapolating past either terminus so consist spacing stays intact.
+ */
+function samplePointInto(track: TrackMetric, distM: number, out: Vec): void {
+  const { pts, cumM } = track
+  const lastIdx = pts.length - 1
+  const total = cumM[lastIdx]
+  if (distM <= 0) {
+    let j = 1
+    while (j < lastIdx && cumM[j] - cumM[0] < 1e-4) j++
+    const segLen = Math.max(1e-4, cumM[j] - cumM[0])
+    const dx = pts[j][0] - pts[0][0]
+    const dy = pts[j][1] - pts[0][1]
+    out[0] = pts[0][0] + (dx / segLen) * distM
+    out[1] = pts[0][1] + (dy / segLen) * distM
+    return
+  }
+  if (distM >= total) {
+    let j = lastIdx - 1
+    while (j > 0 && total - cumM[j] < 1e-4) j--
+    const segLen = Math.max(1e-4, total - cumM[j])
+    const dx = pts[lastIdx][0] - pts[j][0]
+    const dy = pts[lastIdx][1] - pts[j][1]
+    const extra = distM - total
+    out[0] = pts[lastIdx][0] + (dx / segLen) * extra
+    out[1] = pts[lastIdx][1] + (dy / segLen) * extra
+    return
+  }
+  let lo = 1
+  let hi = lastIdx
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (cumM[mid] < distM) lo = mid + 1
+    else hi = mid
+  }
+  const segLen = Math.max(1e-4, cumM[lo] - cumM[lo - 1])
+  const u = (distM - cumM[lo - 1]) / segLen
+  out[0] = pts[lo - 1][0] + (pts[lo][0] - pts[lo - 1][0]) * u
+  out[1] = pts[lo - 1][1] + (pts[lo][1] - pts[lo - 1][1]) * u
+}
+
+/**
  * Samples a [lon, lat] point and unit tangent vector in local metres at `distM`
  * along `track`, linearly extrapolating past either terminus so cars stay spaced.
  */
@@ -552,7 +611,7 @@ export function sampleArticulatedCars(
 ): Array<VehicleCarPose> {
   const stepM = LRT_CAR_PITCH_M * visualScale
   const bogieHalfM = BOGIE_HALF_M * visualScale
-  const cars: Array<VehicleCarPose> = []
+  const cars = new Array<VehicleCarPose>(carCount)
 
   if (track) {
     const proj = projectOnLine(track.pts, at, track.k)
@@ -562,24 +621,27 @@ export function sampleArticulatedCars(
       const dot = tangent[0] * Math.sin(hRad) + tangent[1] * Math.cos(hRad)
       // Flip sampling direction if the fallback polyline runs opposite to train travel.
       const sign = dot >= 0 ? 1 : -1
+      const fb: Vec = [0, 0]
+      const rb: Vec = [0, 0]
+      const halfCount = (carCount - 1) / 2
       for (let i = 0; i < carCount; i++) {
         const role: VehicleCarPose['role'] =
           i === 0 ? 'front' : i === carCount - 1 ? 'rear' : 'mid'
-        const d = proj.along + sign * ((carCount - 1) / 2 - i) * stepM
-        const fb = samplePointAndTangent(track, d + sign * bogieHalfM).pt
-        const rb = samplePointAndTangent(track, d - sign * bogieHalfM).pt
+        const d = proj.along + sign * (halfCount - i) * stepM
+        samplePointInto(track, d + sign * bogieHalfM, fb)
+        samplePointInto(track, d - sign * bogieHalfM, rb)
         const carBearing =
           ((Math.atan2((fb[0] - rb[0]) * track.k, fb[1] - rb[1]) * 180) /
             Math.PI +
             360) %
           360
-        cars.push({
+        cars[i] = {
           lng: (fb[0] + rb[0]) / 2,
           lat: (fb[1] + rb[1]) / 2,
           bearing: carBearing,
           role,
           elevationFactor: trackElevationFactor(track, d),
-        })
+        }
       }
       return cars
     }
@@ -589,16 +651,17 @@ export function sampleArticulatedCars(
   const rad = (heading * Math.PI) / 180
   const fwdLon = Math.sin(rad) / (k * M_PER_DEG)
   const fwdLat = Math.cos(rad) / M_PER_DEG
+  const halfCount = (carCount - 1) / 2
   for (let i = 0; i < carCount; i++) {
     const role: VehicleCarPose['role'] =
       i === 0 ? 'front' : i === carCount - 1 ? 'rear' : 'mid'
-    const offsetM = ((carCount - 1) / 2 - i) * stepM
-    cars.push({
+    const offsetM = (halfCount - i) * stepM
+    cars[i] = {
       lng: at[0] + fwdLon * offsetM,
       lat: at[1] + fwdLat * offsetM,
       bearing: heading,
       role,
-    })
+    }
   }
   return cars
 }
@@ -652,7 +715,8 @@ export function sampleRearTrail(
   const halfConsistM =
     ((carCount - 1) / 2) * LRT_CAR_PITCH_M * visualScale +
     LRT_CAR_LENGTH_M * 0.5 * visualScale
-  const out: Array<{ lng: number; lat: number }> = []
+  const out = new Array<{ lng: number; lat: number }>(pointCount)
+  const step = lengthM / Math.max(1, pointCount - 1)
   if (track) {
     const proj = projectOnLine(track.pts, at, track.k)
     if (proj.off < TRACK_SNAP_M) {
@@ -661,10 +725,10 @@ export function sampleRearTrail(
       const dot = tangent[0] * Math.sin(hRad) + tangent[1] * Math.cos(hRad)
       const sign = dot >= 0 ? 1 : -1
       const rearDist = proj.along - sign * halfConsistM
-      const step = lengthM / Math.max(1, pointCount - 1)
+      const pt: Vec = [0, 0]
       for (let i = 0; i < pointCount; i++) {
-        const pt = samplePointAndTangent(track, rearDist - sign * step * i).pt
-        out.push({ lng: pt[0], lat: pt[1] })
+        samplePointInto(track, rearDist - sign * step * i, pt)
+        out[i] = { lng: pt[0], lat: pt[1] }
       }
       return out
     }
@@ -673,10 +737,9 @@ export function sampleRearTrail(
   const rad = (heading * Math.PI) / 180
   const backLon = -Math.sin(rad) / (k * M_PER_DEG)
   const backLat = -Math.cos(rad) / M_PER_DEG
-  const step = lengthM / Math.max(1, pointCount - 1)
   for (let i = 0; i < pointCount; i++) {
     const d = halfConsistM + step * i
-    out.push({ lng: at[0] + backLon * d, lat: at[1] + backLat * d })
+    out[i] = { lng: at[0] + backLon * d, lat: at[1] + backLat * d }
   }
   return out
 }
@@ -687,10 +750,13 @@ export function buildTrailsGeoJSON(
   metrics: Map<string, TrackMetric>,
 ): FeatureCollection {
   const features: FeatureCollection['features'] = []
+  const at: Vec = [0, 0]
   for (const entry of entries) {
     if (entry.train.vehicle_status !== 'in_transit') continue
     const p = entry.feature.properties
     const c = entry.feature.geometry.coordinates
+    at[0] = c[0]
+    at[1] = c[1]
     const track = resolveTrainTrack(entry.train, metrics)
     const carCount =
       p.kind === 'krl' || p.kind === 'whoosh'
@@ -699,7 +765,7 @@ export function buildTrailsGeoJSON(
           ? 6
           : 2
     const pts = sampleRearTrail(
-      [c[0], c[1]],
+      at,
       p.bearing,
       track,
       carCount,
@@ -714,7 +780,7 @@ export function buildTrailsGeoJSON(
           no: p.no,
           color: p.color,
           darkColor: p.darkColor,
-          t: s / Math.max(1, TRAIL_2D_SEGMENTS - 1),
+          t: TRAIL_2D_T[s],
         },
         geometry: {
           type: 'LineString',
@@ -1155,6 +1221,18 @@ export type LrtLayerPaletteOptions = {
   dimOpacity: number
 }
 
+/** Serializes a MapLibre paint or layout property value for cache comparison. */
+function serializeStyleValue(value: unknown): string {
+  if (
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean'
+  ) {
+    return String(value)
+  }
+  return JSON.stringify(value)
+}
+
 /**
  * Syncs only LRT-owned layers (viaduct, trails, trains, LRT stations) with the
  * resolved palette and vehicle selection state. Shared route and Transjakarta
@@ -1168,12 +1246,34 @@ export function applyLrtLayerPalette(
   const { hasSelection, selectedTrainId, dimOpacity } = options
   const isDark = palette.uiTone === 'dark'
   const colorProp = isDark ? 'darkColor' : 'color'
+  let cache = lrtPropCache.get(m)
+  if (!cache) {
+    cache = new Map()
+    lrtPropCache.set(m, cache)
+  }
   const setPaint = (
     layerId: string,
     prop: Parameters<MlMap['setPaintProperty']>[1],
     value: unknown,
   ) => {
-    if (m.getLayer(layerId)) m.setPaintProperty(layerId, prop, value as never)
+    if (!m.getLayer(layerId)) return
+    const key = `${layerId}|p|${prop}`
+    const serialized = serializeStyleValue(value)
+    if (cache.get(key) === serialized) return
+    cache.set(key, serialized)
+    m.setPaintProperty(layerId, prop, value as never)
+  }
+  const setLayout = (
+    layerId: string,
+    prop: Parameters<MlMap['setLayoutProperty']>[1],
+    value: unknown,
+  ) => {
+    if (!m.getLayer(layerId)) return
+    const key = `${layerId}|l|${prop}`
+    const serialized = serializeStyleValue(value)
+    if (cache.get(key) === serialized) return
+    cache.set(key, serialized)
+    m.setLayoutProperty(layerId, prop, value as never)
   }
 
   const trailBase = isDark ? 0.72 : 0.45
@@ -1228,20 +1328,8 @@ export function applyLrtLayerPalette(
     0,
   ])
 
-  if (m.getLayer('train-heading')) {
-    m.setLayoutProperty(
-      'train-heading',
-      'icon-image',
-      busHeadingIconExpr(palette.uiTone),
-    )
-  }
-  if (m.getLayer('train-badge')) {
-    m.setLayoutProperty(
-      'train-badge',
-      'icon-image',
-      busBadgeIconExpr(palette.uiTone),
-    )
-  }
+  setLayout('train-heading', 'icon-image', busHeadingIconExpr(palette.uiTone))
+  setLayout('train-badge', 'icon-image', busBadgeIconExpr(palette.uiTone))
 
   const stationStroke = isDark ? '#e2e8f0' : '#1f2937'
   const mrtStationStroke = isDark ? liftColorForDark('#CA2047') : '#CA2047'

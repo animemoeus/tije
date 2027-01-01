@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { memo, useEffect, useId, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { API } from '#/api'
 import { resolveRouteBadgeColors } from '#/mapTime'
 
@@ -32,6 +33,19 @@ function formatAge(s: number) {
   return `${Math.round(s / 60)} menit lalu`
 }
 
+/** Displays elapsed time since seenAt and ticks every second without re-rendering parent cards. */
+function RelativeAge({ seenAt }: { seenAt: number }) {
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [seenAt])
+
+  return <>{formatAge(Math.max(0, now - seenAt) / 1000)}</>
+}
+
 /** Camera orientation mode active while following a bus. */
 export type FollowCameraMode = 'free' | 'chase'
 
@@ -40,7 +54,7 @@ export type FollowCameraMode = 'free' | 'chase'
  * stream while it stays open. On mobile it can minimize to a compact follow
  * bar without unmounting the stream.
  */
-export function BusInfo({
+export const BusInfo = memo(function BusInfo({
   busNo,
   dark = false,
   onClose,
@@ -71,9 +85,8 @@ export function BusInfo({
     'loading',
   )
   const [attempt, setAttempt] = useState(0)
-  // Date.now() of the last `bus` event, and a clock that moves the age along.
+  // Date.now() of the last `bus` event, passed to the self-ticking age label.
   const [seenAt, setSeenAt] = useState(0)
-  const [now, setNow] = useState(0)
 
   useEffect(() => {
     setBus(null)
@@ -96,13 +109,6 @@ export function BusInfo({
     }
     return () => es.close()
   }, [busNo, attempt])
-
-  useEffect(() => {
-    if (status !== 'done') return
-    setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [status])
 
   const card = useRef<HTMLElement>(null)
 
@@ -166,18 +172,26 @@ export function BusInfo({
       status === 'done' && bus?.estimated_distance_next_stops
         ? formatDistance(bus.estimated_distance_next_stops)
         : null
-    const compactSubtitle =
-      status === 'done' && bus
-        ? compactTitle === `Bus ${bus.bus_body_no}`
-          ? distance
-            ? `${distance} · ${following ? 'Mengikuti bus' : 'Dipilih'}`
-            : following
-              ? 'Mengikuti bus'
-              : `Diperbarui ${formatAge(Math.max(0, now - seenAt) / 1000)}`
-          : `${distance ? `${distance} · ` : ''}Bus ${bus.bus_body_no}`
-        : status === 'loading'
-          ? 'Memuat posisi…'
-          : `Bus ${busNo}`
+    const compactSubtitle: ReactNode =
+      status === 'done' && bus ? (
+        compactTitle === `Bus ${bus.bus_body_no}` ? (
+          distance ? (
+            `${distance} · ${following ? 'Mengikuti bus' : 'Dipilih'}`
+          ) : following ? (
+            'Mengikuti bus'
+          ) : (
+            <>
+              Diperbarui <RelativeAge seenAt={seenAt} />
+            </>
+          )
+        ) : (
+          `${distance ? `${distance} · ` : ''}Bus ${bus.bus_body_no}`
+        )
+      ) : status === 'loading' ? (
+        'Memuat posisi…'
+      ) : (
+        `Bus ${busNo}`
+      )
 
     return (
       <section
@@ -570,7 +584,7 @@ export function BusInfo({
                   aria-hidden="true"
                   className="h-2 w-2 rounded-full bg-[#1e8e3e]"
                 />
-                Diperbarui {formatAge(Math.max(0, now - seenAt) / 1000)}
+                Diperbarui <RelativeAge seenAt={seenAt} />
               </span>
             </p>
           </div>
@@ -578,4 +592,4 @@ export function BusInfo({
       </div>
     </section>
   )
-}
+})

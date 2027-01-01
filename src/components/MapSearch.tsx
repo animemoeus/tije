@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { resolveRouteBadgeColors } from '#/mapTime'
 
@@ -26,8 +26,25 @@ type SearchEntry =
   | { kind: 'route'; key: string; route: SearchRouteItem; buses: number }
   | { kind: 'stop'; key: string; stop: SearchStopItem }
 
+type IndexedSearchRoute = {
+  route: SearchRouteItem
+  codeLower: string
+  nameLower: string
+}
+
+type IndexedSearchStop = {
+  stop: SearchStopItem
+  nameLower: string
+  isHalte: boolean
+}
+
 const MAX_ROUTE_RESULTS = 8
 const MAX_STOP_RESULTS = 10
+const NUMERIC_COLLATOR = new Intl.Collator('id', { numeric: true })
+const TEXT_COLLATOR = new Intl.Collator('id')
+const EMPTY_ROUTES: Array<SearchRouteItem> = []
+const EMPTY_STOPS: Array<SearchStopItem> = []
+const EMPTY_ENTRIES: Array<SearchEntry> = []
 const FOCUS_RING =
   'outline-none focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]'
 
@@ -35,44 +52,44 @@ const FOCUS_RING =
  * Ranks matching routes by exact code, code prefix, code substring, then name substring.
  */
 function filterRoutes(
-  routes: Array<SearchRouteItem>,
+  routes: Array<IndexedSearchRoute>,
   perRoute: Map<string, number>,
   query: string,
 ): Array<SearchRouteItem> {
   if (!query) {
-    return [...routes]
-      .filter((r) => (perRoute.get(r.route_code) ?? 0) > 0)
-      .sort((a, b) => {
-        const diff =
-          (perRoute.get(b.route_code) ?? 0) - (perRoute.get(a.route_code) ?? 0)
-        return (
-          diff ||
-          a.route_code.localeCompare(b.route_code, 'id', { numeric: true })
-        )
-      })
-      .slice(0, 6)
+    const active: Array<{ buses: number; route: SearchRouteItem }> = []
+    for (const item of routes) {
+      const buses = perRoute.get(item.route.route_code) ?? 0
+      if (buses > 0) active.push({ buses, route: item.route })
+    }
+    active.sort(
+      (a, b) =>
+        b.buses - a.buses ||
+        NUMERIC_COLLATOR.compare(a.route.route_code, b.route.route_code),
+    )
+    return active.slice(0, 6).map((item) => item.route)
   }
   const scored: Array<{ rank: number; buses: number; route: SearchRouteItem }> =
     []
-  for (const r of routes) {
-    const code = r.route_code.toLowerCase()
-    const name = r.route_name.toLowerCase()
+  for (const item of routes) {
     let rank = -1
-    if (code === query) rank = 0
-    else if (code.startsWith(query)) rank = 1
-    else if (code.includes(query)) rank = 2
-    else if (name.includes(query)) rank = 3
+    if (item.codeLower === query) rank = 0
+    else if (item.codeLower.startsWith(query)) rank = 1
+    else if (item.codeLower.includes(query)) rank = 2
+    else if (item.nameLower.includes(query)) rank = 3
     if (rank >= 0) {
-      scored.push({ rank, buses: perRoute.get(r.route_code) ?? 0, route: r })
+      scored.push({
+        rank,
+        buses: perRoute.get(item.route.route_code) ?? 0,
+        route: item.route,
+      })
     }
   }
   scored.sort(
     (a, b) =>
       a.rank - b.rank ||
       b.buses - a.buses ||
-      a.route.route_code.localeCompare(b.route.route_code, 'id', {
-        numeric: true,
-      }),
+      NUMERIC_COLLATOR.compare(a.route.route_code, b.route.route_code),
   )
   return scored.slice(0, MAX_ROUTE_RESULTS).map((s) => s.route)
 }
@@ -81,27 +98,22 @@ function filterRoutes(
  * Ranks matching stops by BRT halte status and prefix match against the query.
  */
 function filterStops(
-  stops: Array<SearchStopItem>,
+  stops: Array<IndexedSearchStop>,
   query: string,
 ): Array<SearchStopItem> {
-  if (!query) return []
+  if (!query) return EMPTY_STOPS
   const scored: Array<{ rank: number; halte: boolean; stop: SearchStopItem }> =
     []
-  for (const s of stops) {
-    const name = s.name.toLowerCase()
+  for (const item of stops) {
     let rank = -1
-    if (name === query) rank = 0
-    else if (name.startsWith(query)) rank = 1
-    else if (name.includes(query)) rank = 2
+    if (item.nameLower === query) rank = 0
+    else if (item.nameLower.startsWith(query)) rank = 1
+    else if (item.nameLower.includes(query)) rank = 2
     if (rank >= 0) {
       scored.push({
         rank,
-        halte:
-          s.type === 'halte' ||
-          s.type === 'lrt_station' ||
-          s.type === 'mrt_station' ||
-          s.type === 'train_station',
-        stop: s,
+        halte: item.isHalte,
+        stop: item.stop,
       })
     }
   }
@@ -109,7 +121,7 @@ function filterStops(
     (a, b) =>
       Number(b.halte) - Number(a.halte) ||
       a.rank - b.rank ||
-      a.stop.name.localeCompare(b.stop.name, 'id'),
+      TEXT_COLLATOR.compare(a.stop.name, b.stop.name),
   )
   return scored.slice(0, MAX_STOP_RESULTS).map((s) => s.stop)
 }
@@ -118,7 +130,7 @@ function filterStops(
  * Google Maps-style inline search box anchored top-left on desktop maps and
  * top modal overlay on mobile. Supports ArrowUp, ArrowDown, Enter, and Escape.
  */
-export function MapSearch({
+export const MapSearch = memo(function MapSearch({
   open,
   wide,
   dark = false,
@@ -155,29 +167,56 @@ export function MapSearch({
   const listId = useId()
 
   const trimmed = query.trim().toLowerCase()
+  const indexedRoutes = useMemo<Array<IndexedSearchRoute>>(
+    () =>
+      routes.map((route) => ({
+        route,
+        codeLower: route.route_code.toLowerCase(),
+        nameLower: route.route_name.toLowerCase(),
+      })),
+    [routes],
+  )
+  const indexedStops = useMemo<Array<IndexedSearchStop>>(
+    () =>
+      stops.map((stop) => ({
+        stop,
+        nameLower: stop.name.toLowerCase(),
+        isHalte:
+          stop.type === 'halte' ||
+          stop.type === 'lrt_station' ||
+          stop.type === 'mrt_station' ||
+          stop.type === 'train_station',
+      })),
+    [stops],
+  )
+  // Skip filtering while closed so SSE updates to perRoute do not re-sort routes.
   const matchedRoutes = useMemo(
-    () => filterRoutes(routes, perRoute, trimmed),
-    [routes, perRoute, trimmed],
+    () =>
+      open ? filterRoutes(indexedRoutes, perRoute, trimmed) : EMPTY_ROUTES,
+    [open, indexedRoutes, perRoute, trimmed],
   )
   const matchedStops = useMemo(
-    () => filterStops(stops, trimmed),
-    [stops, trimmed],
+    () => (open ? filterStops(indexedStops, trimmed) : EMPTY_STOPS),
+    [open, indexedStops, trimmed],
   )
   const entries = useMemo<Array<SearchEntry>>(
-    () => [
-      ...matchedRoutes.map((route) => ({
-        kind: 'route' as const,
-        key: `route:${route.route_code}`,
-        route,
-        buses: perRoute.get(route.route_code) ?? 0,
-      })),
-      ...matchedStops.map((stop, idx) => ({
-        kind: 'stop' as const,
-        key: `stop:${stop.stop_id || `${stop.lat},${stop.lon}`}:${idx}`,
-        stop,
-      })),
-    ],
-    [matchedRoutes, matchedStops, perRoute],
+    () =>
+      open
+        ? [
+            ...matchedRoutes.map((route) => ({
+              kind: 'route' as const,
+              key: `route:${route.route_code}`,
+              route,
+              buses: perRoute.get(route.route_code) ?? 0,
+            })),
+            ...matchedStops.map((stop, idx) => ({
+              kind: 'stop' as const,
+              key: `stop:${stop.stop_id || `${stop.lat},${stop.lon}`}:${idx}`,
+              stop,
+            })),
+          ]
+        : EMPTY_ENTRIES,
+    [open, matchedRoutes, matchedStops, perRoute],
   )
 
   useEffect(() => {
@@ -716,4 +755,4 @@ export function MapSearch({
       </div>
     </div>
   )
-}
+})
