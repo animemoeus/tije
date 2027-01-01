@@ -1653,3 +1653,31 @@ test('renderStationEta, stationCard, and applyLrtLayerPalette stay DOM-safe and 
     ),
   )
 })
+
+test('master baseline: default unchecked LRT/MRT and MRT-only PID attribution', () => {
+  assert.deepEqual(DEFAULT_TYPES, [...DEFAULT_TJ_TYPES])
+  assert.ok(!DEFAULT_TYPES.some((t) => LRT_OPERATORS.includes(t)))
+  assert.ok(!DEFAULT_TYPES.some((t) => MRT_OPERATORS.includes(t)))
+
+  const def = splitServiceTypes(DEFAULT_TYPES)
+  assert.equal(def.tjEnabled, true)
+  assert.equal(def.lrtEnabled, false)
+  assert.equal(def.mrtEnabled, false)
+
+  const mrtOnly = splitServiceTypes(['MRT Jakarta'])
+  assert.equal(mrtOnly.tjEnabled, false)
+  assert.equal(mrtOnly.lrtEnabled, false)
+  assert.equal(mrtOnly.mrtEnabled, true)
+  assert.deepEqual(mrtOnly.mrtOperators, ['MRT Jakarta'])
+
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  assert.match(
+    routeMapSrc,
+    /const railEnabled = serviceFilter\.lrtEnabled \|\| serviceFilter\.mrtEnabled/,
+  )
+  assert.match(routeMapSrc, /\{railEnabled && \(/)
+  assert.match(
+    routeMapSrc,
+    /const attributionVariant = railEnabled \? 'combined' : 'transjakarta'/,
+  )
+})
