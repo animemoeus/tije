@@ -707,3 +707,17 @@ test('TransJakarta Halte toggle button is icon-only with accessible labels', () 
   )
   assert.match(routeMapSrc, /justify-between[\s\S]*?align="right"/)
 })
+
+test('3D chase view extends building minzoom and tile LOD for distant skyline', () => {
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  const minZoomMatch = routeMapSrc.match(/const ZOOM_3D_MIN_LAYER = (\d+)/)
+  assert.ok(minZoomMatch, 'missing ZOOM_3D_MIN_LAYER in RouteMap.tsx')
+  assert.ok(
+    Number(minZoomMatch[1]) <= 14,
+    `expected ZOOM_3D_MIN_LAYER <= 14 so distant pitched tiles keep buildings, got ${minZoomMatch[1]}`,
+  )
+  assert.match(
+    routeMapSrc,
+    /m\.setSourceTileLodParams\(\s*TILE_LOD_MAX_ZOOM_LEVELS,\s*TILE_LOD_COUNT_RATIO,\s*'openmaptiles',?\s*\)/,
+  )
+})

@@ -134,10 +134,14 @@ const HALTE_LABEL_ZOOM = 13
 // Max zoom and thresholds for automatic zoom-driven 3D pitch and buildings.
 const MAX_ZOOM = 19
 const MAX_PITCH = 85
-const ZOOM_3D_MIN_LAYER = 16
+// Worker checks minzoom against each tile's overscaledZ, while opacity/height stay 0 below ZOOM_3D_START.
+const ZOOM_3D_MIN_LAYER = 13
 const ZOOM_3D_EXTRUDE_FULL = 17.3
 const ZOOM_3D_FULL = 18.5
 const MAX_3D_PITCH = 55
+// Keep distant pitched tiles detailed enough to retain building geometry toward the horizon.
+const TILE_LOD_MAX_ZOOM_LEVELS = 5
+const TILE_LOD_COUNT_RATIO = 5
 // Low behind-the-bus third-person camera settings while following with heading on.
 const CHASE_BUS_ZOOM = 18.5
 const CHASE_PITCH = 72
@@ -1873,6 +1877,12 @@ export function RouteMap({
 
         // Subtle KRL/MRT/LRT rail overlay below 3D buildings when the basemap lacks native rail layers.
         if (hasOpenMapTiles) {
+          // No effect at pitch 0; keeps distant pitched tiles at >= z14 buildings in 3D chase mode.
+          m.setSourceTileLodParams(
+            TILE_LOD_MAX_ZOOM_LEVELS,
+            TILE_LOD_COUNT_RATIO,
+            'openmaptiles',
+          )
           if (!m.getLayer('railway')) {
             m.addLayer(
               {
