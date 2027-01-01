@@ -1,4 +1,4 @@
-export type MapAttributionVariant = 'transjakarta' | 'lrt'
+export type MapAttributionVariant = 'transjakarta' | 'lrt' | 'combined'
 
 const LINK_STYLES =
   '[&_a]:text-[var(--ink-soft)] [&_a:hover]:text-[var(--ink)] [&_a:focus-visible]:text-[var(--ink)]'
@@ -11,7 +11,7 @@ export function AttributionLinks({
 }: {
   variant: MapAttributionVariant
 }) {
-  if (variant === 'lrt') {
+  if (variant === 'lrt' || variant === 'combined') {
     return (
       <>
         Data jadwal LRT oleh{' '}

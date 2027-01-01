@@ -59,7 +59,7 @@ export const Route = createRootRoute({
           {
             name: 'keywords',
             content:
-              'transjakarta live, lacak bus transjakarta, posisi bus real-time, tracking transjakarta, peta transjakarta, rute transjakarta, halte transjakarta, koridor transjakarta, mikrotrans, jaklingko',
+              'transjakarta live, lacak bus transjakarta, posisi bus real-time, tracking transjakarta, peta transjakarta, rute transjakarta, halte transjakarta, koridor transjakarta, mikrotrans, jaklingko, lrt jakarta, lrt jabodebek, stasiun lrt, jadwal lrt',
           },
           { name: 'author', content: 'Arter Tendean' },
           {

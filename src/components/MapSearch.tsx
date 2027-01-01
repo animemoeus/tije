@@ -7,6 +7,7 @@ export type SearchRouteItem = {
   route_name: string
   route_color: string
   route_text_color: string
+  mode?: 'tj' | 'lrt'
 }
 
 export type SearchStopItem = {
@@ -16,6 +17,8 @@ export type SearchStopItem = {
   lon: number
   type: string
   routes: Array<string>
+  operator?: string
+  has_pid?: boolean
 }
 
 type SearchEntry =
@@ -90,7 +93,11 @@ function filterStops(
     else if (name.startsWith(query)) rank = 1
     else if (name.includes(query)) rank = 2
     if (rank >= 0) {
-      scored.push({ rank, halte: s.type === 'halte', stop: s })
+      scored.push({
+        rank,
+        halte: s.type === 'halte' || s.type === 'lrt_station',
+        stop: s,
+      })
     }
   }
   scored.sort(
@@ -312,7 +319,7 @@ export function MapSearch({
       ref={listRef}
       id={listId}
       role="listbox"
-      aria-label="Hasil pencarian halte dan rute"
+      aria-label="Hasil pencarian halte, stasiun, dan rute"
       className={`min-h-0 flex-1 overflow-y-auto overscroll-contain p-2 ${maxHeightClass}`}
     >
       {!trimmed && pickedRoutes.length > 0 && onClearRoutes && (
@@ -403,7 +410,7 @@ export function MapSearch({
                   {route.route_name}
                 </span>
                 <span className="shrink-0 text-xs font-medium tabular-nums text-[var(--ink-soft)]">
-                  {buses} bus
+                  {buses} {route.mode === 'lrt' ? 'kereta' : 'bus'}
                 </span>
               </button>
             )
@@ -414,12 +421,13 @@ export function MapSearch({
       {trimmed && matchedStops.length > 0 && (
         <div>
           <p className="m-0 px-3 pb-1 pt-2 text-xs font-semibold text-[var(--ink-soft)]">
-            Halte
+            Halte &amp; Stasiun
           </p>
           {matchedStops.map((stop, i) => {
             const idx = matchedRoutes.length + i
             const active = idx === activeIndex
             const isHalte = stop.type === 'halte'
+            const isLrt = stop.type === 'lrt_station'
             return (
               <button
                 key={entries[idx].key}
@@ -437,20 +445,25 @@ export function MapSearch({
                 <span
                   aria-hidden="true"
                   className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
-                    isHalte
-                      ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                      : 'border border-[var(--line)] bg-[var(--field)] text-[var(--ink-soft)]'
+                    isLrt
+                      ? dark
+                        ? 'bg-[#e2e8f0] text-[#0f172a]'
+                        : 'bg-[#1f2937] text-white'
+                      : isHalte
+                        ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                        : 'border border-[var(--line)] bg-[var(--field)] text-[var(--ink-soft)]'
                   }`}
                 >
-                  {isHalte ? 'H' : 'B'}
+                  {isLrt ? 'L' : isHalte ? 'H' : 'B'}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-sm font-semibold">
                     {stop.name}
                   </span>
                   <span className="block text-xs text-[var(--ink-soft)]">
-                    {isHalte ? 'Halte BRT' : 'Halte bus'} · {stop.routes.length}{' '}
-                    rute
+                    {isLrt
+                      ? `Stasiun LRT · ${stop.operator || `${stop.routes.length} koridor`}`
+                      : `${isHalte ? 'Halte BRT' : 'Halte bus'} · ${stop.routes.length} rute`}
                   </span>
                 </span>
               </button>
@@ -462,15 +475,15 @@ export function MapSearch({
       {trimmed && entries.length === 0 && (
         <p className="m-0 px-3 py-6 text-center text-sm text-[var(--ink-soft)]">
           {stopsLoading
-            ? 'Memuat daftar halte…'
-            : 'Tidak ada halte atau rute yang cocok.'}
+            ? 'Memuat daftar halte dan stasiun…'
+            : 'Tidak ada halte, stasiun, atau rute yang cocok.'}
         </p>
       )}
 
       {!trimmed && (
         <p className="m-0 border-t border-[var(--line)] px-3 pb-2 pt-3 text-xs text-[var(--ink-soft)]">
-          Ketik nama halte (misalnya Tosari) atau kode rute (misalnya 1, 9,
-          JAK.43B).
+          Ketik nama halte/stasiun (misalnya Tosari, Velodrome) atau kode rute
+          (misalnya 1, BK, JAK.43B).
         </p>
       )}
     </div>
@@ -523,7 +536,7 @@ export function MapSearch({
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Cari halte atau rute"
+          aria-label="Cari halte, stasiun, atau rute"
           className="flex max-h-[min(78dvh,34rem)] w-full max-w-lg flex-col overflow-hidden rounded-3xl border border-[var(--line)] bg-[var(--surface)] text-[var(--ink)] shadow-[var(--shadow)]"
         >
           <div className="flex items-center gap-2 border-b border-[var(--line)] px-4 py-2.5">
@@ -539,8 +552,8 @@ export function MapSearch({
               aria-activedescendant={activeOptionId}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Cari halte atau kode rute…"
-              aria-label="Kata kunci halte atau rute"
+              placeholder="Cari halte, stasiun, atau rute…"
+              aria-label="Kata kunci halte, stasiun, atau rute"
               className="h-11 min-w-0 flex-1 bg-transparent text-base text-[var(--ink)] placeholder:text-[var(--ink-soft)] focus:outline-none"
             />
             <button
@@ -574,7 +587,7 @@ export function MapSearch({
             <button
               type="button"
               onClick={onOpen}
-              aria-label="Cari halte atau rute"
+              aria-label="Cari halte, stasiun, atau rute"
               className={`pointer-events-auto inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--surface)] px-4 text-sm font-semibold text-[var(--ink)] shadow-[var(--shadow)] transition-colors duration-150 hover:bg-[var(--field)] ${FOCUS_RING}`}
             >
               {searchIcon}
@@ -611,8 +624,8 @@ export function MapSearch({
                 setQuery(e.target.value)
                 if (!open) onOpen()
               }}
-              placeholder="Cari halte atau rute…"
-              aria-label="Cari halte atau rute"
+              placeholder="Cari halte, stasiun, atau rute…"
+              aria-label="Cari halte, stasiun, atau rute"
               className="h-full min-w-0 flex-1 bg-transparent text-[15px] text-[var(--ink)] placeholder:text-[var(--ink-soft)] focus:outline-none"
             />
             {query ? (
