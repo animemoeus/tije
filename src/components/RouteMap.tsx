@@ -123,8 +123,11 @@ const GEOJSON_3D_THROTTLE_MS = 160
 const VIEWPORT_PAD_DEG = 0.005
 const PICKED_ROUTE_OPACITY = 0.85
 // While a bus is selected, everything except it and its route ahead fades to
-// these.
+// these. Follow mode keeps other vehicles clearer for surrounding context.
 const DIM_BUS_OPACITY = 0.15
+const DIM_BUS_3D_OPACITY = 0.25
+const FOLLOW_DIM_BUS_OPACITY = 0.45
+const FOLLOW_DIM_BUS_3D_OPACITY = 0.6
 // Bus stops show up from this zoom; there are thousands of them. BRT haltes
 // are few, so they show at every zoom.
 const BUS_STOP_ZOOM = 14
@@ -1263,7 +1266,9 @@ export function RouteMap({
         selectedBusId: selectedBusRef.current,
         hasPickedRoutes: pickedRef.current.size > 0,
         pickedRouteOpacity: PICKED_ROUTE_OPACITY,
-        dimBusOpacity: DIM_BUS_OPACITY,
+        dimBusOpacity: followBusRef.current
+          ? FOLLOW_DIM_BUS_OPACITY
+          : DIM_BUS_OPACITY,
         bus3DZoom: VEHICLE_3D_ZOOM,
       })
       bus3DRef.current?.setLighting(palette.bus3d)
@@ -2543,7 +2548,11 @@ export function RouteMap({
               }
             },
           },
-          { dimOpacity: 0.25 },
+          {
+            dimOpacity: followBusRef.current
+              ? FOLLOW_DIM_BUS_3D_OPACITY
+              : DIM_BUS_3D_OPACITY,
+          },
         )
         bus3D.setSelected(selectedBusRef.current)
         bus3D.setLighting(initialPalette.bus3d)
@@ -2640,7 +2649,9 @@ export function RouteMap({
           selectedBusId: selectedBusRef.current,
           hasPickedRoutes: pickedRef.current.size > 0,
           pickedRouteOpacity: PICKED_ROUTE_OPACITY,
-          dimBusOpacity: DIM_BUS_OPACITY,
+          dimBusOpacity: followBusRef.current
+            ? FOLLOW_DIM_BUS_OPACITY
+            : DIM_BUS_OPACITY,
           bus3DZoom: VEHICLE_3D_ZOOM,
         })
         setReady(true)
@@ -3486,9 +3497,13 @@ export function RouteMap({
   useEffect(() => {
     const m = map.current
     if (!m || !ready) return
+    const busDimOpacity = followBus ? FOLLOW_DIM_BUS_OPACITY : DIM_BUS_OPACITY
+    const bus3DDimOpacity = followBus
+      ? FOLLOW_DIM_BUS_3D_OPACITY
+      : DIM_BUS_3D_OPACITY
     const on: ExpressionSpecification = ['==', ['get', 'no'], selectedBus ?? '']
     const dim: number | ExpressionSpecification = selectedBus
-      ? ['case', on, 1, DIM_BUS_OPACITY]
+      ? ['case', on, 1, busDimOpacity]
       : 1
     const hasPick = picked.size > 0
     applyRouteAndBusGlow(m, paletteRef.current, {
@@ -3496,7 +3511,7 @@ export function RouteMap({
       selectedBusId: selectedBus,
       hasPickedRoutes: hasPick,
       pickedRouteOpacity: PICKED_ROUTE_OPACITY,
-      dimBusOpacity: DIM_BUS_OPACITY,
+      dimBusOpacity: busDimOpacity,
       bus3DZoom: VEHICLE_3D_ZOOM,
     })
     if (m.getLayer('picked-route-arrows')) {
@@ -3524,6 +3539,7 @@ export function RouteMap({
     )
     m.setFilter('bus-ping', selectedBus ? on : null)
     bus3DRef.current?.setSelected(selectedBus)
+    bus3DRef.current?.setDimOpacity(bus3DDimOpacity)
     m.setPaintProperty('buses', 'circle-stroke-opacity', dim)
     m.setPaintProperty(
       'bus-badge',
@@ -3544,7 +3560,7 @@ export function RouteMap({
     m.setLayoutProperty('buses-hit', 'circle-sort-key', sortKey)
     m.setLayoutProperty('bus-heading', 'symbol-sort-key', sortKey)
     m.setLayoutProperty('bus-badge', 'symbol-sort-key', sortKey)
-  }, [selectedBus, picked.size, ready])
+  }, [selectedBus, followBus, picked.size, ready])
 
   // Frame the newly selected bus and its route ahead once per selection change.
   useEffect(() => {
@@ -3764,7 +3780,9 @@ export function RouteMap({
             selectedBusId: selectedBusRef.current,
             hasPickedRoutes: pickedRef.current.size > 0,
             pickedRouteOpacity: PICKED_ROUTE_OPACITY,
-            dimBusOpacity: DIM_BUS_OPACITY,
+            dimBusOpacity: followBusRef.current
+              ? FOLLOW_DIM_BUS_OPACITY
+              : DIM_BUS_OPACITY,
             bus3DZoom: VEHICLE_3D_ZOOM,
           })
         }

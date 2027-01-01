@@ -63,6 +63,7 @@ export type Bus3DSource = {
 export type Bus3DLayerHandle = {
   layer: CustomLayerInterface
   setSelected: (busNo: string | null) => void
+  setDimOpacity: (opacity: number) => void
   setLighting: (lighting: Bus3DLighting) => void
   repaint: () => void
   hitTestBalloon: (screenX: number, screenY: number) => Array<string>
@@ -1947,7 +1948,7 @@ export function createBus3DLayer(
   const id = options?.id ?? 'buses-3d'
   const minZoom = options?.minZoom ?? VEHICLE_3D_ZOOM[0]
   const fadeEndZoom = options?.fadeEndZoom ?? VEHICLE_3D_ZOOM[1]
-  const dimOpacity = options?.dimOpacity ?? 0.25
+  let dimOpacity = options?.dimOpacity ?? 0.25
 
   let map: MlMap | null = null
   let selectedId: string | null = null
@@ -2022,6 +2023,14 @@ export function createBus3DLayer(
   function setSelected(busNo: string | null): void {
     if (selectedId === busNo) return
     selectedId = busNo
+    repaint()
+  }
+
+  /** Sets the opacity multiplier for unselected 3D vehicles and repaints when it changes. */
+  function setDimOpacity(opacity: number): void {
+    const next = Math.max(0, Math.min(1, opacity))
+    if (Math.abs(next - dimOpacity) < 1e-4) return
+    dimOpacity = next
     repaint()
   }
 
@@ -3004,5 +3013,12 @@ export function createBus3DLayer(
     },
   }
 
-  return { layer, setSelected, setLighting, repaint, hitTestBalloon }
+  return {
+    layer,
+    setSelected,
+    setDimOpacity,
+    setLighting,
+    repaint,
+    hitTestBalloon,
+  }
 }

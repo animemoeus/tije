@@ -721,3 +721,34 @@ test('3D chase view extends building minzoom and tile LOD for distant skyline', 
     /m\.setSourceTileLodParams\(\s*TILE_LOD_MAX_ZOOM_LEVELS,\s*TILE_LOD_COUNT_RATIO,\s*'openmaptiles',?\s*\)/,
   )
 })
+
+test('follow bus mode keeps other vehicles clearer than normal selection', () => {
+  const layerSrc = readSource('src/components/Bus3DLayer.ts')
+  assert.match(layerSrc, /setDimOpacity:\s*\(opacity:\s*number\)\s*=>\s*void/)
+  assert.match(
+    layerSrc,
+    /\bfunction setDimOpacity\(opacity:\s*number\):\s*void/,
+  )
+  assert.match(layerSrc, /\bsetDimOpacity,/)
+
+  const routeMapSrc = readSource('src/components/RouteMap.tsx')
+  const readConst = (name) => {
+    const match = routeMapSrc.match(new RegExp(`const ${name} = ([\\d.]+)`))
+    assert.ok(match, `missing ${name} in RouteMap.tsx`)
+    return Number(match[1])
+  }
+  const dim2D = readConst('DIM_BUS_OPACITY')
+  const dim3D = readConst('DIM_BUS_3D_OPACITY')
+  const follow2D = readConst('FOLLOW_DIM_BUS_OPACITY')
+  const follow3D = readConst('FOLLOW_DIM_BUS_3D_OPACITY')
+
+  assert.ok(
+    follow2D > dim2D,
+    `expected FOLLOW_DIM_BUS_OPACITY (${follow2D}) > DIM_BUS_OPACITY (${dim2D})`,
+  )
+  assert.ok(
+    follow3D > dim3D,
+    `expected FOLLOW_DIM_BUS_3D_OPACITY (${follow3D}) > DIM_BUS_3D_OPACITY (${dim3D})`,
+  )
+  assert.match(routeMapSrc, /bus3DRef\.current\?\.setDimOpacity\(/)
+})
